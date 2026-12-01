@@ -2,22 +2,13 @@
 //! bulk read passes over is never delivered again. A user it passed over is read per user
 //! there instead, from their own cursor.
 
+use super::profile;
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
 use nexus_common::models::post::PostDetails;
 use nexus_common::models::user::{set_user_homeserver, set_user_homeserver_stale, UserHsCursor};
 use pubky::Keypair;
-use pubky_social_specs::legacy_v0::{PubkyAppPost, PubkyAppPostKind, PubkyAppUser};
-
-fn profile(name: &str) -> PubkyAppUser {
-    PubkyAppUser {
-        bio: None,
-        image: None,
-        links: None,
-        name: name.to_string(),
-        status: None,
-    }
-}
+use pubky_social_specs::legacy_v0::{PubkyAppPost, PubkyAppPostKind};
 
 fn post(content: &str) -> PubkyAppPost {
     PubkyAppPost {
