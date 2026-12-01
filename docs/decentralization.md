@@ -71,6 +71,9 @@ replays those events from its own cursor, in order, which the handlers tolerate.
 No other user gets into this state: an edge is never removed, and a user who has
 one is tombstoned, not deleted, when their profile is.
 
+What this costs and what else was weighed is in
+[ADR 0004](adr/0004-per-user-read-of-the-primary.md).
+
 ### `events_limit`
 
 > Maximum number of events fetched **per run** from the primary HS.
@@ -156,6 +159,11 @@ kept small to bound total work and per-HS request size.
 > A run that spends its 8-minute budget counts as a failure too, so a homeserver whose
 > pass keeps needing more than one budget is indexed about once per `max_backoff_secs`;
 > a larger cap slows it further.
+
+The primary's per-user read (see
+[above](#users-the-bulk-read-leaves-to-the-per-user-read)) runs in the same loop and is
+under this backoff too: after an error or a spent budget on it, the users the bulk read
+left wait as the users of a third-party HS would.
 
 *Constraint:* `initial_backoff_secs` must not exceed `max_backoff_secs`
 (`HomeserverBackoff::new`).
