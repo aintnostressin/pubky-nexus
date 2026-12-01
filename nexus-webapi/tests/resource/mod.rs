@@ -24,6 +24,10 @@ const RANKED_RESOURCE_ID: &str = "7a6e1c0de5f0a11ce0ffee0000000001";
 const TWO_APP_RESOURCE_ID: &str = "7a6e1c0de5f0a11ce0ffee0000000002";
 const TWO_APP_VIEWER: &str = "xcb38btb3ioaoxtinmwtmizfum1akeg5yajju67o6rrcxq47n76o";
 
+// The tombstone of resources.cypher: a Resource the moderator took down, with no address and
+// one tag, "takendown" by Bogota. Its id is the one of https://example.com/taken-down
+const TOMBSTONE_ID: &str = "0f67f6004edf1a1f6f6f96aa63334a4e";
+
 // =============================================
 // GET /v0/resource/:resource_id/tags
 // =============================================
@@ -164,6 +168,37 @@ async fn test_resource_by_uri_not_found() -> Result<()> {
     let uri = "https%3A%2F%2Fnonexistent.example.com%2Fnothing";
     let path = format!("/v0/resource/by-uri?uri={uri}");
     invalid_get_request(&path, StatusCode::NOT_FOUND).await?;
+    Ok(())
+}
+
+// =============================================
+// A tombstone, by id and by URI
+// =============================================
+
+/// A Resource the moderator took down is returned like any other, by its id and by the URI it
+/// was taken down under: flagged `deleted`, with an empty `uri` and the tag on it.
+#[tokio_shared_rt::test(shared)]
+async fn test_tombstone_is_returned_deleted_with_its_tags() -> Result<()> {
+    let by_id = format!("/v1/resource/{TOMBSTONE_ID}/tags");
+    let by_uri = "/v1/resource/by-uri?uri=https%3A%2F%2Fexample.com%2Ftaken-down";
+    for path in [by_id.as_str(), by_uri] {
+        let body = get_request(path).await?;
+        assert_eq!(body["resource"]["id"], TOMBSTONE_ID, "{path}");
+        assert_eq!(body["resource"]["deleted"], true, "{path}");
+        assert_eq!(body["resource"]["uri"], "", "{path}");
+        let tags = body["tags"].as_array().expect("tags should be an array");
+        assert_eq!(tags.len(), 1, "{path}: {tags:?}");
+        assert_eq!(tags[0]["label"], "takendown", "{path}");
+        assert_eq!(tags[0]["taggers"], json!([BOGOTA]), "{path}");
+    }
+
+    let body = get_request(&format!("/v1/resource/{RESOURCE_1_ID}/tags")).await?;
+    assert_eq!(
+        body["resource"]["deleted"], false,
+        "a Resource that was not taken down reads as not deleted"
+    );
+    assert_eq!(body["resource"]["uri"], "https://example.com/article");
+
     Ok(())
 }
 
