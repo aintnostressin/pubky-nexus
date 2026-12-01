@@ -73,9 +73,6 @@ The event the bulk read is applying when the edge appears can be applied by both
 No other user gets into this state: an edge is never removed, and a user who has
 one is tombstoned, not deleted, when their profile is.
 
-What this costs and what else was weighed is in
-[ADR 0004](adr/0004-per-user-read-of-the-primary.md).
-
 ### `events_limit`
 
 > Maximum number of events fetched **per run** from the primary HS.
