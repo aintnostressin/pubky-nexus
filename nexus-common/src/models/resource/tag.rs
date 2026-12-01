@@ -37,8 +37,9 @@ impl TagResource {
 
     /// Creates or merges a TAGGED relationship between a user and a Resource node.
     /// Unlike Post/User tags which use MATCH (target must exist), this uses MERGE
-    /// for the Resource (first tag creates it). Returns the outcome and, unless the tagger is
-    /// missing, the edge's `indexed_at`: the time of the put that created it, which a replay or an
+    /// for the Resource (first tag creates it). A Resource taken down under `takedown_key`
+    /// is, or becomes, a tombstone. Returns the outcome and, unless the tagger is missing, the
+    /// edge's `indexed_at`: the time of the put that created it, which a replay or an
     /// equivalent file keeps.
     #[allow(clippy::too_many_arguments)]
     pub async fn put_to_graph_resource(
@@ -46,6 +47,7 @@ impl TagResource {
         resource_id: &str,
         uri: &str,
         scheme: &str,
+        takedown_key: &str,
         tag_id: &str,
         tag_uri: &str,
         label: &str,
@@ -56,6 +58,7 @@ impl TagResource {
             resource_id,
             uri,
             scheme,
+            takedown_key,
             tag_id,
             tag_uri,
             label,

@@ -109,6 +109,7 @@ async fn test_legacy_app_folder_tag_survives_its_del() -> Result<()> {
         &resource_id,
         &target_uri,
         "https",
+        &resource_id,
         &tag_id,
         &format!("pubky://{user_id}/pub/mapky/tags/{tag_id}"),
         label,
