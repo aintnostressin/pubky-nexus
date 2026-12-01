@@ -55,3 +55,13 @@ MERGE (u)-[rel:TAGGED {label: "tie", id: "RES_TAG_006", indexed_at: 172454409501
 
 MATCH (u:User {id: $bogota}), (r:Resource {id: "b8fd38694cfe853c7aed179c9912618d"})
 MERGE (u)-[rel:TAGGED {label: "tie", id: "RES_TAG_007", indexed_at: 1724544095010}]->(r) SET rel.uri = "pubky://ep441mndnsjeesenwz78r9paepm6e4kqm4ggiyy9uzpoe43eu9ny/pub/tiedky/tags/RES_TAG_007";
+
+// Tombstone: a Resource the moderator took down. Its address is cleared and it is flagged
+// `deleted`; the tag on it stays, under a label of its own so no other stream assertion sees it.
+// Its id is the one of the URI it was taken down under, so a lookup by that URI finds it.
+// https://example.com/taken-down -> 0f67f6004edf1a1f6f6f96aa63334a4e
+MERGE (r6:Resource {id: "0f67f6004edf1a1f6f6f96aa63334a4e"})
+SET r6.uri = "", r6.scheme = "https", r6.deleted = true, r6.indexed_at = 1724534095000;
+
+MATCH (u:User {id: $bogota}), (r:Resource {id: "0f67f6004edf1a1f6f6f96aa63334a4e"})
+MERGE (u)-[rel:TAGGED {label: "takendown", id: "RES_TAG_008", indexed_at: 1724544095020}]->(r) SET rel.uri = "pubky://ep441mndnsjeesenwz78r9paepm6e4kqm4ggiyy9uzpoe43eu9ny/pub/mapky/tags/RES_TAG_008";
