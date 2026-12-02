@@ -434,6 +434,12 @@ impl MigrationTest {
         self.put(session, self.layout.follow(target)?).await
     }
 
+    pub async fn unfollow(&self, session: &PubkySession, target: &str) -> Result<()> {
+        let (path, _) = self.layout.follow(target)?;
+        session.storage().delete(path.as_str()).await?;
+        Ok(())
+    }
+
     pub async fn tag(&self, session: &PubkySession, uri: String, label: &str) -> Result<()> {
         self.put(session, self.layout.tag(uri, label)?).await
     }
