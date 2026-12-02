@@ -70,7 +70,10 @@ From then on:
   same id is deleted and restored by the replay: those who replied to it,
   reposted it, tagged it or bookmarked it, and the author of the post it
   replied to or reposted, are told of the deletion and of the edit again, and
-  a post nobody had linked to is created anew, at the time of the replay. And
+  a post nobody had linked to is created anew, at the time of the replay. A
+  post that only other users' collections hold counts as one nobody linked
+  to, so the replay drops it from those collections, the ones it joined after
+  it was written again included, until their owners write them again. And
   a follow, a bookmark or a file applied again takes the time of the replay as
   its indexed time.
 - A user is never handed back to the bulk read, so there is no handover back to
