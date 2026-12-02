@@ -36,10 +36,57 @@ The primary HS is trusted, which implies a different event validation model.
 
 > The single primary, prioritized HS. Its events are bulk-ingested.
 
-It is explicitly *excluded* from the third-party (`KeyBasedEventProcessorRunner`)
-list so it is never double-indexed (`hs_by_priority`). Changing this re-points
-the entire primary-HS pipeline; the HS is persisted to the graph on startup
+It is *excluded* from the third-party (`KeyBasedEventProcessorRunner`) list
+(`hs_by_priority`), except for the users its bulk read left to the per-user read
+(see [below](#users-the-bulk-read-leaves-to-the-per-user-read)), so a user who
+has a mapping is read by one of the two at a time. Changing this re-points the
+entire primary-HS pipeline; the HS is persisted to the graph on startup
 (`Homeserver::persist_if_unknown`).
+
+### Users the bulk read leaves to the per-user read
+
+The bulk read has one cursor for every user. It skips the events of a user whose
+`HOSTED_BY` mapping is stale or points to another HS, and the cursor moves past
+them, so it can never deliver them again. A user who comes back to the primary
+would lose whatever they wrote there before Nexus noticed.
+
+The first time the bulk read skips an event of a user, it leaves that user to
+the primary's **per-user read** (`PerUserRead`, a Redis sorted set per HS).
+From then on:
+
+- The bulk read applies none of that user's events while they have a `HOSTED_BY`
+  edge, whatever it says.
+- `KeyBasedEventProcessorRunner` lists the primary, first, while it has such
+  users, and reads only them (it looks them up by id, so its cost follows their
+  number and not the primary's users), each from their own cursor. A user it has
+  not read before starts at their first event on the primary, as on any other HS,
+  so what the bulk read applied before it left them is applied again, in order.
+  The handlers have to tolerate that, as they do for a user who brings a copy of
+  their data to another HS. Three cases are not tolerated yet. A follow or a tag
+  the user removed and wrote again on the primary is removed and written again
+  by the replay, and the followed or tagged user gets those notifications again:
+  the follow and tag notifications are not written once per event, as the reply,
+  mention and repost ones are. A post the user deleted and wrote again at the
+  same id is deleted and restored by the replay: those who replied to it,
+  reposted it, tagged it or bookmarked it, and the author of the post it
+  replied to or reposted, are told of the deletion and of the edit again, and
+  a post nobody had linked to is created anew, at the time of the replay. A
+  post that only other users' collections hold counts as one nobody linked
+  to, so the replay drops it from those collections, the ones it joined after
+  it was written again included, until their owners write them again. And
+  a follow, a bookmark or a file applied again takes the time of the replay as
+  its indexed time.
+- A user is never handed back to the bulk read, so there is no handover back to
+  get wrong: no event is left unread between the two.
+
+A user skipped before they were ever mapped has no edge, and the per-user read,
+which looks its users up by their edge to the HS, cannot reach them. The bulk read
+applies their events as for any user without an edge, and checks at each one
+whether they have an edge by now. Once they do it stops, and the per-user read
+reads them from their first event, as it does any user left to it.
+The event the bulk read is applying when the edge appears can be applied by both.
+No other user gets into this state: an edge is never removed, and a user who has
+one is tombstoned, not deleted, when their profile is.
 
 ### `events_limit`
 
@@ -67,14 +114,16 @@ The core of decentralization. Driven by `KeyBasedEventProcessorRunner`, which
 indexes users hosted on **third-party** HSs — any HS other than the primary
 (also called "external" or "secondary"). For every monitored HS *except* the
 primary, it pulls each hosted user's events per user from the HS `/events-stream`
-endpoint (hence "key-based" — keyed on each user's pubky). Configured in
-`KeyBasedEventProcessorRunner::new`.
+endpoint (hence "key-based" — keyed on each user's pubky). It reads the primary
+the same way for the users its bulk read left to the per-user read, and only
+them. Configured in `KeyBasedEventProcessorRunner::new`.
 
 ### `monitored_homeservers_limit`
 
 > Bounds the number of **third-party** HSs monitored.
 
-`0` disables third-party-HS indexing; `1` monitors one third-party HS.
+`0` disables third-party-HS indexing; `1` monitors one third-party HS. The
+primary's per-user read does not count towards it and runs whatever its value.
 
 *Tuning:* each additional monitored HS adds HS requests (and, upstream, PKDNS
 resolutions) per tick. Raise deliberately as the network of indexed HSs grows.
@@ -124,6 +173,11 @@ kept small to bound total work and per-HS request size.
 > A run that spends its 8-minute budget counts as a failure too, so a homeserver whose
 > pass keeps needing more than one budget is indexed about once per `max_backoff_secs`;
 > a larger cap slows it further.
+
+The primary's per-user read (see
+[above](#users-the-bulk-read-leaves-to-the-per-user-read)) runs in the same loop and is
+under this backoff too: after an error or a spent budget on it, the users the bulk read
+left wait as the users of a third-party HS would.
 
 *Constraint:* `initial_backoff_secs` must not exceed `max_backoff_secs`
 (`HomeserverBackoff::new`).
