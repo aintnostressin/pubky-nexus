@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -44,12 +43,11 @@ pub struct KeyBasedEventProcessor {
     /// The HS endpoint this processor fetches events from
     pub homeserver_id: PubkyId,
 
-    /// For a homeserver that is also read in bulk: the users its bulk read left to this read,
-    /// each with the cursor to start after
+    /// For a homeserver that is also read in bulk: the users its bulk read left to this read
     /// ([`PerUserRead`](nexus_common::models::user::PerUserRead)). Only they are read, as the
     /// bulk read applies the events of the rest. `None` for a homeserver that is not read in
     /// bulk, where every hosted user is read.
-    pub left_by_bulk_read: Option<HashMap<String, u64>>,
+    pub left_by_bulk_read: Option<Vec<String>>,
 
     /// Max events the homeserver will send before closing the stream.
     /// Bounds execution time per user, preventing timeout and starvation.
@@ -205,7 +203,7 @@ impl KeyBasedEventProcessor {
         let hs_id: &str = self.homeserver_id.as_ref();
         let user_ids = match &self.left_by_bulk_read {
             Some(left) => {
-                let left: Vec<&str> = left.keys().map(String::as_str).collect();
+                let left: Vec<&str> = left.iter().map(String::as_str).collect();
                 user_hs_resolver::get_hosted_user_ids_among(hs_id, &left).await?
             }
             None => user_hs_resolver::get_user_ids_by_homeserver(hs_id).await?,
@@ -227,20 +225,10 @@ impl KeyBasedEventProcessor {
         let users = valid_users
             .into_iter()
             .zip(cursors)
-            .map(|((pk, user_id), cursor)| (pk, EventCursor::new(self.start(user_id, cursor))))
+            .map(|((pk, _), cursor)| (pk, EventCursor::new(cursor)))
             .collect();
 
         Ok(users)
-    }
-
-    /// The cursor to read `user_id` from: their `stored` one, or the one the bulk read left
-    /// them with while that is later, which is until their first event here is read.
-    fn start(&self, user_id: &str, stored: u64) -> u64 {
-        let left_at = self
-            .left_by_bulk_read
-            .as_ref()
-            .and_then(|left| left.get(user_id));
-        left_at.map_or(stored, |left_at| stored.max(*left_at))
     }
 
     /// Subscribes to the event stream for a single user and processes incoming events.

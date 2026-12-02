@@ -1277,8 +1277,8 @@ fn retryable_client_error() -> EventProcessorError {
 
 /// The primary homeserver is read in bulk, so its per-user read is for the users the bulk
 /// read left to it: the external loop lists the primary only once there is one, and reads
-/// only them, each from the cursor they were left with or their own if that is later. A
-/// homeserver that is not the primary has every hosted user read.
+/// only them, each from their own cursor, which is the start for a user not read per user
+/// before. A homeserver that is not the primary has every hosted user read.
 #[tokio_shared_rt::test(shared)]
 async fn key_based_runner_reads_the_primary_for_the_users_its_bulk_read_left(
 ) -> Result<(), DynError> {
@@ -1301,11 +1301,11 @@ async fn key_based_runner_reads_the_primary_for_the_users_its_bulk_read_left(
         "the bulk read covers every user of the primary"
     );
 
-    PerUserRead::leave(&primary_id, &left, 5).await?;
-    PerUserRead::leave(&primary_id, &left_and_read_since, 5).await?;
+    PerUserRead::leave(&primary_id, &left).await?;
+    PerUserRead::leave(&primary_id, &left_and_read_since).await?;
     UserHsCursor::write(&left_and_read_since, &primary_id, 42).await?;
     // Left by the primary's bulk read, but hosted elsewhere: not the primary's to read.
-    PerUserRead::leave(&primary_id, &hosted_externally, 5).await?;
+    PerUserRead::leave(&primary_id, &hosted_externally).await?;
 
     let listed = runner.pre_run().await?;
     assert!(listed.contains(&primary_id), "{listed:?}");
@@ -1322,7 +1322,7 @@ async fn key_based_runner_reads_the_primary_for_the_users_its_bulk_read_left(
     calls.sort();
     let limit = WatcherConfig::default().key_based_events_limit;
     let mut expected = vec![
-        (primary_id.clone(), left, 5, limit),
+        (primary_id.clone(), left, 0, limit),
         (primary_id, left_and_read_since, 42, limit),
         (external_id, hosted_externally, 0, limit),
     ];
@@ -1339,7 +1339,7 @@ async fn key_based_runner_reads_the_primary_outside_the_homeserver_cap() -> Resu
     let (_primary_keypair, primary) = create_homeserver().await?;
     let primary_id = primary.id.to_string();
     let left = create_user_on_homeserver(&primary).await?;
-    PerUserRead::leave(&primary_id, &left, 5).await?;
+    PerUserRead::leave(&primary_id, &left).await?;
     let (_external_keypair, external) = create_homeserver().await?;
     create_user_on_homeserver(&external).await?;
 
@@ -1355,7 +1355,7 @@ async fn key_based_runner_reads_the_primary_outside_the_homeserver_cap() -> Resu
     let limit = WatcherConfig::default().key_based_events_limit;
     assert_eq!(
         source.call_details().await,
-        vec![(primary_id, left, 5, limit)]
+        vec![(primary_id, left, 0, limit)]
     );
     Ok(())
 }

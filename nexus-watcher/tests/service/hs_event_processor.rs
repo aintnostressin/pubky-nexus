@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -417,8 +416,8 @@ async fn test_skips_event_when_user_mapping_to_this_homeserver_is_stale() -> Res
 
 // ============================================================================
 // Per-user read: a user whose event the bulk read passes over is left to the
-// homeserver's per-user read, which starts after the cursor the batch was
-// requested from. From then on the bulk read applies none of their events.
+// homeserver's per-user read. From then on the bulk read applies none of their
+// events.
 // ============================================================================
 
 #[tokio_shared_rt::test(shared)]
@@ -445,11 +444,9 @@ async fn test_passing_over_an_event_leaves_its_user_to_the_per_user_read() -> Re
         .await?;
 
     assert_eq!(handler.get_handle_count(), 1, "only the user hosted here");
-    assert_eq!(
-        PerUserRead::starts(&hs_id).await?,
-        HashMap::from([(stale, 7), (hosted_elsewhere, 7)]),
-        "each user passed over starts after the cursor the batch was requested from"
-    );
+    let mut passed_over = vec![stale, hosted_elsewhere];
+    passed_over.sort();
+    assert_eq!(PerUserRead::users(&hs_id).await?, passed_over);
     Ok(())
 }
 
@@ -465,7 +462,7 @@ async fn test_events_of_a_user_left_to_the_per_user_read_are_passed_over() -> Re
     // Passed over by an earlier run, and mapped here since.
     let user_id = random_user_id();
     create_user_hosted_on(&user_id, Some(&hs_id)).await;
-    PerUserRead::leave(&hs_id, &user_id, 3).await?;
+    PerUserRead::leave(&hs_id, &user_id).await?;
 
     let uri = post_uri_builder(user_id.clone(), "post".into());
     processor
@@ -473,11 +470,6 @@ async fn test_events_of_a_user_left_to_the_per_user_read_are_passed_over() -> Re
         .await?;
 
     assert_eq!(handler.get_handle_count(), 0);
-    assert_eq!(
-        PerUserRead::starts(&hs_id).await?,
-        HashMap::from([(user_id, 3)]),
-        "the user keeps the start they were left with"
-    );
     Ok(())
 }
 
@@ -498,7 +490,7 @@ async fn test_events_of_a_left_user_without_a_mapping_are_processed_on_one_looku
     };
     homeserver.put_to_index().await?;
     let user_id = random_user_id();
-    PerUserRead::leave(&homeserver.id, &user_id, 3).await?;
+    PerUserRead::leave(&homeserver.id, &user_id).await?;
     let processor = processor_with_client(
         homeserver,
         handler.clone(),
@@ -533,7 +525,7 @@ async fn test_a_left_user_mapped_during_a_run_is_passed_over_from_their_next_eve
         let processor = build_processor_at_cursor(7, store, handler.clone(), shutdown_rx).await?;
         let hs_id = processor.homeserver.id.to_string();
         let user_id = random_user_id();
-        PerUserRead::leave(&hs_id, &user_id, 3).await?;
+        PerUserRead::leave(&hs_id, &user_id).await?;
         let put =
             |post_id: &str| format!("PUT {}", post_uri_builder(user_id.clone(), post_id.into()));
         let mapped_to = elsewhere.unwrap_or(hs_id);
@@ -693,11 +685,9 @@ async fn test_skips_event_when_user_without_edge_publishes_another_homeserver() 
         store.get(&IndexKey::for_uri(&uri)).await?.is_none(),
         "A skipped event must not be queued for retry"
     );
-    assert_eq!(
-        PerUserRead::start(TEST_HS_ID, &user_id).await?,
-        Some(0),
-        "A user passed over is left to the per-user read, with or without an edge, \
-         from the cursor the batch was requested from"
+    assert!(
+        PerUserRead::is_left(TEST_HS_ID, &user_id).await?,
+        "A user passed over is left to the per-user read, with or without an edge"
     );
 
     let _ = shutdown_tx.send(true);

@@ -155,7 +155,7 @@ impl TEventProcessorRunner for KeyBasedEventProcessorRunner {
     async fn build(&self, hs_id: &str) -> Result<Arc<dyn TEventProcessor>, DynError> {
         let homeserver_id = PubkyId::try_from(hs_id)?;
         let left_by_bulk_read = if homeserver_id == self.primary_homeserver {
-            Some(PerUserRead::starts(hs_id).await?)
+            Some(PerUserRead::users(hs_id).await?)
         } else {
             None
         };

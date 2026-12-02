@@ -39,9 +39,9 @@ The primary HS is trusted, which implies a different event validation model.
 It is *excluded* from the third-party (`KeyBasedEventProcessorRunner`) list
 (`hs_by_priority`), except for the users its bulk read left to the per-user read
 (see [below](#users-the-bulk-read-leaves-to-the-per-user-read)), so a user who
-has a mapping is indexed by one of the two only. A user left without a mapping is
-read by both, in turn. Changing this re-points the entire primary-HS pipeline; the HS
-is persisted to the graph on startup (`Homeserver::persist_if_unknown`).
+has a mapping is read by one of the two at a time. Changing this re-points the
+entire primary-HS pipeline; the HS is persisted to the graph on startup
+(`Homeserver::persist_if_unknown`).
 
 ### Users the bulk read leaves to the per-user read
 
@@ -51,16 +51,18 @@ them, so it can never deliver them again. A user who comes back to the primary
 would lose whatever they wrote there before Nexus noticed.
 
 The first time the bulk read skips an event of a user, it leaves that user to
-the primary's **per-user read** (`PerUserRead`, a Redis sorted set per HS),
-with the cursor the batch was requested from. From then on:
+the primary's **per-user read** (`PerUserRead`, a Redis sorted set per HS).
+From then on:
 
 - The bulk read applies none of that user's events while they have a `HOSTED_BY`
   edge, whatever it says.
 - `KeyBasedEventProcessorRunner` lists the primary, first, while it has such
   users, and reads only them (it looks them up by id, so its cost follows their
-  number and not the primary's users), each from the later of their own cursor and
-  the one they were left with. Both endpoints count in the HS's event ids, so for a
-  user left with an edge nothing is replayed and nothing is missed.
+  number and not the primary's users), each from their own cursor. A user it has
+  not read before starts at their first event on the primary, as on any other HS,
+  so what the bulk read applied before it left them is applied again, in order.
+  The handlers have to tolerate that, as they do for a user who brings a copy of
+  their data to another HS.
 - A user is never handed back to the bulk read, so there is no handover back to
   get wrong: no event is left unread between the two.
 
@@ -68,7 +70,7 @@ A user skipped before they were ever mapped has no edge, and the per-user read,
 which looks its users up by their edge to the HS, cannot reach them. The bulk read
 applies their events as for any user without an edge, and checks at each one
 whether they have an edge by now. Once they do it stops, and the per-user read
-replays those events from its own cursor, in order, which the handlers tolerate.
+reads them from their first event, as it does any user left to it.
 The event the bulk read is applying when the edge appears can be applied by both.
 No other user gets into this state: an edge is never removed, and a user who has
 one is tombstoned, not deleted, when their profile is.

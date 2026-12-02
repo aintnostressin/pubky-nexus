@@ -380,13 +380,11 @@ impl HsEventProcessor {
     /// Whether `user_id` is left to the homeserver's per-user read, leaving them now when this
     /// run passes their events over.
     ///
-    /// Such a user starts there after the cursor the batch was requested from: every event of
-    /// theirs up to that cursor was applied, and none in this batch is. A user left earlier
-    /// stays left, and while they have an edge this read applies none of their events.
-    /// Without one the per-user read, which looks its users up by their mapping to the
-    /// homeserver, cannot reach them, so this read applies their events as it does for any
-    /// user without an edge. Only a user passed over before they were ever mapped is in that
-    /// state: no mapping is ever removed, a deleted profile's included.
+    /// A user left earlier stays left, and while they have an edge this read applies none of
+    /// their events. Without one the per-user read, which looks its users up by their mapping
+    /// to the homeserver, cannot reach them, so this read applies their events as it does for
+    /// any user without an edge. Only a user passed over before they were ever mapped is in
+    /// that state: no mapping is ever removed, a deleted profile's included.
     async fn left_to_per_user_read(
         &self,
         user_id: &PubkyId,
@@ -394,10 +392,10 @@ impl HsEventProcessor {
     ) -> Result<bool, EventProcessorError> {
         let hs_id: &str = self.homeserver.id.as_ref();
         if passed_over {
-            PerUserRead::leave(hs_id, user_id, self.homeserver.cursor).await?;
+            PerUserRead::leave(hs_id, user_id).await?;
             return Ok(true);
         }
-        Ok(PerUserRead::start(hs_id, user_id).await?.is_some())
+        Ok(PerUserRead::is_left(hs_id, user_id).await?)
     }
 
     /// Classifies the homeserver `user_id` publishes relative to this processor's HS.
