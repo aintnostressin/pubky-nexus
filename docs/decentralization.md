@@ -68,10 +68,11 @@ From then on:
   the follow and tag notifications are not written once per event, as the reply,
   mention and repost ones are. A post the user deleted and wrote again at the
   same id is deleted and restored by the replay: those who replied to it,
-  reposted it, tagged it or bookmarked it are told of the deletion and of the
-  edit again, and a post nobody had linked to is created anew, at the time of
-  the replay. And a follow, a bookmark or a file applied again takes the time
-  of the replay as its indexed time.
+  reposted it, tagged it or bookmarked it, and the author of the post it
+  replied to or reposted, are told of the deletion and of the edit again, and
+  a post nobody had linked to is created anew, at the time of the replay. And
+  a follow, a bookmark or a file applied again takes the time of the replay as
+  its indexed time.
 - A user is never handed back to the bulk read, so there is no handover back to
   get wrong: no event is left unread between the two.
 
