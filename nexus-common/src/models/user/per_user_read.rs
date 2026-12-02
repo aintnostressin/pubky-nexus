@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::db::kv::{RedisResult, SortOrder};
@@ -60,21 +62,22 @@ impl PerUserRead {
     }
 
     /// The users left to the per-user read of `hs_id`.
-    pub async fn users(hs_id: &str) -> RedisResult<Vec<String>> {
+    pub async fn users(hs_id: &str) -> RedisResult<BTreeSet<String>> {
         Self::users_by_page(hs_id, USERS_PAGE).await
     }
 
     /// [`Self::users`], read `page` users per reply. A user left between two replies moves
-    /// the ones after them in the set one place on, so a user can be listed twice but none
-    /// that was there at the first reply is missed.
-    async fn users_by_page(hs_id: &str, page: usize) -> RedisResult<Vec<String>> {
-        let mut users = Vec::new();
+    /// the ones after them in the set one place on, so a reply can repeat a user of the one
+    /// before, but none that was there at the first reply is missed.
+    async fn users_by_page(hs_id: &str, page: usize) -> RedisResult<BTreeSet<String>> {
+        let mut users = BTreeSet::new();
+        let mut read = 0;
         loop {
             let reply = Self::try_from_index_sorted_set(
                 &key(hs_id),
                 None,
                 None,
-                Some(users.len()),
+                Some(read),
                 Some(page),
                 SortOrder::Ascending,
                 None,
@@ -82,6 +85,7 @@ impl PerUserRead {
             .await?
             .unwrap_or_default();
             let last_page = reply.len() < page;
+            read += reply.len();
             users.extend(reply.into_iter().map(|(user_id, _)| user_id));
             if last_page {
                 return Ok(users);
@@ -116,8 +120,7 @@ mod tests {
         assert!(PerUserRead::is_left(&hs_id, &first).await?);
         assert!(PerUserRead::is_left(&hs_id, &second).await?);
         assert!(!PerUserRead::is_left(&other_hs_id, &first).await?);
-        let mut expected = vec![first, second];
-        expected.sort();
+        let expected = BTreeSet::from([first, second]);
         assert_eq!(PerUserRead::users(&hs_id).await?, expected);
         assert!(PerUserRead::users(&other_hs_id).await?.is_empty());
         assert!(PerUserRead::any(&hs_id).await?);
@@ -130,13 +133,12 @@ mod tests {
     async fn test_the_users_are_listed_whole_over_several_replies() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
         let hs_id = random_pubky_id().to_string();
-        let mut expected = Vec::new();
+        let mut expected = BTreeSet::new();
         for _ in 0..5 {
             let user_id = random_pubky_id().to_string();
             PerUserRead::leave(&hs_id, &user_id).await?;
-            expected.push(user_id);
+            expected.insert(user_id);
         }
-        expected.sort();
 
         for page in [1, 2, 5, 6] {
             let users = PerUserRead::users_by_page(&hs_id, page).await?;

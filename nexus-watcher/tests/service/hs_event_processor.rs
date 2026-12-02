@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -444,8 +445,7 @@ async fn test_passing_over_an_event_leaves_its_user_to_the_per_user_read() -> Re
         .await?;
 
     assert_eq!(handler.get_handle_count(), 1, "only the user hosted here");
-    let mut passed_over = vec![stale, hosted_elsewhere];
-    passed_over.sort();
+    let passed_over = BTreeSet::from([stale, hosted_elsewhere]);
     assert_eq!(PerUserRead::users(&hs_id).await?, passed_over);
     Ok(())
 }

@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -47,7 +48,7 @@ pub struct KeyBasedEventProcessor {
     /// ([`PerUserRead`](nexus_common::models::user::PerUserRead)). Only they are read, as the
     /// bulk read applies the events of the rest. `None` for a homeserver that is not read in
     /// bulk, where every hosted user is read.
-    pub left_by_bulk_read: Option<Vec<String>>,
+    pub left_by_bulk_read: Option<BTreeSet<String>>,
 
     /// Max events the homeserver will send before closing the stream.
     /// Bounds execution time per user, preventing timeout and starvation.
