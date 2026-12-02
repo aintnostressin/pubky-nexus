@@ -62,12 +62,16 @@ From then on:
   not read before starts at their first event on the primary, as on any other HS,
   so what the bulk read applied before it left them is applied again, in order.
   The handlers have to tolerate that, as they do for a user who brings a copy of
-  their data to another HS. Two cases are not tolerated yet. A follow or a tag
+  their data to another HS. Three cases are not tolerated yet. A follow or a tag
   the user removed and wrote again on the primary is removed and written again
   by the replay, and the followed or tagged user gets those notifications again:
   the follow and tag notifications are not written once per event, as the reply,
-  mention and repost ones are. And a follow or a bookmark applied again takes
-  the time of the replay as its indexed time.
+  mention and repost ones are. A post the user deleted and wrote again at the
+  same id is deleted and restored by the replay: those who replied to it,
+  reposted it, tagged it or bookmarked it are told of the deletion and of the
+  edit again, and a post nobody had linked to is created anew, at the time of
+  the replay. And a follow, a bookmark or a file applied again takes the time
+  of the replay as its indexed time.
 - A user is never handed back to the bulk read, so there is no handover back to
   get wrong: no event is left unread between the two.
 
