@@ -3466,16 +3466,30 @@ async fn test_pubky_app_del_of_a_v0_user_without_a_queued_flip_is_handled() -> R
     UserDetails::from_pubky(user.clone()).put_to_graph().await?;
 
     let (post, post_id, post_uri) = pubky_app_post(&user_id, "Retry:Defer:NoFlip");
-    let client = Arc::new(
-        MockHomeserverClient::default()
-            .with_lines(batch([
-                format!("PUT {post_uri}"),
-                format!("DEL {post_uri}"),
-            ]))
-            .with_resource(&post_uri, serde_json::to_vec(&post)?),
-    );
     let store = new_in_memory_store();
     let files = tempfile::TempDir::new()?;
+    // The user's post, indexed while the homeserver held it
+    let holding_the_post = default_handler(
+        MockHomeserverClient::default().with_resource(&post_uri, serde_json::to_vec(&post)?),
+        &files,
+        store.clone(),
+    );
+    retrieve_and_handle_event_line(
+        &format!("PUT {post_uri}"),
+        &test_homeserver_id(),
+        holding_the_post,
+    )
+    .await?;
+    assert!(
+        PostDetails::get_from_graph(&user_id, &post_id)
+            .await?
+            .is_some(),
+        "the post must be indexed before its DEL"
+    );
+    // Its DEL, read from a homeserver that holds the post no more: one that still held it
+    // would have the DEL acknowledged and not applied
+    let client =
+        Arc::new(MockHomeserverClient::default().with_lines(batch([format!("DEL {post_uri}")])));
     let handler = default_handler(client.clone(), &files, store.clone());
     let runner = primary_runner(client, handler, store.clone()).await?;
 
@@ -3496,6 +3510,60 @@ async fn test_pubky_app_del_of_a_v0_user_without_a_queued_flip_is_handled() -> R
     );
 
     exec_single_row(queries::del::delete_user(&user_id)).await?;
+    Ok(())
+}
+
+/// A DEL is applied only when its path holds nothing on the homeserver that delivered it. While
+/// an object is there, one over the resource cap included, the DEL is acknowledged and the
+/// post kept. A homeserver that cannot say fails the event, and the post is kept.
+#[tokio_shared_rt::test(shared)]
+async fn test_del_is_applied_only_when_its_path_holds_nothing() -> Result<()> {
+    setup().await?;
+    let too_large = HsErrorKind::TooLarge { got: 2, max: 1 };
+    let unavailable = HsErrorKind::ServerError(503, "unavailable".to_string());
+    // What the homeserver answers for the path: a body, a failure, or nothing there
+    type Answer = Option<Result<Vec<u8>, HsErrorKind>>;
+    let cases: [(&str, Answer, bool, bool); 4] = [
+        ("an object", Some(Ok(b"{}".to_vec())), true, true),
+        ("an object over the cap", Some(Err(too_large)), true, true),
+        ("no answer", Some(Err(unavailable)), false, true),
+        ("nothing", None, true, false),
+    ];
+
+    for (held, answer, handled, kept) in cases {
+        let user = random_pubky_id();
+        let user_id = user.to_string();
+        UserDetails::from_pubky(user.clone()).put_to_graph().await?;
+        let (post, post_id, post_uri) = pubky_app_post(&user_id, "Retry:DelOfHeldPath");
+        let store = new_in_memory_store();
+        let files = tempfile::TempDir::new()?;
+        let holding_the_post = default_handler(
+            MockHomeserverClient::default().with_resource(&post_uri, serde_json::to_vec(&post)?),
+            &files,
+            store.clone(),
+        );
+        let hs_id = test_homeserver_id();
+        retrieve_and_handle_event_line(&format!("PUT {post_uri}"), &hs_id, holding_the_post)
+            .await?;
+
+        let client = match answer {
+            Some(Ok(body)) => MockHomeserverClient::default().with_resource(&post_uri, body),
+            Some(Err(kind)) => MockHomeserverClient::default().with_resource_error(&post_uri, kind),
+            None => MockHomeserverClient::default(),
+        };
+        let handler = default_handler(client, &files, store);
+        let result =
+            retrieve_and_handle_event_line(&format!("DEL {post_uri}"), &hs_id, handler).await;
+
+        assert_eq!(result.is_ok(), handled, "{held}: {result:?}");
+        let post_kept = PostDetails::get_from_graph(&user_id, &post_id)
+            .await?
+            .is_some();
+        assert_eq!(post_kept, kept, "{held}");
+
+        exec_single_row(queries::del::delete_post(&user_id, &post_id)).await?;
+        exec_single_row(queries::del::delete_user(&user_id)).await?;
+    }
     Ok(())
 }
 

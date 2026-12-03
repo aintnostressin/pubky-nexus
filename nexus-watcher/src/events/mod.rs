@@ -13,7 +13,7 @@ pub use event::{Event, EventType, ParseResult};
 pub use target::EventTarget;
 
 use crate::errors::EventProcessorError;
-use crate::homeserver::HomeserverClient;
+use crate::homeserver::{HomeserverClient, HsErrorKind};
 use crate::service::indexer::HsMapping;
 use crate::METER_NAME;
 use nexus_common::models::takedown::is_taken_down;
@@ -171,6 +171,14 @@ impl EventHandler for DefaultEventHandler {
                 .await
             }
             EventType::Del => {
+                // The DEL tells of an older state of its path: a PUT after it wrote the
+                // object that is there, and the index holds that already. Applying the DEL
+                // would remove it, and the PUT, read again, would add it back as new, with
+                // its notifications. Acknowledged, and its line is not stored.
+                if holds_object(event, self.client.as_ref(), homeserver_id).await? {
+                    debug!(event.uri = %event.uri, "The path holds an object again; skipping DEL");
+                    return Ok(());
+                }
                 match handle_del_event(event, self.files_path.as_path(), self.ingestor.clone())
                     .await
                 {
@@ -333,6 +341,24 @@ pub async fn remove_if_taken_down(
     {
         Ok(()) | Err(EventProcessorError::SkipIndexing) => Ok(true),
         Err(e) => Err(e),
+    }
+}
+
+/// Whether the path of `event` holds an object on `homeserver_id`, the homeserver that
+/// delivered it, now. An object over the resource cap is one all the same.
+async fn holds_object(
+    event: &Event,
+    client: &dyn HomeserverClient,
+    homeserver_id: &PubkyId,
+) -> Result<bool, EventProcessorError> {
+    let resource: PubkyResource = event.uri.parse()?;
+    match client.get_resource(homeserver_id, &resource).await {
+        Ok(_) => Ok(true),
+        Err(error) => match error.kind {
+            HsErrorKind::NotFound(_) => Ok(false),
+            HsErrorKind::TooLarge { .. } => Ok(true),
+            _ => Err(error.into()),
+        },
     }
 }
 
