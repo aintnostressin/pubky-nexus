@@ -456,6 +456,8 @@ struct MappedUsersPost {
     event_uri: String,
     store: Arc<dyn RetryStore>,
     processor: Arc<RetryProcessor>,
+    /// A processor over the same queue whose homeserver holds the post no more.
+    once_gone: Arc<RetryProcessor>,
     _files: tempfile::TempDir,
     _shutdown_tx: watch::Sender<bool>,
 }
@@ -488,6 +490,12 @@ impl MappedUsersPost {
             store.clone(),
             create_test_config(10, 50, 60, 3600, 60, 3600),
             default_handler(client, &files, store.clone()),
+            shutdown_rx.clone(),
+        );
+        let once_gone = build_processor(
+            store.clone(),
+            create_test_config(10, 50, 60, 3600, 60, 3600),
+            default_handler(MockHomeserverClient::default(), &files, store.clone()),
             shutdown_rx,
         );
 
@@ -497,6 +505,7 @@ impl MappedUsersPost {
             event_uri,
             store,
             processor,
+            once_gone,
             _files: files,
             _shutdown_tx: shutdown_tx,
         })
@@ -504,6 +513,23 @@ impl MappedUsersPost {
 
     /// Queues one ready entry for the post, read from `origin`, and runs a retry pass.
     async fn retry(&self, event_type: EventType, origin: &PubkyId) -> Result<()> {
+        self.retry_through(&self.processor, event_type, origin)
+            .await
+    }
+
+    /// [`Self::retry`] of the post's DEL once `origin` holds the post no more. While it held
+    /// the post a retried DEL would be left unapplied whatever the user's mapping.
+    async fn retry_del_once_gone(&self, origin: &PubkyId) -> Result<()> {
+        self.retry_through(&self.once_gone, EventType::Del, origin)
+            .await
+    }
+
+    async fn retry_through(
+        &self,
+        processor: &Arc<RetryProcessor>,
+        event_type: EventType,
+        origin: &PubkyId,
+    ) -> Result<()> {
         self.store
             .put(&RetryEvent {
                 event_type,
@@ -511,7 +537,7 @@ impl MappedUsersPost {
                 ..ready_put_entry(&self.event_uri, 0)
             })
             .await?;
-        self.processor.clone().run_internal().await?;
+        processor.clone().run_internal().await?;
         Ok(())
     }
 
@@ -550,10 +576,11 @@ async fn test_retry_of_a_user_mapped_to_another_homeserver_is_removed_and_nothin
     Ok(())
 }
 
-/// A DEL fetches nothing, so a queued one removed the item whatever the user's new
-/// homeserver holds, what they took along included. It is removed with the entry instead
-/// and the post stays indexed. The cost: a delete of something they did not take along is
-/// lost, and that item stays indexed like anything else left on the old homeserver.
+/// A DEL asks only the homeserver it was read from, so a queued one of an item gone from
+/// there removed the item whatever the user's new homeserver holds, what they took along
+/// included. It is removed with the entry instead and the post stays indexed. The cost: a
+/// delete of something they did not take along is lost, and that item stays indexed like
+/// anything else left on the old homeserver.
 #[tokio_shared_rt::test(shared)]
 async fn test_retry_of_a_del_of_a_user_mapped_to_another_homeserver_is_removed_and_the_post_stays_indexed(
 ) -> Result<()> {
@@ -562,7 +589,7 @@ async fn test_retry_of_a_del_of_a_user_mapped_to_another_homeserver_is_removed_a
     post.retry(EventType::Put, &origin).await?;
 
     set_user_homeserver(&post.user_id, &elsewhere).await?;
-    post.retry(EventType::Del, &origin).await?;
+    post.retry_del_once_gone(&origin).await?;
 
     assert_eq!(
         post.outcome().await?,
