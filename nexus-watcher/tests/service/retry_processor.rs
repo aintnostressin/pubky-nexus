@@ -3628,6 +3628,70 @@ async fn test_del_is_applied_unless_a_put_indexes_what_its_path_holds() -> Resul
     Ok(())
 }
 
+/// The path of a DEL holds an object whose PUT fails with an error an event is tried again
+/// for: a file whose blob the homeserver cannot serve right now. The DEL fails the same way,
+/// the file stays indexed, and no line is stored.
+#[tokio_shared_rt::test(shared)]
+async fn test_del_fails_while_the_put_of_what_its_path_holds_is_tried_again() -> Result<()> {
+    setup().await?;
+    let user = random_pubky_id();
+    let user_id = user.to_string();
+    UserDetails::from_pubky(user).put_to_graph().await?;
+    let blob = PubkyAppBlob::new(format!("Retry:DelOfHeldFile:{user_id}").into_bytes());
+    let blob_uri = blob_uri_builder(user_id.clone(), blob.create_id());
+    let file = PubkyAppFile {
+        name: "held.png".to_string(),
+        content_type: "image/png".to_string(),
+        src: blob_uri.clone(),
+        size: blob.0.len(),
+        created_at: Utc::now().timestamp_millis(),
+    };
+    let file_id = file.create_id();
+    let file_uri = v0_file_uri_builder(user_id.clone(), file_id.clone());
+    let record = serde_json::to_vec(&file)?;
+    let store = new_in_memory_store();
+    let files = tempfile::TempDir::new()?;
+    let hs_id = test_homeserver_id();
+    let holding_the_file = default_handler(
+        MockHomeserverClient::default()
+            .with_resource(&file_uri, record.clone())
+            .with_resource(&blob_uri, blob.0.clone()),
+        &files,
+        store.clone(),
+    );
+    retrieve_and_handle_event_line(&format!("PUT {file_uri}"), &hs_id, holding_the_file).await?;
+
+    let unavailable = HsErrorKind::ServerError(503, "unavailable".to_string());
+    let without_the_blob = default_handler(
+        MockHomeserverClient::default()
+            .with_resource(&file_uri, record)
+            .with_resource_error(&blob_uri, unavailable),
+        &files,
+        store,
+    );
+    let del = format!("DEL {file_uri}");
+    let error = retrieve_and_handle_event_line(&del, &hs_id, without_the_blob)
+        .await
+        .expect_err("the PUT of the file cannot be finished now");
+
+    assert!(
+        RetryScheduler::should_enqueue_related_event(&error),
+        "{error:?}"
+    );
+    let indexed = FileDetails::get_by_ids(&[&[user_id.as_str(), file_id.as_str()]])
+        .await?
+        .pop()
+        .flatten();
+    assert!(indexed.is_some(), "the file stays indexed");
+    let (lines, _) = EventLine::get_from_index(None, usize::MAX).await?;
+    let stored_line = EventLine::new(&del, &hs_id);
+    assert!(!lines.iter().any(|line| line == stored_line.as_str()));
+
+    exec_single_row(queries::del::delete_file(&user_id, &file_id)).await?;
+    exec_single_row(queries::del::delete_user(&user_id)).await?;
+    Ok(())
+}
+
 // ============================================================================
 // A failed flip step is queued without limit while the user is `v0`
 // `FlipFailed` wraps whatever failed inside the flip step, and its retry class is
