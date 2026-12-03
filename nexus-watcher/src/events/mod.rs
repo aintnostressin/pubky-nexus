@@ -13,7 +13,7 @@ pub use event::{Event, EventType, ParseResult};
 pub use target::EventTarget;
 
 use crate::errors::EventProcessorError;
-use crate::homeserver::{HomeserverClient, HsErrorKind};
+use crate::homeserver::HomeserverClient;
 use crate::service::indexer::HsMapping;
 use crate::METER_NAME;
 use nexus_common::models::takedown::is_taken_down;
@@ -45,7 +45,7 @@ pub(crate) use gate::{confirm_flip, is_flip};
 use handlers::utils::bounded;
 use inputs::{ReferenceTarget, ResourceKey, TagInput};
 pub use moderation::Moderation;
-use retry::{RedisRetryStore, RetryStore};
+use retry::{RedisRetryStore, RetryScheduler, RetryStore};
 use route::resolve_reference;
 use translation::{
     translate_del, translate_put, translate_put_from_path, TranslatedDel, TranslatedPut,
@@ -123,6 +123,61 @@ impl DefaultEventHandler {
             Arc::new(RedisRetryStore::new()),
         )
     }
+
+    /// Puts the object the path of the DEL `event` holds on `homeserver_id`, as the object's
+    /// own PUT event does, and returns whether it did: the index then holds what the path
+    /// holds, and the DEL tells of an older state of it.
+    ///
+    /// `false` when there is nothing a PUT indexes: the path is empty, or holds an object a PUT
+    /// is refused for (an invalid one, or a post with other parents than the indexed post's,
+    /// which is another post and not an edit of it). The DEL then stands, so a user's delete
+    /// is never lost to what they wrote there since. A failure a PUT is tried again for fails
+    /// the DEL the same way.
+    async fn puts_held_object(
+        &self,
+        event: &Event,
+        homeserver_id: &PubkyId,
+    ) -> Result<bool, EventProcessorError> {
+        // Asked first: a PUT that already has the object's bytes fetches nothing, and would
+        // take an empty path for one that holds them.
+        if !holds_object(event, self.client.as_ref(), homeserver_id).await? {
+            return Ok(false);
+        }
+        let put = handle_put_event(
+            event,
+            self.files_path.as_path(),
+            self.moderation.clone(),
+            self.ingestor.clone(),
+            self.client.as_ref(),
+            homeserver_id,
+        )
+        .await;
+        not_tried_again(put.map(|()| true))
+    }
+}
+
+/// Whether the path of `event` holds an object on `homeserver_id` now. One over the resource
+/// cap is an object: a file can be.
+async fn holds_object(
+    event: &Event,
+    client: &dyn HomeserverClient,
+    homeserver_id: &PubkyId,
+) -> Result<bool, EventProcessorError> {
+    let resource: PubkyResource = event.uri.parse()?;
+    let fetched = client.get_resource(homeserver_id, &resource).await;
+    match fetched.map_err(EventProcessorError::from) {
+        Ok(_) | Err(EventProcessorError::FetchSizeExceeded(..)) => Ok(true),
+        Err(error) => not_tried_again(Err(error)),
+    }
+}
+
+/// `false` for a failure that is final: nothing to find, or nothing that will be indexed. A
+/// failure an event is tried again for stays one.
+fn not_tried_again(found: Result<bool, EventProcessorError>) -> Result<bool, EventProcessorError> {
+    match found {
+        Err(error) if !RetryScheduler::should_enqueue_related_event(&error) => Ok(false),
+        found => found,
+    }
 }
 
 #[async_trait::async_trait]
@@ -172,10 +227,10 @@ impl EventHandler for DefaultEventHandler {
             }
             EventType::Del => {
                 // The DEL tells of an older state of its path: a PUT after it wrote the
-                // object that is there, and the index holds that already. Applying the DEL
-                // would remove it, and the PUT, read again, would add it back as new, with
-                // its notifications. Acknowledged, and its line is not stored.
-                if holds_object(event, self.client.as_ref(), homeserver_id).await? {
+                // object that is there, and the index holds that now. Applying the DEL would
+                // remove it, and the PUT, read again, would add it back as new, with its
+                // notifications. Acknowledged, and its line is not stored.
+                if self.puts_held_object(event, homeserver_id).await? {
                     debug!(event.uri = %event.uri, "The path holds an object again; skipping DEL");
                     return Ok(());
                 }
@@ -341,24 +396,6 @@ pub async fn remove_if_taken_down(
     {
         Ok(()) | Err(EventProcessorError::SkipIndexing) => Ok(true),
         Err(e) => Err(e),
-    }
-}
-
-/// Whether the path of `event` holds an object on `homeserver_id`, the homeserver that
-/// delivered it, now. An object over the resource cap is one all the same.
-async fn holds_object(
-    event: &Event,
-    client: &dyn HomeserverClient,
-    homeserver_id: &PubkyId,
-) -> Result<bool, EventProcessorError> {
-    let resource: PubkyResource = event.uri.parse()?;
-    match client.get_resource(homeserver_id, &resource).await {
-        Ok(_) => Ok(true),
-        Err(error) => match error.kind {
-            HsErrorKind::NotFound(_) => Ok(false),
-            HsErrorKind::TooLarge { .. } => Ok(true),
-            _ => Err(error.into()),
-        },
     }
 }
 

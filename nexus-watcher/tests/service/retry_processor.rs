@@ -19,6 +19,7 @@ use chrono::Utc;
 use nexus_common::config::EventRetryConfig;
 use nexus_common::db::kv::RedisOps;
 use nexus_common::db::{exec_single_row, queries};
+use nexus_common::models::event::EventLine;
 use nexus_common::models::file::FileDetails;
 use nexus_common::models::homeserver::Homeserver;
 use nexus_common::models::post::{PostCounts, PostDetails};
@@ -3540,28 +3541,46 @@ async fn test_pubky_app_del_of_a_v0_user_without_a_queued_flip_is_handled() -> R
     Ok(())
 }
 
-/// A DEL is applied only when its path holds nothing on the homeserver that delivered it. While
-/// an object is there, one over the resource cap included, the DEL is acknowledged and the
-/// post kept. A homeserver that cannot say fails the event, and the post is kept.
+/// A DEL of a path that holds an object on the homeserver that delivered it is handled as the
+/// PUT of that object: the post is kept, and the DEL's line is not stored. When no PUT indexes
+/// what is there (nothing, an invalid object, one over the resource cap, one the homeserver
+/// refuses to serve) the DEL is applied and its line stored. A homeserver that cannot say
+/// fails the event, and the post is kept.
 #[tokio_shared_rt::test(shared)]
-async fn test_del_is_applied_only_when_its_path_holds_nothing() -> Result<()> {
+async fn test_del_is_applied_unless_a_put_indexes_what_its_path_holds() -> Result<()> {
     setup().await?;
-    let too_large = HsErrorKind::TooLarge { got: 2, max: 1 };
-    let unavailable = HsErrorKind::ServerError(503, "unavailable".to_string());
     // What the homeserver answers for the path: a body, a failure, or nothing there
     type Answer = Option<Result<Vec<u8>, HsErrorKind>>;
-    let cases: [(&str, Answer, bool, bool); 4] = [
-        ("an object", Some(Ok(b"{}".to_vec())), true, true),
-        ("an object over the cap", Some(Err(too_large)), true, true),
-        ("no answer", Some(Err(unavailable)), false, true),
-        ("nothing", None, true, false),
+    const CONTENT: &str = "Retry:DelOfHeldPath";
+    let (handled, failed, kept, deleted) = (true, false, true, false);
+    let the_post = serde_json::to_vec(&pubky_app_post("", CONTENT).0)?;
+    let too_large = HsErrorKind::TooLarge { got: 2, max: 1 };
+    let refused = HsErrorKind::Rejected(403, "forbidden".to_string());
+    let unavailable = HsErrorKind::ServerError(503, "unavailable".to_string());
+    let cases: [(&str, Answer, bool, bool); 6] = [
+        ("the post", Some(Ok(the_post)), handled, kept),
+        (
+            "an invalid object",
+            Some(Ok(b"{}".to_vec())),
+            handled,
+            deleted,
+        ),
+        (
+            "an object over the cap",
+            Some(Err(too_large)),
+            handled,
+            deleted,
+        ),
+        ("a refusal", Some(Err(refused)), handled, deleted),
+        ("no answer", Some(Err(unavailable)), failed, kept),
+        ("nothing", None, handled, deleted),
     ];
 
-    for (held, answer, handled, kept) in cases {
+    for (held, answer, is_handled, is_kept) in cases {
         let user = random_pubky_id();
         let user_id = user.to_string();
         UserDetails::from_pubky(user.clone()).put_to_graph().await?;
-        let (post, post_id, post_uri) = pubky_app_post(&user_id, "Retry:DelOfHeldPath");
+        let (post, post_id, post_uri) = pubky_app_post(&user_id, CONTENT);
         let store = new_in_memory_store();
         let files = tempfile::TempDir::new()?;
         let holding_the_post = default_handler(
@@ -3578,15 +3597,30 @@ async fn test_del_is_applied_only_when_its_path_holds_nothing() -> Result<()> {
             Some(Err(kind)) => MockHomeserverClient::default().with_resource_error(&post_uri, kind),
             None => MockHomeserverClient::default(),
         };
-        let handler = default_handler(client, &files, store);
-        let result =
-            retrieve_and_handle_event_line(&format!("DEL {post_uri}"), &hs_id, handler).await;
+        let client = Arc::new(client);
+        let handler = default_handler(client.clone(), &files, store);
+        let del = format!("DEL {post_uri}");
+        let result = retrieve_and_handle_event_line(&del, &hs_id, handler).await;
 
-        assert_eq!(result.is_ok(), handled, "{held}: {result:?}");
+        assert_eq!(result.is_ok(), is_handled, "{held}: {result:?}");
         let post_kept = PostDetails::get_from_graph(&user_id, &post_id)
             .await?
             .is_some();
-        assert_eq!(post_kept, kept, "{held}");
+        assert_eq!(post_kept, is_kept, "{held}");
+        let fetches = client.fetched_from().await;
+        let from_the_deliverer = (Some(hs_id.to_string()), post_uri.clone());
+        assert!(
+            !fetches.is_empty() && fetches.iter().all(|fetch| *fetch == from_the_deliverer),
+            "{held}: asked of the homeserver that delivered the DEL, got {fetches:?}"
+        );
+        let (lines, _) = EventLine::get_from_index(None, usize::MAX).await?;
+        let stored_line = EventLine::new(&del, &hs_id);
+        let line_stored = lines.iter().any(|line| line == stored_line.as_str());
+        let applied = is_handled && !is_kept;
+        assert_eq!(
+            line_stored, applied,
+            "{held}: only an applied DEL is stored"
+        );
 
         exec_single_row(queries::del::delete_post(&user_id, &post_id)).await?;
         exec_single_row(queries::del::delete_user(&user_id)).await?;
