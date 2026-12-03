@@ -4,7 +4,7 @@
 
 use anyhow::{ensure, Result};
 use nexus_common::models::user::RecheckOutcome;
-use pubky::{Keypair, Pubky};
+use pubky::{Keypair, Pubky, PubkySession};
 use serde_json::{json, Value};
 
 use crate::harness::{Layout, MigrationTest};
@@ -16,6 +16,10 @@ use crate::layout::in_each_layout;
 struct Neighbours {
     mover: Keypair,
     scout: Keypair,
+    /// The scout's post the mover replied to and tagged.
+    topic: String,
+    /// The mover's post the scout replied to and tagged.
+    first_post: String,
     /// The mover's device, which resolves A.
     device_a: Pubky,
 }
@@ -58,6 +62,8 @@ impl Neighbours {
         Ok(Self {
             mover,
             scout,
+            topic,
+            first_post: posts[0].clone(),
             device_a,
         })
     }
@@ -135,38 +141,75 @@ async fn a_copy_read_per_user_on_the_primary_counts_and_notifies_nothing_twice(
     Ok(())
 }
 
+/// What a mover removed and wrote again at the same path.
+#[derive(Clone, Copy)]
+enum Rewritten {
+    /// Their follow of the scout.
+    Follow,
+    /// Their tag on the scout's post.
+    Tag,
+    /// Their post the scout replied to and tagged.
+    Post,
+}
+
+impl Rewritten {
+    async fn remove(
+        self,
+        t: &MigrationTest,
+        pair: &Neighbours,
+        session: &PubkySession,
+    ) -> Result<()> {
+        let scout_id = pair.scout.public_key().to_z32();
+        match self {
+            Self::Follow => t.unfollow(session, &scout_id).await,
+            Self::Tag => {
+                let topic = t.post_uri(&pair.scout, &pair.topic);
+                t.untag(session, topic, "nice").await
+            }
+            Self::Post => t.delete_post(session, &pair.first_post).await,
+        }
+    }
+
+    async fn write_again(
+        self,
+        t: &MigrationTest,
+        pair: &Neighbours,
+        session: &PubkySession,
+    ) -> Result<()> {
+        let scout_id = pair.scout.public_key().to_z32();
+        match self {
+            Self::Follow => t.follow(session, &scout_id).await,
+            Self::Tag => {
+                let topic = t.post_uri(&pair.scout, &pair.topic);
+                t.tag(session, topic, "nice").await
+            }
+            Self::Post => t.edit_post(session, &pair.first_post, "first").await,
+        }
+    }
+}
+
 /// The new homeserver can hold the mover's history and not only its outcome:
 /// a copy made event by event, or a client that wrote to both homeservers. The
-/// mover unfollowed the scout and followed them again; nexus read both on A
-/// and told the scout each time. B holds the follow, its removal and the
-/// follow again, and nexus reads them from B's first event. Nothing it holds
-/// changes and the scout is told nothing more.
-///
-/// Every count, post and tag stays as it was, but the scout's two
-/// notifications, of the friend lost and of the new friend, are issued again
-/// as the newest (demonstrated, in both layouts). Reasoned from the handlers:
-/// the removal on B is applied to the follow nexus holds, the follow after it
-/// is new again, and neither notification is written once per event as a
-/// reply's or a mention's is. The stream alone does not tell this history
-/// from an unfollow and a follow made on B after the move.
-async fn a_copied_history_with_an_unfollow_tells_the_followee_nothing_again(
-    layout: Layout,
-) -> Result<()> {
+/// mover removed something and wrote it again at the same path; nexus read
+/// both on A and told the scout each time. B holds the object, its removal and
+/// the object again, and nexus reads them from B's first event. The removal
+/// is of an older state of the path, which holds the object again: it is not
+/// applied, so nothing nexus holds changes and the scout is told nothing more.
+async fn a_copied_history_that_rewrote(layout: Layout, what: Rewritten) -> Result<()> {
     let t = MigrationTest::setup_in(layout).await?;
     let pair = Neighbours::settle(&t).await?;
-    let scout_id = pair.scout.public_key().to_z32();
     let session_a = t.session(&pair.device_a, &pair.mover).await?;
-    t.unfollow(&session_a, &scout_id).await?;
+    what.remove(&t, &pair, &session_a).await?;
     t.index_external(&t.hs_a).await?;
-    t.follow(&session_a, &scout_id).await?;
+    what.write_again(&t, &pair, &session_a).await?;
     t.index_external(&t.hs_a).await?;
     let before = pair.derived(&t).await?;
 
     let (_device_b, session_b) = t
         .signup_and_copy(&pair.mover, &t.hs_b, "mover", &pair.device_a)
         .await?;
-    t.unfollow(&session_b, &scout_id).await?;
-    t.follow(&session_b, &scout_id).await?;
+    what.remove(&t, &pair, &session_b).await?;
+    what.write_again(&t, &pair, &session_b).await?;
     assert_eq!(
         t.recheck(&pair.mover).await?.outcome,
         RecheckOutcome::Switched
@@ -176,6 +219,26 @@ async fn a_copied_history_with_an_unfollow_tells_the_followee_nothing_again(
 
     assert_eq!(pair.derived(&t).await?, before);
     Ok(())
+}
+
+async fn a_copied_history_with_an_unfollow_tells_the_followee_nothing_again(
+    layout: Layout,
+) -> Result<()> {
+    a_copied_history_that_rewrote(layout, Rewritten::Follow).await
+}
+
+async fn a_copied_history_with_an_untag_tells_the_author_nothing_again(
+    layout: Layout,
+) -> Result<()> {
+    a_copied_history_that_rewrote(layout, Rewritten::Tag).await
+}
+
+/// In `social/v1` the post written again is a new version file, and the DEL of
+/// the first version, whose path stays empty, deletes the post (ADR 0003, E1).
+async fn a_copied_history_with_a_post_deleted_tells_its_replier_nothing_again(
+    layout: Layout,
+) -> Result<()> {
+    a_copied_history_that_rewrote(layout, Rewritten::Post).await
 }
 
 /// The scout replied to a post of the mover's, and the mover then edited the
@@ -274,9 +337,12 @@ async fn a_copy_keeps_the_time_of(layout: Layout, kind: &str) -> Result<()> {
 
 in_each_layout! {
     a_copy_read_on_the_new_homeserver_counts_and_notifies_nothing_twice,
-    #[ignore = "a replayed unfollow and follow tell the followee again; needs follow \
-                notifications a replay does not issue again"]
     a_copied_history_with_an_unfollow_tells_the_followee_nothing_again,
+    a_copied_history_with_an_untag_tells_the_author_nothing_again,
+    #[ignore_in_social_v1 = "the post written again is a new version, and the DEL of the first \
+                             deletes the post; needs a single version's DEL handled (ADR 0003, \
+                             E1)"]
+    a_copied_history_with_a_post_deleted_tells_its_replier_nothing_again,
     a_copy_read_per_user_on_the_primary_counts_and_notifies_nothing_twice,
     #[ignore_in_social_v1 = "the older versions of a copied post are applied as edits and its \
                              repliers told again; needs only the newest version of a post \

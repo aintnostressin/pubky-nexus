@@ -78,7 +78,7 @@ databases behind. If you must use the shared databases, rerun a failure on
   `signup`, `open_account` (a signup that writes no profile), `session`,
   `post`, `edit_post` (the post written over in `pubky.app`, a new version
   in `social/v1`), `delete_post`, `post_uri` (the address a reply or tag
-  names a post by), `follow`, `unfollow`, `tag`, `bookmark` (`pubky.app` only: a
+  names a post by), `follow`, `unfollow`, `tag`, `untag`, `bookmark` (`pubky.app` only: a
   `social/v1` bookmark is private and nexus never sees one), `upload` (a
   blob and the file record naming it in `pubky.app`, one file in
   `social/v1`), `write_profile`, `delete_profile`, `public_tree` (the
@@ -115,7 +115,7 @@ databases behind. If you must use the shared databases, rerun a failure on
 |---|---|---|
 | `switches.rs` | switches between two external homeservers | both |
 | `primary.rs` | switches to and from the primary | both; the stranger's mirror and the unbound user's wipe `pubky.app` only |
-| `replay.rs` | a copy read again counts, dates and notifies nothing twice, a copied history with an unfollow in it included | both; bookmarks `pubky.app` only |
+| `replay.rs` | a copy read again counts, dates and notifies nothing twice; neither does a copied history that removed a follow, a tag or a post and wrote it again | both; bookmarks and the rewritten post `pubky.app` only |
 | `wipe.rs` | the old homeserver wiped after the copy | both |
 | `stale.rs` | reads, retries and lookups that started before a switch | both |
 | `files.rs` | uploads across a switch | both; the record read before its blob `pubky.app` only |
