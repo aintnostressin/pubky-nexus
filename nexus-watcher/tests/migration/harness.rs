@@ -444,6 +444,12 @@ impl MigrationTest {
         self.put(session, self.layout.tag(uri, label)?).await
     }
 
+    pub async fn untag(&self, session: &PubkySession, uri: String, label: &str) -> Result<()> {
+        let (path, _) = self.layout.tag(uri, label)?;
+        session.storage().delete(path.as_str()).await?;
+        Ok(())
+    }
+
     /// `pubky.app` only: a `social/v1` bookmark is private, and nexus reads
     /// what the event streams carry, which is the public tree.
     pub async fn bookmark(&self, session: &PubkySession, uri: String) -> Result<()> {
