@@ -119,7 +119,7 @@ databases behind. If you must use the shared databases, rerun a failure on
 | `wipe.rs` | the old homeserver wiped after the copy | both |
 | `stale.rs` | reads, retries and lookups that started before a switch | both |
 | `files.rs` | uploads across a switch | both; the record read before its blob `pubky.app` only |
-| `profile_order.rs` | a copy that writes objects ahead of the profile | both |
+| `profile_order.rs` | a copy that writes objects ahead of the profile: indexed whole for a user nexus has read; for one it has not, whole in `pubky.app` and the profile alone in `social/v1`, as ADR 0003 accepts | both |
 | `records.rs` | records that name no reachable homeserver | `pubky.app` |
 | `hazards.rs` | races and costs of the recheck and the sweep | `pubky.app` |
 

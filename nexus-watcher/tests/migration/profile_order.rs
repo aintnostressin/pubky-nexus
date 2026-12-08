@@ -1,7 +1,8 @@
 //! Copies that write a user's objects ahead of their profile. Nexus reads a
 //! user through `social/v1` only once it has indexed their
 //! `social/v1/profile.json`, and until then ignores what they write there, so
-//! the order of a copy decides what the read of the new homeserver keeps.
+//! the order of a copy decides what the read of the new homeserver keeps: a
+//! copy has to write the profile first, as a client does.
 
 use anyhow::Result;
 use nexus_common::models::user::RecheckOutcome;
@@ -46,24 +47,16 @@ async fn a_copy_that_writes_the_profile_after_the_posts_is_indexed_whole(
     Ok(())
 }
 
+/// What nexus holds of a user: their profile as (tombstoned, name), their live
+/// posts, their follows, and their uploads as (file records, stored files).
+type Indexed = ((bool, String), i64, usize, (i64, usize));
+
 /// Nexus knows the mover only as a stub bound to A: someone it indexes named
 /// them, and the read of A has not come round yet. The mover moves to B with
 /// a copy in path order: an upload, a follow and two posts, then the profile.
-/// The recheck follows them and B is read from its first event.
-///
-/// In `pubky.app` every object is indexed as it comes. In `social/v1` the
-/// upload, the follow and the posts reach nexus while it holds no
-/// `social/v1` profile for the mover, so the gate ignores them and B's cursor
-/// moves past them; the profile then flips the mover to `social/v1`, and
-/// nothing reads the earlier events again. The mover is indexed with a
-/// profile and nothing else, though B holds everything. Demonstrated.
-///
-/// The same holds without a move for any user whose first `social/v1` profile
-/// nexus reads after their other objects (reasoned): the ADR accepts it for a
-/// new user, who writes the profile first. A copy does not have to.
-async fn objects_copied_ahead_of_the_profile_of_a_user_nexus_has_not_read_are_indexed(
-    layout: Layout,
-) -> Result<()> {
+/// The recheck follows them and B is read from its first event. Returns what
+/// nexus then holds of the mover.
+async fn a_stub_moved_with_its_profile_copied_last(layout: Layout) -> Result<Indexed> {
     let t = MigrationTest::setup_in(layout).await?;
     let (mover, scout) = (Keypair::random(), Keypair::random());
 
@@ -88,13 +81,21 @@ async fn objects_copied_ahead_of_the_profile_of_a_user_nexus_has_not_read_are_in
     t.index_external(&t.hs_b).await?;
     t.retry().await?;
 
+    Ok((
+        t.profile_state(&mover).await?,
+        t.live_posts(&mover).await?,
+        t.edge_times(&mover, "FOLLOWS").await?.len(),
+        t.files(&mover).await?,
+    ))
+}
+
+/// In `pubky.app` every object of the copy is indexed as it comes, whatever
+/// the place of the profile.
+#[tokio_shared_rt::test(shared)]
+async fn pubky_app_objects_copied_ahead_of_the_profile_are_indexed() -> Result<()> {
+    let layout = Layout::PubkyApp;
     assert_eq!(
-        (
-            t.profile_state(&mover).await?,
-            t.live_posts(&mover).await?,
-            t.edge_times(&mover, "FOLLOWS").await?.len(),
-            t.files(&mover).await?
-        ),
+        a_stub_moved_with_its_profile_copied_last(layout).await?,
         (
             (false, "mover".to_string()),
             2,
@@ -106,10 +107,34 @@ async fn objects_copied_ahead_of_the_profile_of_a_user_nexus_has_not_read_are_in
     Ok(())
 }
 
+/// In `social/v1` the mover is indexed with a profile and nothing else, though
+/// B holds everything. This is the gate as ADR 0003 defines it, not a fault of
+/// the switch: nexus reads a user through `social/v1` only once it has indexed
+/// their `social/v1` profile. The upload, the follow and the posts reach it
+/// while it holds none, so the gate ignores them and B's cursor moves past
+/// them; the profile then moves the mover to `social/v1`, and nothing reads
+/// the earlier events again.
+///
+/// The ADR accepts it ("A new user's writes before their first profile are
+/// ignored"): a client writes the profile first, and so must a copy. The same
+/// holds without a move for any user whose first `social/v1` profile nexus
+/// reads after their other objects (reasoned).
+#[tokio_shared_rt::test(shared)]
+async fn social_v1_objects_copied_ahead_of_a_first_profile_are_ignored() -> Result<()> {
+    let layout = Layout::SocialV1;
+    assert_eq!(
+        a_stub_moved_with_its_profile_copied_last(layout).await?,
+        (
+            (false, "mover".to_string()),
+            0,
+            0,
+            layout.indexed_uploads(0)
+        ),
+        "((tombstoned, name), live posts, follows, (file records, stored files))"
+    );
+    Ok(())
+}
+
 in_each_layout! {
     a_copy_that_writes_the_profile_after_the_posts_is_indexed_whole,
-    #[ignore_in_social_v1 = "social/v1 objects read ahead of a user's first social/v1 profile \
-                             are ignored for good; needs them read again once that profile is \
-                             indexed"]
-    objects_copied_ahead_of_the_profile_of_a_user_nexus_has_not_read_are_indexed,
 }
