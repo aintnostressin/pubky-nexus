@@ -1,5 +1,11 @@
 //! Switches to and from the primary homeserver, whose stream is bulk-indexed
 //! with one global cursor.
+//!
+//! The per-user read of the primary that these scenarios rely on is carried by
+//! this branch and is not on `main`, where the bulk stream loses what it skips.
+//! <https://github.com/pubky/pubky-nexus/pull/1290> fixes that on `main`: it
+//! retires the bulk stream and reads the primary per user, as any other
+//! homeserver.
 
 use anyhow::Result;
 use nexus_common::models::user::RecheckOutcome;
@@ -284,6 +290,9 @@ async fn a_stranger_who_mirrors_to_the_primary_stays_unknown_after_the_switch() 
 /// The external twin heals with the switch because the user is bound and
 /// only tombstoned. The window here is the time between a signup and the
 /// first sweep that binds the user.
+///
+/// <https://github.com/pubky/pubky-nexus/pull/1290> removes the case: without
+/// the bulk stream, a user of the primary who is not bound is not read at all.
 #[tokio_shared_rt::test(shared)]
 #[ignore = "the wipe of a primary user not bound yet is applied from a cached record after \
             they moved away; needs a fresh lookup before deletes of an unbound user are applied"]

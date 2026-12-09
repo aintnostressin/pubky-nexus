@@ -22,7 +22,10 @@ Your job is to find an order of events where that does not hold.
   cursor and events of users bound elsewhere are skipped for good. A user it
   skips is left to the primary's per-user read, which the external loop runs
   for those users only and which reads them once they are bound to the
-  primary. The bulk stream never takes them back.
+  primary. The bulk stream never takes them back. That per-user read is
+  carried by this branch only: on `main` the skipped events are lost until
+  https://github.com/pubky/pubky-nexus/pull/1290, which retires the bulk
+  stream and reads the primary per user (see `primary.rs`).
 - A user's objects live in one of two layouts: `pubky.app` (legacy) or
   `social/v1`. Nexus reads a user through `pubky.app` until it has indexed
   their `social/v1/profile.json`, through `social/v1` from then on, and

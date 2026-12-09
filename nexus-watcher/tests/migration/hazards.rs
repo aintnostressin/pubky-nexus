@@ -136,7 +136,10 @@ async fn recheck_by_a_stranger_changes_nothing() -> Result<()> {
 /// user to the primary's per-user read, which reads both once the user is
 /// bound to the primary: the copy changes nothing and the post is indexed.
 ///
-/// Without that read nothing read them afterwards, and the post was lost.
+/// Without that read nothing read them afterwards, and the post was lost. That
+/// is still so on `main`, until
+/// <https://github.com/pubky/pubky-nexus/pull/1290> reads the primary per user
+/// (see `primary.rs`).
 #[tokio_shared_rt::test(shared)]
 async fn switch_to_the_primary_reads_per_user_what_the_bulk_stream_skipped() -> Result<()> {
     let t = MigrationTest::setup().await?;

@@ -114,7 +114,9 @@ async fn a_copy_read_on_the_new_homeserver_counts_and_notifies_nothing_twice(
 }
 
 /// External to the primary. The bulk stream passes the copy over, and the
-/// per-user read of the primary reads it after the switch.
+/// per-user read of the primary reads it after the switch. On `main` that read
+/// comes with <https://github.com/pubky/pubky-nexus/pull/1290> (see
+/// `primary.rs`).
 async fn a_copy_read_per_user_on_the_primary_counts_and_notifies_nothing_twice(
     layout: Layout,
 ) -> Result<()> {
