@@ -200,6 +200,8 @@ impl Notification {
     }
 
     /// Stores the `NotificationBody` in the sorted set for the user using the timestamp as the score.
+    /// An identical notification already in the set takes the new timestamp. For what happens
+    /// to one post more than once: an edit, and the deletion that may follow it.
     async fn put_to_index(&self, user_id: &str) -> RedisResult<()> {
         let notification_body_json = serde_json::to_string(&self.body)
             .map_err(|e| RedisError::SerializationFailed(Box::new(e)))?;
@@ -216,7 +218,10 @@ impl Notification {
 
     /// Like [`Self::put_to_index`], but keeps an identical notification already in
     /// the set, timestamp included. The body carries no timestamp, so the event that
-    /// created it can be replayed (retry, recovery) without re-surfacing it.
+    /// created it can be replayed (retry, recovery, a history read again) without
+    /// re-surfacing it. The cost: nothing tells a replay from the same thing done again, so
+    /// a user who follows, unfollows and follows again, or puts a removed tag back, tells
+    /// the other user once.
     async fn put_to_index_once(&self, user_id: &str) -> RedisResult<()> {
         let notification_body_json = serde_json::to_string(&self.body)
             .map_err(|e| RedisError::SerializationFailed(Box::new(e)))?;
@@ -350,7 +355,7 @@ impl Notification {
         };
 
         let notification = Notification::new(body);
-        notification.put_to_index(followee_id).await
+        notification.put_to_index_once(followee_id).await
     }
 
     pub async fn lost_follow(
@@ -366,7 +371,7 @@ impl Notification {
             unfollowed_by: user_id.to_string(),
         };
         let notification = Notification::new(body);
-        notification.put_to_index(followee_id).await
+        notification.put_to_index_once(followee_id).await
     }
 
     pub async fn new_post_tag(
@@ -386,7 +391,7 @@ impl Notification {
             post_kind,
         };
         let notification = Notification::new(body);
-        notification.put_to_index(author_id).await
+        notification.put_to_index_once(author_id).await
     }
 
     pub async fn new_user_tag(
@@ -402,7 +407,7 @@ impl Notification {
             tag_label: label.to_string(),
         };
         let notification = Notification::new(body);
-        notification.put_to_index(tagged_user_id).await
+        notification.put_to_index_once(tagged_user_id).await
     }
 
     pub async fn new_post_untag(
@@ -422,7 +427,7 @@ impl Notification {
             post_kind,
         };
         let notification = Notification::new(body);
-        notification.put_to_index(author_id).await
+        notification.put_to_index_once(author_id).await
     }
 
     pub async fn new_user_untag(
@@ -438,7 +443,7 @@ impl Notification {
             tag_label: label.to_string(),
         };
         let notification = Notification::new(body);
-        notification.put_to_index(tagged_user_id).await
+        notification.put_to_index_once(tagged_user_id).await
     }
 
     pub async fn new_post_reply(
