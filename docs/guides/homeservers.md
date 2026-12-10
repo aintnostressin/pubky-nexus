@@ -159,7 +159,9 @@ to, and an `initial_backoff_secs` above `max_backoff_secs` waits
 `max_backoff_secs`.
 
 A failed read never moves the cursor past the event it failed on, so the next
-read starts from that event. The backoff is each user's own: an HS that is down
+read starts from that event. After a read that panicked, or whose cursor could
+not be stored, the cursor is where that read began: the next read handles again
+the events it had handled, and their lines are stored again. The backoff is each user's own: an HS that is down
 fails every one of its users' reads, and each of them backs off.
 
 A rate-limited fetch of an event's content ends the read at that event instead of
