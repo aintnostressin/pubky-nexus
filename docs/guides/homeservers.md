@@ -36,6 +36,15 @@ whose HS is slow or down, holds up nobody else. `UserTaskSupervisor` (task
 that is not stale, to an HS that is not blacklisted. There is no limit on the
 number of HSs read.
 
+Nor is there a limit on how many users are read at once. Every bound user has a
+task, and a user with a backlog is read again as soon as a read fills
+`key_based_events_limit`. Each read is one request to the user's HS and a few
+Neo4j and Redis calls, on the connection pools the API shares under
+`nexusd run`. Anyone can have a key read, by publishing an HS record for it and
+calling `PUT /v0/ingest/{user_id}`, so the load on Nexus and on an HS grows with
+the number of keys ingested. An HS that abuses this is stopped with
+[`external_hs_pk_blacklist`](#external_hs_pk_blacklist--hs-public-key-blacklist).
+
 Only bound users are read. A user is bound when the resolver
 ([Section 3](#3-user--hs-resolution)) or the user ingestor (an event referencing
 the user, or `PUT /v0/ingest/{user_id}`) records their `HOSTED_BY` edge.
