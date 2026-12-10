@@ -28,8 +28,9 @@ burst = 5
 
 [watcher]
 # A build that still reads the primary homeserver's `/events/` feed also requires
-# `homeserver`, `events_limit` and `primary_hs_monitoring_interval_ms`, which this
-# build ignores: add them back before rolling back to one.
+# `homeserver`, `events_limit`, `primary_hs_monitoring_interval_ms` and
+# `monitored_homeservers_limit`, which this build ignores: add them back before rolling
+# back to one.
 
 # Maximum events per read of a user, on every homeserver (max: 100)
 key_based_events_limit = 50

@@ -61,10 +61,12 @@ impl UserHsCursor {
     /// Advances a user's event cursor for `hs_id`, rejecting a value that would
     /// move it backward.
     ///
-    /// Read-then-write is not atomic but is race-free in practice: the per-user
-    /// event processor is its only caller, and a given `(user_id, hs_id)` pair is
-    /// read by one task at a time, one read after the other (the watcher starts a
-    /// user's task on a homeserver only once their earlier one there has ended).
+    /// Read-then-write is not atomic but is race-free in practice. The per-user
+    /// event processor calls it, and a given `(user_id, hs_id)` pair is read by one
+    /// task at a time, one read after the other (the watcher starts a user's task on
+    /// a homeserver only once their earlier one there has ended). The
+    /// `UserCursorsFromFeedCursor1796913199` migration calls it too, and must run
+    /// with the watcher stopped, so the two never write one pair side by side.
     /// Per-process only: the invariant would not survive running the watcher as
     /// several replicas.
     pub async fn write(user_id: &str, hs_id: &str, cursor: u64) -> RedisResult<()> {
