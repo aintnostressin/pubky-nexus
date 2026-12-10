@@ -41,6 +41,9 @@ impl PollTiming {
 /// - A failed read doubles the wait up to the max backoff. It starts from the poll interval
 ///   when the failure was ours ([`EventProcessorError::is_ours`]), and from the initial
 ///   backoff when it was the homeserver's or the user's. Any read that succeeds resets it.
+///
+/// No wait after a read that found nothing or failed is below the poll interval, whatever
+/// the idle interval and the backoffs are set to, so such a user is never read in a tight loop.
 #[derive(Debug)]
 pub struct PollSchedule {
     timing: PollTiming,
@@ -95,7 +98,10 @@ impl PollSchedule {
         };
         let doublings = 1u32.checked_shl(self.failures).unwrap_or(u32::MAX);
         self.failures = self.failures.saturating_add(1);
-        first.saturating_mul(doublings).min(self.timing.max_backoff)
+        first
+            .saturating_mul(doublings)
+            .min(self.timing.max_backoff)
+            .max(self.timing.poll_interval)
     }
 }
 
@@ -226,6 +232,41 @@ mod tests {
         schedule.wait_after(&homeserver_failure());
 
         assert_eq!(secs(&mut schedule, Ok(ReadOutcome::Idle)), 20);
+    }
+
+    /// Backoffs set to zero, or a max below the poll interval, do not have a user whose reads
+    /// fail read in a tight loop: the wait is the poll interval at least.
+    #[test]
+    fn a_failed_read_waits_the_poll_interval_at_least() {
+        let zero_backoffs = PollTiming {
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            ..timing()
+        };
+        let max_below_the_poll_interval = PollTiming {
+            max_backoff: Duration::from_secs(1),
+            ..timing()
+        };
+        for timing in [zero_backoffs, max_below_the_poll_interval] {
+            for failure in [homeserver_failure, our_failure] {
+                let mut schedule = PollSchedule::new(timing);
+
+                let waits: Vec<u64> = (0..3).map(|_| secs(&mut schedule, failure())).collect();
+
+                assert_eq!(waits, [5, 5, 5], "{timing:?}");
+            }
+        }
+    }
+
+    /// An initial backoff above the max waits the max from the first failure on.
+    #[test]
+    fn an_initial_backoff_above_the_max_waits_the_max() {
+        let mut schedule = PollSchedule::new(PollTiming {
+            initial_backoff: Duration::from_secs(7_200),
+            ..timing()
+        });
+
+        assert_eq!(secs(&mut schedule, homeserver_failure()), 3_600);
     }
 
     /// A read that has failed more times than a wait can double still waits the max backoff.
