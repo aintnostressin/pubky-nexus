@@ -38,9 +38,11 @@ number of HSs read.
 
 Nor is there a limit on how many users are read at once. Every bound user has a
 task, and a user with a backlog is read again as soon as a read fills
-`key_based_events_limit`. Each read is one request to the user's HS and a few
-Neo4j and Redis calls, on the connection pools the API shares under
-`nexusd run`. Anyone can have a key read, by publishing an HS record for it and
+`key_based_events_limit`. A read that finds nothing is one request to the user's
+HS. A read that finds events also fetches each event's content from the HS, and
+a file's blob, so a full read costs the HS about `key_based_events_limit` + 1
+requests, more with files, and each event its Neo4j and Redis writes, on the
+connection pools the API shares under `nexusd run`. Anyone can have a key read, by publishing an HS record for it and
 calling `PUT /v0/ingest/{user_id}`, so the load on Nexus and on an HS grows with
 the number of keys ingested. An HS that abuses this is stopped with
 [`external_hs_pk_blacklist`](#external_hs_pk_blacklist--hs-public-key-blacklist).
