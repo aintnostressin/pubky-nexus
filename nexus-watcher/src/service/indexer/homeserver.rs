@@ -1,4 +1,4 @@
-use super::{RunOutcome, TEventProcessor};
+use super::TEventProcessor;
 use crate::errors::EventProcessorError;
 use crate::events::retry::RetryScheduler;
 use crate::events::{Event, EventHandler};
@@ -247,7 +247,7 @@ impl TEventProcessor for HsEventProcessor {
         }
     }
 
-    async fn run_internal(self: Arc<Self>) -> Result<RunOutcome, EventProcessorError> {
+    async fn run_internal(self: Arc<Self>) -> Result<(), EventProcessorError> {
         let event_lines = self
             .poll_events()
             .await
@@ -260,7 +260,7 @@ impl TEventProcessor for HsEventProcessor {
             self.process_event_lines(event_lines).await?;
         }
 
-        Ok(RunOutcome::Completed)
+        Ok(())
     }
 }
 

@@ -368,7 +368,7 @@ async fn test_user_resurrection() -> Result<()> {
 }
 
 /// Resurrection on an external homeserver, read the way the watcher reads one: the
-/// key-based processor hands the profile DEL and the PUT that follows to the real
+/// per-user processor hands the profile DEL and the PUT that follows to the real
 /// handler. The PUT is only read if the tombstoned user stays on the homeserver's
 /// read list.
 #[tokio_shared_rt::test(shared)]

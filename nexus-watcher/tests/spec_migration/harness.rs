@@ -12,7 +12,7 @@ use nexus_common::config::EventRetryConfig;
 use nexus_common::db::PubkyConnector;
 use nexus_common::media::file_folder;
 use nexus_common::models::follow::{Followers, Following, UserFollows};
-use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
+use nexus_common::models::homeserver::Homeserver;
 use nexus_common::models::notification::Notification;
 use nexus_common::models::post::{PostStream, PostView};
 use nexus_common::models::tag::TagDetails;
@@ -26,9 +26,8 @@ use nexus_watcher::events::retry::{
 };
 use nexus_watcher::events::{DefaultEventHandler, EventHandler, Moderation};
 use nexus_watcher::homeserver::{HomeserverClient, PubkyHomeserverClient};
-use nexus_watcher::service::indexer::{KeyBasedEventProcessor, TEventProcessor};
-use nexus_watcher::service::runner::{UserNotFoundBackoff, UserResumePoints};
-use nexus_watcher::service::{HsEventProcessorRunner, TEventProcessorRunner, KEY_BASED_RUN_BUDGET};
+use nexus_watcher::service::user_hs_resolver::get_user_ids_by_homeserver;
+use nexus_watcher::service::{HsEventProcessorRunner, TEventProcessorRunner, UserEventProcessor};
 use nexus_watcher::EventProcessorError;
 use pubky::{ClientId, Keypair, PubkySession};
 use pubky_social_specs::legacy_v0::traits::{HasIdPath, HasPath, HashId, TimestampId};
@@ -61,7 +60,6 @@ pub struct SpecMigrationTest {
     ingestor: Arc<UserIngestor>,
     retry_queue: Arc<RetryQueue>,
     retry: Arc<RetryScheduler>,
-    not_found_backoff: Arc<UserNotFoundBackoff>,
     shutdown_rx: watch::Receiver<bool>,
     _shutdown_tx: watch::Sender<bool>,
     files: TempDir,
@@ -132,7 +130,6 @@ impl SpecMigrationTest {
             ingestor,
             retry_queue,
             retry,
-            not_found_backoff: Arc::new(UserNotFoundBackoff::default()),
             shutdown_rx,
             _shutdown_tx: shutdown_tx,
             files,
@@ -151,22 +148,22 @@ impl SpecMigrationTest {
             .run()
             .await
             .map_err(|e| anyhow!("{e:?}"))?;
-        Arc::new(KeyBasedEventProcessor {
-            homeserver_id: self.external.clone(),
-            limit: 100,
-            event_handler: self.handler.clone(),
-            client: self.client.clone(),
-            user_not_found_backoff: self.not_found_backoff.clone(),
-            hs_blacklist: HsBlacklist::default(),
-            retry_scheduler: self.retry.clone(),
-            shutdown_rx: self.shutdown_rx.clone(),
-            // One read at a time, each a full pass: nothing to resume
-            user_resume_points: Arc::new(UserResumePoints::default()),
-            budget: KEY_BASED_RUN_BUDGET,
-        })
-        .run()
-        .await
-        .map_err(|e| anyhow!("{e:?}"))
+        for user_id in get_user_ids_by_homeserver(&self.external).await? {
+            let processor = UserEventProcessor::new(
+                self.external.clone(),
+                user_id.parse()?,
+                100,
+                self.handler.clone(),
+                self.client.clone(),
+                self.retry.clone(),
+                self.shutdown_rx.clone(),
+            );
+            match processor.read().await {
+                Err(e) if e.should_not_retry_now() => return Err(anyhow!("{e:?}")),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// One pass of the retry processor over everything queued so far, as if every entry's

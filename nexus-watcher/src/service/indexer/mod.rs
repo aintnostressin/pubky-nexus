@@ -1,9 +1,9 @@
 mod homeserver;
-mod key_based;
+mod user;
 
 pub use homeserver::HsEventProcessor;
 pub(crate) use homeserver::HsMapping;
-pub use key_based::KeyBasedEventProcessor;
+pub use user::{ReadOutcome, UserEventProcessor, RATE_LIMITED_FETCH_ATTEMPTS};
 
 use std::{fmt::Display, future::Future, sync::Arc, time::Duration};
 
@@ -15,24 +15,11 @@ use crate::service::SLOW_RUN_THRESHOLD;
 use pubky_social_specs::PubkyId;
 use tracing::{debug, error, trace, warn, Instrument};
 
-/// How a run of an event processor ended when it did not fail.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RunOutcome {
-    /// The run ended without failing or spending its budget: it did the work it found, or
-    /// stopped early for shutdown.
-    Completed,
-    /// The run stopped at its budget with work left, keeping the cursors it reached. Not an
-    /// event failure: nothing is retried. See [`KeyBasedEventProcessor::budget`].
-    BudgetSpent,
-}
-
 /// Possible error types of an event processor run
 #[derive(Debug)]
 pub enum RunError {
     Internal(EventProcessorError),
     Panicked,
-    /// The run stopped at its budget, see [`RunOutcome::BudgetSpent`]
-    BudgetSpent,
 }
 
 impl RunError {
@@ -48,7 +35,6 @@ impl Display for RunError {
         match self {
             RunError::Internal(err) => write!(f, "Internal error: {err}"),
             RunError::Panicked => write!(f, "Execution panicked"),
-            RunError::BudgetSpent => write!(f, "Run budget spent"),
         }
     }
 }
@@ -102,8 +88,8 @@ pub trait TEventProcessor: Send + Sync + 'static {
 
     /// Runs the event processor asynchronously.
     ///
-    /// Returns how the run ended, or `Err(EventProcessorError)` on failure.
-    async fn run_internal(self: Arc<Self>) -> Result<RunOutcome, EventProcessorError>;
+    /// Returns `Err(EventProcessorError)` on failure.
+    async fn run_internal(self: Arc<Self>) -> Result<(), EventProcessorError>;
 
     /// How long a run of this event processor may take before it is logged as slow.
     ///
@@ -134,13 +120,24 @@ pub trait TEventProcessor: Send + Sync + 'static {
 
     /// Handles an error of event processing from event processing (e.g. logging, scheduling retries).
     ///
-    /// Called in the event processing loop.
+    /// Called in the event processing loop. By default [`Self::stop_or_queue`] decides; a
+    /// processor that stops its batch on more errors overrides this.
     ///
     /// Returns:
     /// - `Ok(())` - Continue processing the batch (errors not worth retrying are dropped, the
     ///   rest are queued for retry)
     /// - `Err(e)` - Stop processing and return error (for errors that should not be retried right now)
     async fn handle_error(
+        &self,
+        event: &Event,
+        error: EventProcessorError,
+    ) -> Result<(), EventProcessorError> {
+        self.stop_or_queue(event, error).await
+    }
+
+    /// Stops the batch on an error that should not be retried right now, drops one not worth
+    /// retrying, and queues the rest for retry.
+    async fn stop_or_queue(
         &self,
         event: &Event,
         error: EventProcessorError,
@@ -248,7 +245,7 @@ pub(crate) async fn run_on_own_task(
     instance_name: &'static str,
     homeserver: Option<&PubkyId>,
     slow_run_threshold: Duration,
-    run_internal: impl Future<Output = Result<RunOutcome, EventProcessorError>> + Send + 'static,
+    run_internal: impl Future<Output = Result<(), EventProcessorError>> + Send + 'static,
 ) -> Result<(), RunError> {
     let homeserver = homeserver.map(tracing::field::display);
     let span = tracing::info_span!(
@@ -290,8 +287,7 @@ pub(crate) async fn run_on_own_task(
         .map_err(|_| RunError::Panicked)?;
 
     match run_internal_result {
-        Ok(RunOutcome::Completed) => Ok(()),
-        Ok(RunOutcome::BudgetSpent) => Err(RunError::BudgetSpent),
+        Ok(()) => Ok(()),
         Err(e) => {
             error!(
                 service = %instance_name,

@@ -4,17 +4,15 @@ pub mod runner;
 pub mod stats;
 mod task_runner;
 pub mod user_hs_resolver;
+pub mod user_tasks;
 
 /// Module exports
-pub use constants::{
-    KEY_BASED_RUN_BUDGET, KEY_BASED_SLOW_RUN_MARGIN, SLOW_RUN_THRESHOLD, WATCHER_CONFIG_FILE_NAME,
-};
-pub use indexer::{
-    HsEventProcessor, KeyBasedEventProcessor, RunError, RunOutcome, TEventProcessor,
-};
-pub use runner::{HsEventProcessorRunner, KeyBasedEventProcessorRunner, TEventProcessorRunner};
+pub use constants::{SLOW_RUN_THRESHOLD, WATCHER_CONFIG_FILE_NAME};
+pub use indexer::{HsEventProcessor, ReadOutcome, RunError, TEventProcessor, UserEventProcessor};
+pub use runner::{HsEventProcessorRunner, TEventProcessorRunner};
 pub(crate) use task_runner::{run_periodic_tasks, PeriodicTask};
 pub use user_hs_resolver::UserHsResolverRunner;
+pub use user_tasks::UserTaskSupervisor;
 
 use crate::events::retry::{RetryProcessor, RetryScheduler};
 use crate::events::{DefaultEventHandler, EventHandler};
@@ -66,13 +64,14 @@ impl NexusWatcher {
     ///
     /// Currently runs four tasks, each on its own tick interval:
     /// 1. **Primary homeserver** ([`WatcherConfig::primary_hs_monitoring_interval_ms`]).
-    /// 2. **External homeservers** ([`WatcherConfig::external_hs_monitoring_interval_ms`]).
+    /// 2. **User tasks** ([`WatcherConfig::user_tasks_sync_interval_ms`]): keeps one task
+    ///    running per user hosted on an external homeserver, see [`UserTaskSupervisor`].
     /// 3. **User HS resolver** ([`WatcherConfig::hs_resolver_interval_ms`]).
     /// 4. **Retry processor** ([`WatcherConfig::retry_processor_interval_ms`]).
     ///
     /// All tasks listen for the shutdown signal to exit gracefully. If any task panics,
     /// an internal cancellation signal is sent so that sibling tasks can finish their
-    /// current iteration and exit.
+    /// current iteration and exit. The users' tasks are stopped and waited for last.
     ///
     /// The tasks share one [`HomeserverClient`], one event handler and one retry scheduler.
     ///
@@ -83,7 +82,7 @@ impl NexusWatcher {
         Homeserver::persist_if_unknown(config.homeserver.clone()).await?;
 
         let primary_hs_monitoring_interval_ms = config.primary_hs_monitoring_interval_ms;
-        let external_hs_monitoring_interval_ms = config.external_hs_monitoring_interval_ms;
+        let user_tasks_sync_interval_ms = config.user_tasks_sync_interval_ms;
         let hs_resolver_interval_ms = config.hs_resolver_interval_ms;
         let retry_processor_interval_ms = config.retry_processor_interval_ms;
 
@@ -102,7 +101,7 @@ impl NexusWatcher {
             retry_scheduler.clone(),
             shutdown_rx.clone(),
         ));
-        let key_based_runner = Arc::new(KeyBasedEventProcessorRunner::new(
+        let user_tasks = Arc::new(UserTaskSupervisor::new(
             &config,
             client.clone(),
             event_handler.clone(),
@@ -131,14 +130,13 @@ impl NexusWatcher {
                     async move { runner.run().await.map(|_| ()) }
                 },
             ),
-            PeriodicTask::new(
-                "external-homeservers",
-                external_hs_monitoring_interval_ms,
+            PeriodicTask::new("user-tasks", user_tasks_sync_interval_ms, {
+                let user_tasks = user_tasks.clone();
                 move || {
-                    let runner = key_based_runner.clone();
-                    async move { runner.run().await.map(|_| ()) }
-                },
-            ),
+                    let user_tasks = user_tasks.clone();
+                    async move { user_tasks.sync().await }
+                }
+            }),
             PeriodicTask::new("user-hs-resolver", hs_resolver_interval_ms, move || {
                 let runner = user_hs_resolver_runner.clone();
                 async move { runner.run().await }
@@ -150,6 +148,7 @@ impl NexusWatcher {
         ];
 
         let task_results = run_periodic_tasks(tasks, shutdown_rx).await;
+        user_tasks.shutdown().await;
 
         info!("Nexus Watcher shut down gracefully");
         task_results_into_result(task_results)

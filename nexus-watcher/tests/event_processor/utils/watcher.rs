@@ -19,9 +19,10 @@ use nexus_watcher::events::retry::{
 use nexus_watcher::events::{DefaultEventHandler, EventHandler};
 use nexus_watcher::events::{Event, ParseResult};
 use nexus_watcher::homeserver::{HomeserverClient, PubkyHomeserverClient};
+use nexus_watcher::service::user_hs_resolver::get_user_ids_by_homeserver;
 use nexus_watcher::service::HsEventProcessorRunner;
-use nexus_watcher::service::KeyBasedEventProcessorRunner;
 use nexus_watcher::service::TEventProcessorRunner;
+use nexus_watcher::service::UserEventProcessor;
 use pubky::ClientId;
 use pubky::Keypair;
 use pubky::PublicKey;
@@ -227,23 +228,26 @@ impl WatcherTest {
     }
 
     /// Reads the events of the users bound to `homeserver_id`, an external homeserver,
-    /// the way the watcher does: through a key-based processor sharing the primary
-    /// processor's client, handler and retry scheduler.
+    /// the way the watcher does: one read per user, through a per-user processor sharing the
+    /// primary processor's client, handler and retry scheduler. A read that fails for one
+    /// user is left to that user's next read, unless the failure stops reads for now.
     pub async fn process_external_homeserver(&self, homeserver_id: &PubkyId) -> Result<()> {
-        let runner = KeyBasedEventProcessorRunner::new(
-            &WatcherConfig::default(),
-            self.event_processor_runner.client.clone(),
-            self.event_processor_runner.event_handler.clone(),
-            self.event_processor_runner.retry_scheduler.clone(),
-            self.event_processor_runner.shutdown_rx.clone(),
-        );
-        runner
-            .build(homeserver_id.as_ref())
-            .await
-            .map_err(|e| anyhow!(e))?
-            .run()
-            .await
-            .map_err(|e| anyhow!(e))?;
+        let runner = &self.event_processor_runner;
+        for user_id in get_user_ids_by_homeserver(homeserver_id).await? {
+            let processor = UserEventProcessor::new(
+                homeserver_id.clone(),
+                user_id.parse()?,
+                WatcherConfig::default().key_based_events_limit,
+                runner.event_handler.clone(),
+                runner.client.clone(),
+                runner.retry_scheduler.clone(),
+                runner.shutdown_rx.clone(),
+            );
+            match processor.read().await {
+                Err(e) if e.should_not_retry_now() => return Err(anyhow!(e)),
+                _ => {}
+            }
+        }
         Ok(())
     }
 

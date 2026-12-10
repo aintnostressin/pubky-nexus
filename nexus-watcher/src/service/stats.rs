@@ -6,8 +6,6 @@ pub enum ProcessorRunStatus {
     Ok,
     Error,
     Panic,
-    BudgetSpent,
-    Skipped,
 }
 
 pub struct ProcessorRunStats {
@@ -55,19 +53,9 @@ impl RunAllProcessorsStats {
         self.count(ProcessorRunStatus::Panic)
     }
 
-    /// Number of homeservers whose run stopped at its budget
-    pub fn count_budget_spent(&self) -> usize {
-        self.count(ProcessorRunStatus::BudgetSpent)
-    }
-
     /// Number of homeservers where processing failed to start
     pub fn count_failed_to_build(&self) -> usize {
         self.count(ProcessorRunStatus::FailedToBuild)
-    }
-
-    /// Number of homeservers skipped due to backoff
-    pub fn count_skipped(&self) -> usize {
-        self.count(ProcessorRunStatus::Skipped)
     }
 }
 

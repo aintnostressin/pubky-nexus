@@ -8,7 +8,7 @@ use nexus_common::models::user::{set_user_homeserver, Epoch, UserDetails};
 use nexus_watcher::errors::EventProcessorError;
 use nexus_watcher::events::retry::RetryScheduler;
 use nexus_watcher::events::EventHandler;
-use nexus_watcher::service::{RunOutcome, TEventProcessor};
+use nexus_watcher::service::TEventProcessor;
 use pubky::Keypair;
 use pubky_social_specs::PubkyId;
 use tokio::sync::watch::Receiver;
@@ -47,7 +47,7 @@ impl TEventProcessor for MockEventProcessor {
         None
     }
 
-    async fn run_internal(self: Arc<Self>) -> Result<RunOutcome, EventProcessorError> {
+    async fn run_internal(self: Arc<Self>) -> Result<(), EventProcessorError> {
         // Simulate a long-running task if needed, but be responsive to shutdown
         // This simulates the processing of event lines, which can take a while but can be interrupted by the shutdown signal
         if let Some(sleep_duration) = self.sleep_duration {
@@ -55,13 +55,13 @@ impl TEventProcessor for MockEventProcessor {
             tokio::select! {
                 _ = tokio::time::sleep(sleep_duration) => {},
                 _ = shutdown_rx.changed() => {
-                    return Ok(RunOutcome::Completed);
+                    return Ok(());
                 }
             }
         }
 
         match &self.processor_status {
-            MockEventProcessorResult::Success => Ok(RunOutcome::Completed),
+            MockEventProcessorResult::Success => Ok(()),
             MockEventProcessorResult::Error(e) => Err(EventProcessorError::Generic(e.clone())),
             MockEventProcessorResult::Panic => panic!("Event processor panicked: unknown error"),
         }

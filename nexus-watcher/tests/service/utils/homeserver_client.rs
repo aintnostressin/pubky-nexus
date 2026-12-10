@@ -87,11 +87,6 @@ impl MockHomeserverClient {
         self
     }
 
-    pub fn with_user_results(mut self, results: Vec<(String, UserEventsResult)>) -> Self {
-        *self.user_events.get_mut() = results.into_iter().collect();
-        self
-    }
-
     pub fn with_homeserver_of(mut self, user: Keypair, hs: PubkyId) -> Self {
         self.homeserver_of = Some((user, Some(hs)));
         self

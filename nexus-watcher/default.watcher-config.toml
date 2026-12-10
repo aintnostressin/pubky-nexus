@@ -2,18 +2,25 @@
 homeserver = "8um71us3fyw6h8wbcxb5ar3rwusy1a6u49956ikzojg3gcwd1dty"
 # Maximum number of events to fetch per run from the primary homeserver (max: 1000)
 events_limit = 50
-# Maximum events per user per run for key-based (third-party) homeservers (max: 100)
+# Maximum events per read of a user on a key-based (third-party) homeserver (max: 100)
 key_based_events_limit = 50
-# Maximum number of monitored external homeservers.
-monitored_homeservers_limit = 50
 primary_hs_monitoring_interval_ms = 5000
-external_hs_monitoring_interval_ms = 5000
+# Each user on a key-based homeserver is read by their own task. Wait (ms) before a user is
+# read again after a read that found events; a read that filled key_based_events_limit is
+# followed at once.
+user_poll_interval_ms = 5000
+# Longest wait (ms) between the reads of a user with no new events. The wait doubles from
+# user_poll_interval_ms with every read that finds none.
+user_idle_poll_interval_ms = 300000
+# How often (ms) the users' tasks are brought in line with the graph: started for users newly
+# read, stopped for users no longer read.
+user_tasks_sync_interval_ms = 10000
 hs_resolver_interval_ms = 10000
 # Minimum time (ms) before a user's homeserver mapping is considered stale and therefore eligible to be re-resolved (default: 1 hour)
 hs_resolver_ttl = 3600000
-# Initial backoff duration (in seconds) after the first failure of a homeserver
+# Initial backoff duration (in seconds) after a failed read of a user's events
 initial_backoff_secs = 60
-# Maximum backoff duration (in seconds) for a failing homeserver
+# Maximum backoff duration (in seconds) for a user whose reads keep failing
 max_backoff_secs = 3600
 retry_processor_interval_ms = 10000
 # Maximum allowed file size (in bytes) for ingested files.

@@ -62,10 +62,10 @@ impl UserHsCursor {
     /// move it backward. Mirrors `Homeserver::put_to_index` so both cursor types
     /// share one monotonicity rule.
     ///
-    /// Read-then-write is not atomic but is race-free in practice: the external-HS
-    /// event processor is its only caller, and it writes a given `(user_id, hs_id)`
-    /// pair from one run at a time (users are processed sequentially within a run,
-    /// and the watcher waits for each run to end before starting the next).
+    /// Read-then-write is not atomic but is race-free in practice: the per-user
+    /// event processor is its only caller, and a given `(user_id, hs_id)` pair is
+    /// read by one task at a time, one read after the other (the watcher starts a
+    /// user's task on a homeserver only once their earlier one there has ended).
     /// Per-process only: the invariant would not survive running the watcher as
     /// several replicas.
     pub async fn write(user_id: &str, hs_id: &str, cursor: u64) -> RedisResult<()> {
