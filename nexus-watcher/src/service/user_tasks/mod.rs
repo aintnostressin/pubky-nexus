@@ -303,15 +303,6 @@ mod tests {
 
     #[async_trait::async_trait]
     impl HomeserverClient for NothingNew {
-        async fn poll_events(
-            &self,
-            _hs: &PubkyId,
-            _cursor: u64,
-            _limit: u16,
-        ) -> Result<Vec<String>, HsError> {
-            Ok(Vec::new())
-        }
-
         async fn user_events(
             &self,
             _hs: &PubkyId,
