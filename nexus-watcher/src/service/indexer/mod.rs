@@ -20,12 +20,6 @@ pub enum RunError {
     Panicked,
 }
 
-impl RunError {
-    pub fn is_panic(&self) -> bool {
-        matches!(self, RunError::Panicked)
-    }
-}
-
 impl std::error::Error for RunError {}
 
 impl Display for RunError {
@@ -212,5 +206,66 @@ pub(crate) async fn run_on_own_task(
             );
             Err(RunError::Internal(e))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AN_HOUR: Duration = Duration::from_secs(3_600);
+
+    /// A run that panics is reported as such, and does not take its caller down.
+    #[tokio::test]
+    async fn a_run_that_panics_is_reported_as_panicked() {
+        let result =
+            run_on_own_task("Test", None, AN_HOUR, async { panic!("the run panics") }).await;
+
+        assert!(matches!(result, Err(RunError::Panicked)), "{result:?}");
+    }
+
+    /// A run that fails returns its error.
+    #[tokio::test]
+    async fn a_run_that_fails_returns_its_error() {
+        let failing = async { Err(EventProcessorError::Generic("the run fails".into())) };
+
+        let result = run_on_own_task("Test", None, AN_HOUR, failing).await;
+
+        assert!(
+            matches!(
+                &result,
+                Err(RunError::Internal(EventProcessorError::Generic(message)))
+                    if message == "the run fails"
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// A run past its threshold is waited for, not stopped. The warning is the only sign of a
+    /// run that never returns, so it repeats after every threshold, with how long the run has
+    /// been going.
+    #[tokio::test(start_paused = true)]
+    #[tracing_test::traced_test]
+    async fn a_slow_run_is_logged_at_every_threshold_and_waited_for() {
+        let slow = async {
+            tokio::time::sleep(Duration::from_secs(250)).await;
+            Ok(())
+        };
+
+        let result = run_on_own_task("Test", None, Duration::from_secs(60), slow).await;
+
+        assert!(result.is_ok(), "{result:?}");
+        logs_assert(|lines| {
+            for secs in [60, 120, 180, 240] {
+                let field = format!("running_for_secs={secs}");
+                if !lines
+                    .iter()
+                    .any(|line| line.contains(" WARN ") && line.contains(&field))
+                {
+                    return Err(format!("no WARN line with {field}"));
+                }
+            }
+            Ok(())
+        });
     }
 }
