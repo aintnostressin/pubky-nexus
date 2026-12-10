@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::time::Duration;
@@ -7,6 +8,7 @@ use tokio::sync::{oneshot, watch};
 use tracing::{debug, error, warn};
 
 use super::schedule::PollSchedule;
+use super::UserTaskKey;
 use crate::errors::EventProcessorError;
 use crate::service::indexer::ReadOutcome;
 
@@ -14,6 +16,7 @@ use crate::service::indexer::ReadOutcome;
 pub(super) type Jitter = fn(Duration) -> Duration;
 
 /// Reads one user again and again, with `read`, until told to stop or the watcher shuts down.
+/// `user` names them in what the task logs; no span lasts as long as the task does.
 ///
 /// The first read comes after `first_wait`, and each later one after the wait `schedule`
 /// gives for how the last one ended, spread by `jitter`. A failed read is logged and the user
@@ -22,6 +25,7 @@ pub(super) type Jitter = fn(Duration) -> Duration;
 /// are not handled again, up to the one that panics, more often than a failing homeserver is
 /// asked. A read in progress is not interrupted, so the task ends after it.
 pub(super) async fn run_user_task<R, Fut>(
+    user: UserTaskKey,
     mut read: R,
     mut schedule: PollSchedule,
     first_wait: Duration,
@@ -49,24 +53,41 @@ pub(super) async fn run_user_task<R, Fut>(
             _ = tokio::time::sleep(wait) => {}
         }
 
-        // The panic hook has already reported where the read panicked.
         let result = AssertUnwindSafe(read())
             .catch_unwind()
             .await
-            .unwrap_or_else(|_| {
-                error!("Reading the user's events panicked");
-                Err(EventProcessorError::internal_error("the read panicked"))
+            .unwrap_or_else(|panic| {
+                let panic = panic_text(panic.as_ref());
+                error!(
+                    user_id = %user.user_id, homeserver = %user.hs_id, panic,
+                    "Reading the user's events panicked",
+                );
+                Err(EventProcessorError::internal_error(format!(
+                    "the read panicked: {panic}"
+                )))
             });
         wait = jitter(schedule.wait_after(&result));
         if let Err(error) = result {
             warn!(
-                %error,
+                user_id = %user.user_id, homeserver = %user.hs_id, %error,
                 retry_in_secs = wait.as_secs(),
                 "Reading the user's events failed; reading them again later",
             );
         }
     }
-    debug!("User task ended");
+    debug!(user_id = %user.user_id, homeserver = %user.hs_id, "User task ended");
+}
+
+/// What a panic said: the message of a `panic!`, which is all a read's own code and its
+/// dependencies raise.
+fn panic_text(panic: &(dyn Any + Send)) -> &str {
+    if let Some(text) = panic.downcast_ref::<&str>() {
+        text
+    } else if let Some(text) = panic.downcast_ref::<String>() {
+        text
+    } else {
+        "a panic that carried no message"
+    }
 }
 
 #[cfg(test)]
@@ -77,6 +98,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tokio::task::JoinHandle;
     use tokio::time::Instant;
+    use tracing::Instrument;
 
     type ReadResult = Result<ReadOutcome, EventProcessorError>;
 
@@ -91,6 +113,13 @@ mod tests {
 
     fn no_jitter(wait: Duration) -> Duration {
         wait
+    }
+
+    fn user() -> UserTaskKey {
+        UserTaskKey {
+            user_id: "the-user".into(),
+            hs_id: "the-homeserver".into(),
+        }
     }
 
     /// A task whose reads answer `results` in order, then find nothing, and record how many
@@ -124,6 +153,7 @@ mod tests {
                 async move { result }
             };
             let handle = tokio::spawn(run_user_task(
+                user(),
                 read,
                 PollSchedule::new(timing()),
                 first_wait,
@@ -187,8 +217,10 @@ mod tests {
     }
 
     /// A read that panics does not end the task: the user is read again after the backoff of
-    /// a read the homeserver failed.
+    /// a read the homeserver failed. What the panic said is logged with the user it was for,
+    /// since the panic hook names none.
     #[tokio::test(start_paused = true)]
+    #[tracing_test::traced_test]
     async fn a_read_that_panics_is_a_failed_read() {
         let started = Instant::now();
         let reads = Arc::new(Mutex::new(Vec::new()));
@@ -206,20 +238,47 @@ mod tests {
         };
         let (_stop_tx, stop_rx) = oneshot::channel();
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-        let handle = tokio::spawn(run_user_task(
+        let task = run_user_task(
+            user(),
             read,
             PollSchedule::new(timing()),
             Duration::from_secs(3),
             no_jitter,
             stop_rx,
             shutdown_rx,
-        ));
+        );
+        // In the test's span, which is where `logs_assert` looks
+        let handle = tokio::spawn(task.in_current_span());
 
         run_until(70, started).await;
 
         // 3: first wait. 63: +60, the initial backoff. 68: the idle wait of 5.
         assert_eq!(*reads.lock().unwrap(), [3, 63, 68]);
         assert!(!handle.is_finished(), "a read that panicked ended the task");
+        logs_assert(|lines| {
+            let logged = |level: &str, texts: &[&str]| {
+                lines.iter().any(|line| {
+                    line.contains(level)
+                        && line.contains("user_id=the-user")
+                        && line.contains("homeserver=the-homeserver")
+                        && texts.iter().all(|text| line.contains(text))
+                })
+            };
+            let panic_logged = logged(" ERROR ", &["panic=\"the first read panics\""]);
+            let failure_logged = logged(
+                " WARN ",
+                &[
+                    "the read panicked: the first read panics",
+                    "retry_in_secs=60",
+                ],
+            );
+            match (panic_logged, failure_logged) {
+                (true, true) => Ok(()),
+                _ => Err(format!(
+                    "panic logged: {panic_logged}, failed read logged: {failure_logged}"
+                )),
+            }
+        });
     }
 
     /// Every wait the schedule gives goes through the jitter.

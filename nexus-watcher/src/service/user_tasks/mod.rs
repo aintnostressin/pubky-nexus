@@ -20,7 +20,7 @@ use pubky_social_specs::PubkyId;
 use tokio::sync::watch::Receiver;
 use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
-use tracing::{error, info, warn, Instrument};
+use tracing::{error, info, warn};
 
 use crate::events::retry::RetryScheduler;
 use crate::events::EventHandler;
@@ -208,22 +208,15 @@ impl UserTaskSupervisor {
             async move { processor.read().await }
         };
         let (stop_tx, stop_rx) = oneshot::channel();
-        let span = tracing::info_span!(
-            "user_task",
-            homeserver = %key.hs_id,
-            user_id = %key.user_id,
-        );
-        let handle = tokio::spawn(
-            run_user_task(
-                read,
-                PollSchedule::new(self.timing),
-                first_wait(self.timing.poll_interval),
-                jittered,
-                stop_rx,
-                self.shutdown_rx.clone(),
-            )
-            .instrument(span),
-        );
+        let handle = tokio::spawn(run_user_task(
+            key.clone(),
+            read,
+            PollSchedule::new(self.timing),
+            first_wait(self.timing.poll_interval),
+            jittered,
+            stop_rx,
+            self.shutdown_rx.clone(),
+        ));
         UserTask {
             stop_tx: Some(stop_tx),
             handle,
