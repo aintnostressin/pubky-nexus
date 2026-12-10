@@ -379,7 +379,10 @@ mod tests {
             cursor(&elsewhere, &hs_id).await,
         ];
         let second = start_users_from(&hs_id, 1200).await;
-        let bound_after_second = cursor(&bound, &hs_id).await;
+        let mut after_second = Vec::new();
+        for user in users {
+            after_second.push(cursor(user, &hs_id).await);
+        }
 
         clean_up(&hs_id, &users).await?;
         clean_up(&other_hs, &[]).await?;
@@ -393,8 +396,23 @@ mod tests {
         assert_eq!(elsewhere_cursor?, None);
         // Four of this test's users, and the other users bound nowhere in the shared graph
         assert!(first? >= 4);
-        assert_eq!(second?, 0, "a second run moved a cursor");
-        assert_eq!(bound_after_second?, Some(1200));
+        // A second run may move an unbound user another test has added since; of this
+        // test's own users it moves none.
+        second?;
+        let after_second: Vec<Option<isize>> =
+            after_second.into_iter().collect::<Result<_, _>>()?;
+        assert_eq!(
+            after_second,
+            [
+                Some(1200),
+                Some(1200),
+                Some(5_000),
+                Some(1200),
+                Some(1200),
+                None
+            ],
+            "a second run moved a cursor"
+        );
 
         Ok(())
     }
