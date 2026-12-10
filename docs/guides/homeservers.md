@@ -60,6 +60,15 @@ The `homeserver`, `events_limit`, `primary_hs_monitoring_interval_ms` (alias
 `monitored_homeservers_limit` fields are no longer read: a config file that still
 sets them loads, and they are ignored.
 
+**Upgrading from a build that read a homeserver's `/events/` feed.** That build
+kept one position for the whole homeserver; this one keeps a cursor per user, and
+reads a user with none from their first event. Stop the watcher, run
+`nexusd db migration run`, then start the new watcher: the
+`UserCursorsFromFeedCursor` migration starts every user of that homeserver, and
+every user bound to no homeserver yet, from the feed's position. Events the old
+watcher handles after the migration ran are handled again by the new one, so
+the old watcher must be stopped first ([migrations.md](migrations.md)).
+
 *Monitoring:* `watcher.user_tasks.running` (gauge) is the number of user tasks
 after the last sync with the graph, the ones told to stop and still finishing a
 read included.
