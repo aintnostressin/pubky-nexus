@@ -7,14 +7,14 @@ mod task;
 pub use schedule::{PollSchedule, PollTiming};
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
 use nexus_common::types::DynError;
 use nexus_common::WatcherConfig;
 use opentelemetry::global;
-use opentelemetry::metrics::Gauge;
+use opentelemetry::metrics::{Gauge, Meter};
 use pubky::PublicKey;
 use pubky_social_specs::PubkyId;
 use tokio::sync::watch::Receiver;
@@ -30,14 +30,32 @@ use crate::service::user_hs_resolver;
 use crate::METER_NAME;
 use task::run_user_task;
 
-/// User tasks the last [`UserTaskSupervisor::sync`] left running, the ones told to stop and
-/// still finishing a read included.
-static RUNNING_USER_TASKS: LazyLock<Gauge<u64>> = LazyLock::new(|| {
-    global::meter(METER_NAME)
-        .u64_gauge("watcher.user_tasks.running")
-        .with_description("User tasks running after the last sync with the graph")
-        .build()
-});
+/// Metrics of the user tasks, recorded on every [`UserTaskSupervisor::sync`].
+///
+/// Instruments come from the global meter, so they are no-ops until an
+/// `SdkMeterProvider` is installed.
+struct UserTaskMetrics {
+    /// User tasks the last sync left running, the ones told to stop and still finishing a
+    /// read included.
+    running: Gauge<u64>,
+}
+
+impl UserTaskMetrics {
+    /// Builds the instruments from the global meter.
+    fn new() -> Self {
+        Self::with_meter(global::meter(METER_NAME))
+    }
+
+    /// Builds the instruments from an explicit meter, for tests.
+    fn with_meter(meter: Meter) -> Self {
+        Self {
+            running: meter
+                .u64_gauge("watcher.user_tasks.running")
+                .with_description("User tasks running after the last sync with the graph")
+                .build(),
+        }
+    }
+}
 
 /// The user a task reads and the homeserver it reads them from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -75,6 +93,7 @@ pub struct UserTaskSupervisor {
     shutdown_rx: Receiver<bool>,
 
     tasks: Mutex<HashMap<UserTaskKey, UserTask>>,
+    metrics: UserTaskMetrics,
 }
 
 impl UserTaskSupervisor {
@@ -97,6 +116,7 @@ impl UserTaskSupervisor {
             retry_scheduler,
             shutdown_rx,
             tasks: Mutex::new(HashMap::new()),
+            metrics: UserTaskMetrics::new(),
         }
     }
 
@@ -152,7 +172,7 @@ impl UserTaskSupervisor {
             tasks.insert(key, task);
         }
 
-        RUNNING_USER_TASKS.record(tasks.len() as u64, &[]);
+        self.metrics.running.record(tasks.len() as u64, &[]);
         if started + stopped > 0 {
             info!(started, stopped, running = tasks.len(), "User tasks synced");
         }
@@ -262,6 +282,143 @@ fn jittered(wait: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::errors::EventProcessorError;
+    use crate::events::Event;
+    use crate::homeserver::{HsError, HsStreamEvent};
+    use nexus_common::db::PubkyClientResult;
+    use nexus_common::models::user::{
+        set_user_homeserver, PkdnsHomeserverResolver, PkdnsRecord, UserDetails,
+    };
+    use nexus_common::{StackConfig, StackManager};
+    use opentelemetry::metrics::MeterProvider;
+    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
+    use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
+    use pubky::{Keypair, PubkyResource};
+
+    /// A client every homeserver answers with nothing new.
+    struct NothingNew;
+
+    #[async_trait::async_trait]
+    impl PkdnsHomeserverResolver for NothingNew {
+        async fn resolve_record(&self, _user_pk: &PublicKey) -> PubkyClientResult<PkdnsRecord> {
+            Ok(PkdnsRecord::Missing)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HomeserverClient for NothingNew {
+        async fn poll_events(
+            &self,
+            _hs: &PubkyId,
+            _cursor: u64,
+            _limit: u16,
+        ) -> Result<Vec<String>, HsError> {
+            Ok(Vec::new())
+        }
+
+        async fn user_events(
+            &self,
+            _hs: &PubkyId,
+            _user: &PublicKey,
+            _cursor: u64,
+            _limit: u16,
+        ) -> Result<Vec<HsStreamEvent>, HsError> {
+            Ok(Vec::new())
+        }
+
+        async fn get_resource(
+            &self,
+            _hs: &PubkyId,
+            _resource: &PubkyResource,
+        ) -> Result<Vec<u8>, HsError> {
+            unreachable!("no event is handled")
+        }
+
+        async fn get_blob(
+            &self,
+            _hs: Option<&PubkyId>,
+            _resource: &PubkyResource,
+        ) -> Result<Vec<u8>, HsError> {
+            unreachable!("no event is handled")
+        }
+    }
+
+    struct HandlesNothing;
+
+    #[async_trait::async_trait]
+    impl EventHandler for HandlesNothing {
+        async fn handle(
+            &self,
+            _event: &Event,
+            _homeserver_id: &PubkyId,
+        ) -> Result<(), EventProcessorError> {
+            unreachable!("no event is read")
+        }
+    }
+
+    /// Reads the last data point of a u64 gauge, `None` when the instrument was not exported.
+    fn gauge_value(metrics: &[ResourceMetrics], name: &str) -> Option<u64> {
+        for resource_metrics in metrics {
+            for scope_metrics in resource_metrics.scope_metrics() {
+                for metric in scope_metrics.metrics().filter(|m| m.name() == name) {
+                    let AggregatedMetrics::U64(MetricData::Gauge(gauge)) = metric.data() else {
+                        continue;
+                    };
+                    return gauge.data_points().last().map(|point| point.value());
+                }
+            }
+        }
+        None
+    }
+
+    /// The gauge holds the tasks a sync left running. No task of a first sync can have ended
+    /// by the time it returns, so the users other tests add to the shared graph do not make
+    /// the two differ.
+    #[tokio_shared_rt::test(shared)]
+    async fn a_sync_records_the_tasks_it_left_running() -> Result<(), DynError> {
+        StackManager::setup(&StackConfig::default()).await?;
+        let homeserver_id = PubkyId::from(Keypair::random().public_key());
+        Homeserver::new(homeserver_id.clone())
+            .put_to_graph()
+            .await?;
+        let user_id = PubkyId::from(Keypair::random().public_key());
+        UserDetails::from_pubky(user_id.clone())
+            .put_to_graph()
+            .await?;
+        set_user_homeserver(&user_id, &homeserver_id).await?;
+        // Tasks whose first read is, with near certainty, hours away
+        let config = WatcherConfig {
+            user_poll_interval_ms: 1_000 * 3_600 * 24 * 365,
+            ..WatcherConfig::default()
+        };
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let mut supervisor = UserTaskSupervisor::new(
+            &config,
+            Arc::new(NothingNew),
+            Arc::new(HandlesNothing),
+            Arc::new(RetryScheduler::from_config(&config)),
+            shutdown_rx,
+        );
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        supervisor.metrics = UserTaskMetrics::with_meter(provider.meter("test"));
+
+        supervisor.sync().await?;
+        let running = supervisor.running().await.len();
+        provider.force_flush()?;
+        let exported = exporter.get_finished_metrics()?;
+        supervisor.shutdown().await;
+
+        assert!(running >= 1, "the user of this test has a task");
+        assert_eq!(
+            gauge_value(&exported, "watcher.user_tasks.running"),
+            Some(running as u64)
+        );
+
+        Ok(())
+    }
 
     #[test]
     fn first_wait_is_within_one_poll_interval() {
