@@ -1,8 +1,10 @@
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
+use futures::FutureExt;
 use tokio::sync::{oneshot, watch};
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use super::schedule::PollSchedule;
 use crate::errors::EventProcessorError;
@@ -15,8 +17,10 @@ pub(super) type Jitter = fn(Duration) -> Duration;
 ///
 /// The first read comes after `first_wait`, and each later one after the wait `schedule`
 /// gives for how the last one ended, spread by `jitter`. A failed read is logged and the user
-/// is read again after its backoff: the task never ends on an error. A read in progress is
-/// not interrupted, so the task ends after it.
+/// is read again after its backoff: the task never ends on an error. A read that panics
+/// counts as one that failed on the homeserver's side, so events that make a handler panic
+/// are not handled again, up to the one that panics, more often than a failing homeserver is
+/// asked. A read in progress is not interrupted, so the task ends after it.
 pub(super) async fn run_user_task<R, Fut>(
     mut read: R,
     mut schedule: PollSchedule,
@@ -45,7 +49,14 @@ pub(super) async fn run_user_task<R, Fut>(
             _ = tokio::time::sleep(wait) => {}
         }
 
-        let result = read().await;
+        // The panic hook has already reported where the read panicked.
+        let result = AssertUnwindSafe(read())
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| {
+                error!("Reading the user's events panicked");
+                Err(EventProcessorError::internal_error("the read panicked"))
+            });
         wait = jitter(schedule.wait_after(&result));
         if let Err(error) = result {
             warn!(
@@ -173,6 +184,42 @@ mod tests {
         // 5 then 10. 83: +60 after the failure. 103: the idle wait goes on from 20.
         assert_eq!(task.reads(), [3, 3, 8, 13, 23, 83, 103, 143]);
         assert!(!task.handle.is_finished(), "a failed read ended the task");
+    }
+
+    /// A read that panics does not end the task: the user is read again after the backoff of
+    /// a read the homeserver failed.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_that_panics_is_a_failed_read() {
+        let started = Instant::now();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let recorded = reads.clone();
+        let read = move || {
+            let mut reads = recorded.lock().unwrap();
+            reads.push(started.elapsed().as_secs());
+            let first = reads.len() == 1;
+            async move {
+                if first {
+                    panic!("the first read panics");
+                }
+                Ok(ReadOutcome::Idle)
+            }
+        };
+        let (_stop_tx, stop_rx) = oneshot::channel();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = tokio::spawn(run_user_task(
+            read,
+            PollSchedule::new(timing()),
+            Duration::from_secs(3),
+            no_jitter,
+            stop_rx,
+            shutdown_rx,
+        ));
+
+        run_until(70, started).await;
+
+        // 3: first wait. 63: +60, the initial backoff. 68: the idle wait of 5.
+        assert_eq!(*reads.lock().unwrap(), [3, 63, 68]);
+        assert!(!handle.is_finished(), "a read that panicked ended the task");
     }
 
     /// Every wait the schedule gives goes through the jitter.

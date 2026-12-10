@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +21,7 @@ use nexus_watcher::service::user_tasks::UserTaskKey;
 use nexus_watcher::service::UserTaskSupervisor;
 use pubky::{Keypair, PubkyResource, PublicKey};
 use pubky_social_specs::PubkyId;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 
 use crate::service::utils::{
     create_mock_handler, new_in_memory_store, setup, MockHomeserverClient,
@@ -228,32 +228,67 @@ async fn a_user_who_moves_gets_a_task_on_their_new_homeserver() -> Result<(), Dy
     Ok(())
 }
 
-/// A task that panics takes no one else down: the sync after it gives the user a new task.
+/// A user is never read by two tasks from one homeserver at once, which storing their cursor
+/// relies on: a task told to stop ends only after the read it is in, and until then the user
+/// gets no new task, however many syncs list them again. Shutdown waits for a read in
+/// progress too.
 #[tokio_shared_rt::test(shared)]
-async fn a_user_whose_task_panicked_gets_a_new_one() -> Result<(), DynError> {
+async fn a_user_is_never_read_by_two_tasks_at_once() -> Result<(), DynError> {
     setup().await?;
     let homeserver = create_homeserver().await?;
     let user = create_user_on(&homeserver).await?;
-    let other_user = create_user_on(&homeserver).await?;
-    let source = Arc::new(PanicsOnceFor {
-        user: user.clone(),
-        panicked: AtomicBool::new(false),
-        inner: MockHomeserverClient::default(),
-    });
-    let test = Supervised::new(reading_config(), source, create_mock_handler(Ok(()), None));
+    let source = Arc::new(BlocksFor::new(&user));
+    let test = Supervised::new(
+        reading_config(),
+        source.clone(),
+        create_mock_handler(Ok(()), None),
+    );
+
+    // The user's task starts and stays in its first read.
+    test.supervisor.sync().await?;
+    wait_until("the user's first read starts", || async {
+        source.fetches() == 1
+    })
+    .await;
     test.supervisor.sync().await?;
 
-    wait_until("the user's task panics", || async {
+    // Told to stop while in that read, then listed again before the read ends.
+    set_user_homeserver_stale(&user, true, None).await?;
+    test.supervisor.sync().await?;
+    set_user_homeserver_stale(&user, false, None).await?;
+    test.supervisor.sync().await?;
+    test.supervisor.sync().await?;
+    // Long enough for a second task, had one been started, to begin its first read.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert_eq!(source.fetches(), 1, "a second task read the user");
+
+    // Once the read ends, so does the stopped task, and the next sync starts a new one.
+    source.let_one_through();
+    wait_until("the stopped task ends", || async {
         !test.runs(&user, &homeserver).await
     })
     .await;
-    assert!(test.runs(&other_user, &homeserver).await);
-
     test.supervisor.sync().await?;
+    wait_until("the new task's first read starts", || async {
+        source.fetches() == 2
+    })
+    .await;
 
-    assert!(test.runs(&user, &homeserver).await);
+    // Shutdown waits for that read.
+    let mut shutdown = Box::pin(test.supervisor.shutdown());
+    let returned_early = tokio::time::timeout(Duration::from_millis(300), &mut shutdown).await;
+    assert!(
+        returned_early.is_err(),
+        "shutdown returned while a read was in progress"
+    );
+    source.let_one_through();
+    tokio::time::timeout(Duration::from_secs(10), shutdown)
+        .await
+        .expect("shutdown returns once the read ends");
 
-    test.supervisor.shutdown().await;
+    assert_eq!(source.most_in_flight(), 1);
+
     Ok(())
 }
 
@@ -417,22 +452,55 @@ fn profile_event(cursor: u64, user_id: &str) -> Result<HsStreamEvent, DynError> 
     Ok(HsStreamEvent::new(EventType::Del, &resource, cursor))
 }
 
-/// A homeserver client whose first fetch of one user's events panics.
-struct PanicsOnceFor {
+/// A homeserver client whose fetches of one user's events each wait to be let through, and
+/// which counts them.
+struct BlocksFor {
     user: String,
-    panicked: AtomicBool,
+    /// One permit lets one fetch through.
+    gate: Semaphore,
+    fetches: AtomicUsize,
+    in_flight: AtomicUsize,
+    most_in_flight: AtomicUsize,
     inner: MockHomeserverClient,
 }
 
+impl BlocksFor {
+    fn new(user: &str) -> Self {
+        Self {
+            user: user.to_string(),
+            gate: Semaphore::new(0),
+            fetches: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
+            most_in_flight: AtomicUsize::new(0),
+            inner: MockHomeserverClient::default(),
+        }
+    }
+
+    /// Fetches of the user's events started so far.
+    fn fetches(&self) -> usize {
+        self.fetches.load(Ordering::SeqCst)
+    }
+
+    /// The most fetches of the user's events that were going at once.
+    fn most_in_flight(&self) -> usize {
+        self.most_in_flight.load(Ordering::SeqCst)
+    }
+
+    /// Lets one fetch, waiting or yet to come, through.
+    fn let_one_through(&self) {
+        self.gate.add_permits(1);
+    }
+}
+
 #[async_trait::async_trait]
-impl PkdnsHomeserverResolver for PanicsOnceFor {
+impl PkdnsHomeserverResolver for BlocksFor {
     async fn resolve_record(&self, user_pk: &PublicKey) -> PubkyClientResult<PkdnsRecord> {
         self.inner.resolve_record(user_pk).await
     }
 }
 
 #[async_trait::async_trait]
-impl HomeserverClient for PanicsOnceFor {
+impl HomeserverClient for BlocksFor {
     async fn poll_events(
         &self,
         hs: &PubkyId,
@@ -449,8 +517,16 @@ impl HomeserverClient for PanicsOnceFor {
         cursor: u64,
         limit: u16,
     ) -> Result<Vec<HsStreamEvent>, HsError> {
-        if user.z32() == self.user && !self.panicked.swap(true, Ordering::SeqCst) {
-            panic!("the first fetch of this user's events panics");
+        if user.z32() == self.user {
+            self.fetches.fetch_add(1, Ordering::SeqCst);
+            let in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_in_flight.fetch_max(in_flight, Ordering::SeqCst);
+            self.gate
+                .acquire()
+                .await
+                .expect("the gate stays open")
+                .forget();
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
         }
         self.inner.user_events(hs, user, cursor, limit).await
     }

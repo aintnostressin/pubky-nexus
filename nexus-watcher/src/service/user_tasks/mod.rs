@@ -102,7 +102,8 @@ impl UserTaskSupervisor {
 
     /// Brings the running tasks in line with the users the graph says to read:
     ///
-    /// - a task that ended is forgotten, and one that panicked is logged;
+    /// - a task that ended is forgotten, and one that panicked is logged (a read that panics
+    ///   does not end its task: it counts as a failed read);
     /// - a task whose user is no longer read on its homeserver is told to stop, which it
     ///   does once the read it is in ends;
     /// - a user with no task gets one. A user whose earlier task has not ended yet waits for
