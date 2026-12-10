@@ -39,6 +39,10 @@ const USERS_PER_BATCH: usize = 500;
 /// after this ran are handled a second time by the per-user reads: their lines are appended
 /// to the events feed again and their notifications sent again.
 ///
+/// A moderator with no `User` node gets no cursor here, though the feed applied its tags:
+/// read from its first event, it would apply every takedown it ever made again. Call
+/// `PUT /v0/ingest/{moderation_id}` before running this, so the node exists.
+///
 /// Safe to re-run. Single-stage: nothing to switch or clean up afterwards.
 ///
 /// # After a rollback

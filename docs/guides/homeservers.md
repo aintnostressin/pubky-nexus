@@ -62,12 +62,22 @@ sets them loads, and they are ignored.
 
 **Upgrading from a build that read a homeserver's `/events/` feed.** That build
 kept one position for the whole homeserver; this one keeps a cursor per user, and
-reads a user with none from their first event. Stop the watcher, run
-`nexusd db migration run`, then start the new watcher: the
-`UserCursorsFromFeedCursor` migration starts every user of that homeserver, and
-every user bound to no homeserver yet, from the feed's position. Events the old
-watcher handles after the migration ran are handled again by the new one, so
-the old watcher must be stopped first ([migrations.md](migrations.md)).
+reads a user with none from their first event. In this order
+([migrations.md](migrations.md)):
+
+1. Call `PUT /v0/ingest/{moderation_id}`. The feed applied the moderator's tags
+   whether or not Nexus had a user row for the moderator. A moderator with no
+   row gets no cursor in step 3 and is then read from their first event: every
+   takedown they ever made is applied again, a profile takedown included, which
+   removes the profile of a user who has written a new one since. The call does
+   nothing for a moderator Nexus already knows.
+2. Stop the watcher. Events it handles after step 3 are handled again by the new
+   one: their lines are appended to `/v0/events` a second time and their
+   notifications sent again.
+3. Run `nexusd db migration run`. The `UserCursorsFromFeedCursor` migration
+   starts every user of that homeserver, and every user bound to no homeserver
+   yet, from the feed's position.
+4. Start the new watcher.
 
 **Upgrading again after a rollback.** A build that reads the feed moves the
 feed's position on, but the migration is `done` and `nexusd db migration run`
