@@ -131,6 +131,27 @@ mod tests {
         assert!(ResourceView::from_row(&row).unwrap().is_none());
     }
 
+    /// A tombstone is a view like any other: flagged `deleted`, with no address and its tags.
+    #[test]
+    fn a_tombstone_has_a_view_with_its_tags() {
+        let details = BoltType::from(HashMap::from([
+            ("id", BoltType::from("450a72e3da164bfc3ac5f4056f9e5c7c")),
+            ("uri", BoltType::from("")),
+            ("scheme", BoltType::from("https")),
+            ("indexed_at", BoltType::from(1_724_134_095_000_i64)),
+            ("deleted", BoltType::from(true)),
+        ]));
+        let row = view_row(details, vec![tag("spam", &["alice"], 1, None)]);
+
+        let view = ResourceView::from_row(&row)
+            .unwrap()
+            .expect("a tombstone exists");
+
+        assert!(view.details.deleted);
+        assert_eq!(view.details.uri, "");
+        assert_eq!(view.tags.len(), 1);
+    }
+
     #[test]
     fn a_view_sums_the_listed_tagger_counts_and_flags_the_viewer() {
         let details = BoltType::from(HashMap::from([
@@ -158,6 +179,10 @@ mod tests {
             .expect("the resource exists");
 
         assert_eq!(view.details.uri, "https://example.com/article");
+        assert!(
+            !view.details.deleted,
+            "a row without the flag is not deleted"
+        );
         assert_eq!(view.taggers_count, 3);
         let flags: Vec<bool> = view.tags.iter().map(|tag| tag.relationship).collect();
         assert_eq!(flags, [true, false]);

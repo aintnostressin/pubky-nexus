@@ -7,10 +7,12 @@ use nexus_common::models::notification::Notification;
 use nexus_common::models::post::search::PostsByTagSearch;
 use nexus_common::models::post::{PostCounts, PostStream};
 use nexus_common::models::resource::tag::{TagResource, RESOURCE_TAG_TARGET_MAX_LENGTH};
+use nexus_common::models::resource::ResourceDetails;
 use nexus_common::models::tag::post::TagPost;
 use nexus_common::models::tag::search::TagSearch;
 use nexus_common::models::tag::traits::{TagCollection, TaggersCollection};
 use nexus_common::models::tag::user::TagUser;
+use nexus_common::models::takedown::is_taken_down;
 use nexus_common::models::user::{UserIngestor, UsersByTagSearch};
 use nexus_common::types::Pagination;
 use nexus_common::universal_tag::normalize::{normalize_uri, resource_id};
@@ -23,6 +25,7 @@ use super::utils::{
     bounded, fail_on_permanent_ingest_error, post_kind, post_relationships_is_reply, StripedLocks,
 };
 use crate::events::inputs::{Reference, ReferenceTarget, ResourceKey, TagInput};
+use crate::events::route::resource_takedown_key;
 
 /// Locks shared by the handlers of resource tags: see [`lock_tagger`].
 static TAGGER_LOCKS: LazyLock<StripedLocks> = LazyLock::new(|| StripedLocks::new(1024));
@@ -106,6 +109,12 @@ pub async fn sync_put(
 /// `Resource` tag, keyed by the target's normalized address: a file is never waited for, and a
 /// v0 file and its v1 copy are two targets. A target longer than
 /// [`RESOURCE_TAG_TARGET_MAX_LENGTH`] is rejected for good, whichever folder wrote the tag.
+///
+/// A tag on a `Resource` the moderator took down ([`resource_takedown_key`]) lands on its
+/// tombstone, as a tag on a deleted post does: the write clears the address of a taken-down
+/// `Resource`, new or already there, so the address is never stored, and a takedown left
+/// unfinished is finished. The takedown is checked again once the tag is written
+/// ([`tombstone_resource_if_taken_down`]).
 #[tracing::instrument(
     name = "tag.put_resource",
     skip_all,
@@ -122,18 +131,45 @@ pub async fn sync_put_resource(tag: TagInput, key: ResourceKey) -> Result<(), Ev
     let _tagger_lock = lock_tagger(key.owner_id.as_ref()).await;
     let (normalized, scheme) =
         normalize_uri(&tag.tagged.uri).map_err(EventProcessorError::generic)?;
+    let takedown = resource_takedown_key(&tag.tagged.uri, &tag.tagged.target)
+        .map_err(EventProcessorError::generic)?;
 
     put_sync_resource(
         key.owner_id,
         &resource_id(&normalized),
         &normalized,
         &scheme,
+        &takedown,
         &key.resource_id,
         &tag.uri,
         &tag.label,
         Utc::now().timestamp_millis(),
     )
-    .await
+    .await?;
+
+    tombstone_resource_if_taken_down(&tag.tagged).await?;
+    Ok(())
+}
+
+/// Makes a tombstone of the `Resource` a tag on `tagged` lands on, if the moderator took it
+/// down, and returns whether it did. The tags on it stay.
+///
+/// Run once a `Resource` tag is written. The moderator's tag may have been read by another
+/// loop while the tag was written, after the write looked for the takedown: the takedown is
+/// recorded before the moderator clears the address, so either that runs after the write and
+/// finds the `Resource`, or this check finds the takedown.
+pub async fn tombstone_resource_if_taken_down(
+    tagged: &Reference,
+) -> Result<bool, EventProcessorError> {
+    let takedown =
+        resource_takedown_key(&tagged.uri, &tagged.target).map_err(EventProcessorError::generic)?;
+    if !is_taken_down(&takedown).await? {
+        return Ok(false);
+    }
+    let (normalized, _) = normalize_uri(&tagged.uri).map_err(EventProcessorError::generic)?;
+    debug!(takedown = %takedown, "Resource was taken down; clearing its address");
+    ResourceDetails::tombstone(&[resource_id(&normalized)]).await?;
+    Ok(true)
 }
 
 /// Creates a Resource tag in the graph and adds its label to the tag search index.
@@ -143,6 +179,7 @@ async fn put_sync_resource(
     resource_id: &str,
     uri: &str,
     scheme: &str,
+    takedown_key: &str,
     tag_id: &str,
     tag_uri: &str,
     tag_label: &str,
@@ -153,6 +190,7 @@ async fn put_sync_resource(
         resource_id,
         uri,
         scheme,
+        takedown_key,
         tag_id,
         tag_uri,
         tag_label,

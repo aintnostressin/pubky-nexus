@@ -711,9 +711,10 @@ pub fn viewer_user_tag_uris(user_id: &str, viewer_id: &str, labels: Vec<String>)
 /// and `tag_uri`, the viewer's tag address, looked up among all of its taggers, not
 /// only the listed ones; null without a viewer. Where old per-app edges left two
 /// for one label, `min` picks the same address as `resource_label_taggers`. A missing Resource returns
-/// `details = null`; an existing one without tags returns `tags = []`. With `with_counts`, the
-/// row also counts the live posts replying to, embedding and collecting the Resource; each
-/// count walks every such edge, so a reader that serves no count leaves them out.
+/// `details = null`; an existing one without tags returns `tags = []`. A tombstone is returned
+/// like any other, `deleted` and with no address. With `with_counts`, the row also counts the
+/// live posts replying to, embedding and collecting the Resource; each count walks every such
+/// edge, so a reader that serves no count leaves them out.
 pub fn resource_view(
     resource_id: &str,
     viewer_id: Option<&str>,
@@ -744,7 +745,8 @@ pub fn resource_view(
                 tag_uri: viewer_uri
             }) AS tags
         }
-        RETURN r {.id, .uri, .scheme, .indexed_at} AS details, tags",
+        RETURN r {.id, .uri, .scheme, .indexed_at, deleted: coalesce(r.deleted, false)} AS details,
+               tags",
     );
     if with_counts {
         cypher.push_str(
@@ -809,6 +811,21 @@ pub fn resource_label_taggers(
     .param("limit", limit as i64)
 }
 
+/// The id and address of every Resource of `scheme` whose address starts with `prefix`.
+///
+/// Read through `resourceSchemeIndex` and filtered by prefix: `uri` has no index, because a
+/// RANGE index rejects a key over 8 kB and would fail the tag write of a long URL.
+pub fn resources_by_uri_prefix(scheme: &str, prefix: &str) -> Query {
+    Query::new(
+        "resources_by_uri_prefix",
+        "MATCH (r:Resource {scheme: $scheme})
+         WHERE r.uri STARTS WITH $prefix
+         RETURN r.id AS resource_id, r.uri AS uri",
+    )
+    .param("scheme", scheme)
+    .param("prefix", prefix)
+}
+
 /// Query a stream of Resources with an optional tag filter.
 ///
 /// Ordering:
@@ -816,6 +833,8 @@ pub fn resource_label_taggers(
 ///   not by when the Resource node was created. Adding a newer tag moves the
 ///   resource up; removing it drops the resource back to its latest remaining
 ///   tag. With a label filter, only the matching edges count.
+///
+/// A tombstone, a `Resource` the moderator took down, is left out: it has no address to list.
 ///
 /// `score` is the sort value (the timestamp), so callers can hand it
 /// back as a cursor. `start` is the resume cursor and `end` the hard limit,
@@ -851,19 +870,18 @@ pub fn resource_stream(
     };
     cypher.push_str(&format!("WITH r, {score_expr} AS score\n"));
 
-    // Cursor bounds apply to the aggregated score, so they live after the WITH.
-    let mut cursor_clauses = Vec::new();
+    // Read once per Resource, after the aggregation, not once per edge. Cursor bounds apply
+    // to the aggregated score, so they live after the WITH too.
+    let mut clauses = vec!["NOT coalesce(r.deleted, false)".to_string()];
     if pagination.start.is_some() {
-        cursor_clauses.push(format!("score {start_op} $start"));
+        clauses.push(format!("score {start_op} $start"));
     }
     if pagination.end.is_some() {
-        cursor_clauses.push(format!("score {end_op} $end"));
+        clauses.push(format!("score {end_op} $end"));
     }
-    if !cursor_clauses.is_empty() {
-        cypher.push_str("WHERE ");
-        cypher.push_str(&cursor_clauses.join(" AND "));
-        cypher.push('\n');
-    }
+    cypher.push_str("WHERE ");
+    cypher.push_str(&clauses.join(" AND "));
+    cypher.push('\n');
 
     cypher.push_str(&format!(
         "RETURN r.id AS resource_id, score\nORDER BY score {order_direction}, r.id {order_direction}\n"
@@ -2696,8 +2714,10 @@ mod tests {
         );
         assert!(cypher.contains("ORDER BY score DESC, r.id DESC"));
         assert!(
-            !cypher.contains("WHERE"),
-            "no filter without labels: {cypher}"
+            cypher.contains(
+                "(r:Resource)\nWITH r, MAX(t.indexed_at) AS score\nWHERE NOT coalesce(r.deleted, false)\nRETURN"
+            ),
+            "without labels, only tombstones are filtered out: {cypher}"
         );
         assert!(cypher.contains("SKIP 0\nLIMIT 10"));
     }
@@ -2730,7 +2750,7 @@ mod tests {
             SortOrder::Descending,
             pagination,
         );
-        assert!(desc.contains("AS score\nWHERE score <= 200"));
+        assert!(desc.contains("AS score\nWHERE NOT coalesce(r.deleted, false) AND score <= 200"));
         assert!(desc.contains("AND score >= 100\n"));
         assert!(desc.contains("ORDER BY score DESC, r.id DESC\nSKIP 5\nLIMIT 7"));
 
@@ -2740,7 +2760,7 @@ mod tests {
             SortOrder::Ascending,
             pagination,
         );
-        assert!(asc.contains("AS score\nWHERE score >= 200"));
+        assert!(asc.contains("AS score\nWHERE NOT coalesce(r.deleted, false) AND score >= 200"));
         assert!(asc.contains("AND score <= 100\n"));
         assert!(asc.contains("ORDER BY score ASC, r.id ASC\nSKIP 5\nLIMIT 7"));
     }
