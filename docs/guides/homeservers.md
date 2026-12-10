@@ -69,6 +69,14 @@ every user bound to no homeserver yet, from the feed's position. Events the old
 watcher handles after the migration ran are handled again by the new one, so
 the old watcher must be stopped first ([migrations.md](migrations.md)).
 
+**Upgrading again after a rollback.** A build that reads the feed moves the
+feed's position on, but the migration is `done` and `nexusd db migration run`
+skips it, so every user would be read from the cursor they had before the
+rollback and the events handled since would be handled again. With the watcher
+stopped, add `UserCursorsFromFeedCursor1796913199` to `backfill_ready` in
+`migrations/config.toml`, run `nexusd db migration run`, and remove the id
+again.
+
 *Monitoring:* `watcher.user_tasks.running` (gauge) is the number of user tasks
 after the last sync with the graph, the ones told to stop and still finishing a
 read included.

@@ -40,6 +40,14 @@ const USERS_PER_BATCH: usize = 500;
 /// to the events feed again and their notifications sent again.
 ///
 /// Safe to re-run. Single-stage: nothing to switch or clean up afterwards.
+///
+/// # After a rollback
+/// A build that reads the feed moves `Homeserver:<pk>` on, while this migration stays `done`
+/// and `nexusd db migration run` skips it. Before the per-user watcher starts again, list
+/// this migration's id in `backfill_ready` (`migrations/config.toml`), run
+/// `nexusd db migration run` with the watcher stopped, and remove the id again. Otherwise
+/// every user is read from the cursor they had before the rollback, and the events the feed
+/// handled meanwhile are handled a second time.
 pub struct UserCursorsFromFeedCursor1796913199;
 
 #[async_trait]
