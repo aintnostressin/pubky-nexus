@@ -3,3 +3,4 @@ pub mod retry_processor;
 pub mod user_event_processor;
 pub mod user_task_supervisor;
 pub mod utils;
+pub mod watcher_start;
