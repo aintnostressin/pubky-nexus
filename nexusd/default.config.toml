@@ -58,6 +58,8 @@ retry_processor_interval_ms = 10000
 # Unset, it defaults to the v0 blob size cap declared by pubky-social-specs.
 # max_file_size = <bytes>
 # User public key to trust for moderating content (test user key, change as needed)
+# The moderator is read like any user: its tags take effect once it is bound to a homeserver,
+# and a takedown can wait up to user_idle_poll_interval_ms to be read.
 moderation_id = "uo7jgkykft4885n8cruizwy6khw71mnu5pq3ay9i8pw1ymcn85ko"
 # Tags on content to de-index when placed by the trusted moderator above
 moderated_tags = [

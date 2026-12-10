@@ -45,6 +45,13 @@ calling `PUT /v0/ingest/{user_id}`, so the load on Nexus and on an HS grows with
 the number of keys ingested. An HS that abuses this is stopped with
 [`external_hs_pk_blacklist`](#external_hs_pk_blacklist--hs-public-key-blacklist).
 
+**The moderator** (`moderation_id`) is read like any other user.
+`NexusWatcher::start` writes a user row for it when there is none, and the
+resolver binds it to its HS; until it is bound, no takedown is applied. Once
+bound, a moderator who has been quiet is read every `user_idle_poll_interval_ms`
+(5 minutes by default), so a takedown can wait that long to be applied, and up
+to `max_backoff_secs` when the reads of the moderator fail.
+
 Only bound users are read. A user is bound when the resolver
 ([Section 3](#3-user--hs-resolution)) or the user ingestor (an event referencing
 the user, or `PUT /v0/ingest/{user_id}`) records their `HOSTED_BY` edge.
