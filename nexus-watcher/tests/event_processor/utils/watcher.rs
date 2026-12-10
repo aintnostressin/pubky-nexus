@@ -1,4 +1,5 @@
 use crate::event_processor::utils::default_moderation_tests;
+use crate::utils::reads::UserReads;
 use anyhow::{anyhow, Error, Result};
 use base32::{encode, Alphabet};
 use chrono::Utc;
@@ -7,7 +8,9 @@ use nexus_common::models::file::FileDetails;
 use nexus_common::models::homeserver::Homeserver;
 use nexus_common::models::post::PostStream;
 use nexus_common::models::traits::Collection;
-use nexus_common::models::user::USER_SOCIAL_GRAPH_KEY_PARTS;
+use nexus_common::models::user::{
+    set_user_homeserver, set_user_homeserver_stale, USER_SOCIAL_GRAPH_KEY_PARTS,
+};
 use nexus_common::utils::test_utils::default_ingestor_tests;
 use nexus_common::WatcherConfig;
 use nexus_common::{StackConfig, StackManager};
@@ -19,9 +22,6 @@ use nexus_watcher::events::retry::{
 use nexus_watcher::events::{DefaultEventHandler, EventHandler};
 use nexus_watcher::events::{Event, ParseResult};
 use nexus_watcher::homeserver::{HomeserverClient, PubkyHomeserverClient};
-use nexus_watcher::service::HsEventProcessorRunner;
-use nexus_watcher::service::KeyBasedEventProcessorRunner;
-use nexus_watcher::service::TEventProcessorRunner;
 use pubky::ClientId;
 use pubky::Keypair;
 use pubky::PublicKey;
@@ -73,8 +73,8 @@ pub struct WatcherTest {
     pub homeserver_id: PubkyId,
     /// The homeserver's admin server, which serves the WebDAV used by [`Self::put_as_admin`]
     pub admin_socket: SocketAddr,
-    /// The event processor runner
-    pub event_processor_runner: HsEventProcessorRunner,
+    /// What the test's reads go through. The name is left from the runner it replaced.
+    pub event_processor_runner: UserReads,
     /// Whether to ensure event processing is complete
     pub ensure_event_processing: bool,
     /// Keeps the static files temp dir alive for the test.
@@ -82,28 +82,12 @@ pub struct WatcherTest {
 }
 
 impl WatcherTest {
-    /// Creates a test event processor runner with predefined configuration.
-    ///
-    /// This function sets up an `EventProcessorRunner` specifically for testing environments
-    /// with hardcoded values that are appropriate for test scenarios.
-    ///
-    /// # Configuration Details
-    /// - **Limit**: Set to 1000 events for test performance
-    /// - **Files Path**: Uses test directory path for file operations
-    /// - **Tracer Name**: Uses "watcher.test" for test-specific logging
-    /// - **Moderation**: Configured with hardcoded moderator key and test tags
+    /// The client, the real handler and the retry scheduler a test's reads go through.
     ///
     /// # Moderation Setup
     /// Uses a hardcoded moderator public key and test moderation tags ("label_to_moderate")
     /// that are designed specifically for test scenarios and should not be used in production.
-    ///
-    /// # Returns
-    /// Returns a fully configured `HsEventProcessorRunner` ready for use in tests.
-    fn create_test_event_processor_runner(
-        primary_homeserver: PubkyId,
-        files_path: PathBuf,
-        max_file_size: u64,
-    ) -> HsEventProcessorRunner {
+    fn create_test_event_processor_runner(files_path: PathBuf, max_file_size: u64) -> UserReads {
         let pubky = PubkyConnector::get().expect("PubkyConnector is initialised by setup");
         // Through `from_config`, as the watcher builds it, so the blob cap it reads is the one
         // the oversized-file tests set.
@@ -133,13 +117,11 @@ impl WatcherTest {
             },
         ));
 
-        HsEventProcessorRunner {
-            limit: 1000,
+        UserReads {
             event_handler,
             client,
-            shutdown_rx,
-            primary_homeserver,
             retry_scheduler,
+            shutdown_rx,
         }
     }
 
@@ -176,7 +158,8 @@ impl WatcherTest {
             .admin_server()
             .map(|admin| admin.listen_socket())
             .ok_or_else(|| anyhow!("the test homeserver runs no admin server"))?;
-        Homeserver::persist_if_unknown(homeserver_id.clone())
+        Homeserver::new(homeserver_id.clone())
+            .put_to_graph()
             .await
             .unwrap();
 
@@ -189,12 +172,8 @@ impl WatcherTest {
 
         let max_file_size = max_file_size.unwrap_or(nexus_common::DEFAULT_MAX_FILE_SIZE);
 
-        // Initialize the test-scoped EventProcessorRunner; mirrors the standard processor behavior
-        let event_processor_runner = Self::create_test_event_processor_runner(
-            homeserver_id.clone(),
-            files_path,
-            max_file_size,
-        );
+        let event_processor_runner =
+            Self::create_test_event_processor_runner(files_path, max_file_size);
 
         Ok(Self {
             testnet,
@@ -212,39 +191,23 @@ impl WatcherTest {
         self
     }
 
-    /// Ensures that event processing is completed if it is enabled.
+    /// Ensures that event processing is completed if it is enabled: every event written to
+    /// the test homeserver so far by a user bound to it is read, in the order written.
     pub async fn ensure_event_processing_complete(&mut self) -> Result<()> {
         if self.ensure_event_processing {
             self.event_processor_runner
-                .build(self.homeserver_id.as_ref())
-                .await
-                .map_err(|e| anyhow!(e))?
-                .run()
-                .await
-                .map_err(|e| anyhow!(e))?;
+                .read_homeserver(&self.homeserver_id)
+                .await?;
         }
         Ok(())
     }
 
-    /// Reads the events of the users bound to `homeserver_id`, an external homeserver,
-    /// the way the watcher does: through a key-based processor sharing the primary
-    /// processor's client, handler and retry scheduler.
+    /// Reads the events of the users bound to `homeserver_id`, another homeserver than the
+    /// test's own, the same way.
     pub async fn process_external_homeserver(&self, homeserver_id: &PubkyId) -> Result<()> {
-        let runner = KeyBasedEventProcessorRunner::new(
-            &WatcherConfig::default(),
-            self.event_processor_runner.client.clone(),
-            self.event_processor_runner.event_handler.clone(),
-            self.event_processor_runner.retry_scheduler.clone(),
-            self.event_processor_runner.shutdown_rx.clone(),
-        );
-        runner
-            .build(homeserver_id.as_ref())
+        self.event_processor_runner
+            .read_homeserver(homeserver_id)
             .await
-            .map_err(|e| anyhow!(e))?
-            .run()
-            .await
-            .map_err(|e| anyhow!(e))?;
-        Ok(())
     }
 
     /// Sends a PUT request to the homeserver with the provided object of data.
@@ -359,7 +322,29 @@ impl WatcherTest {
         Ok(())
     }
 
+    /// Signs `user_kp` up on the test homeserver. While event processing is on, Nexus also
+    /// ingests the key, as an app has it do for a new account: only a user Nexus knows and has
+    /// bound to a homeserver is read. With event processing off the account stays unknown to
+    /// Nexus, until an event that refers to it has it ingested.
     pub async fn register_user(&self, user_kp: &Keypair) -> Result<()> {
+        self.register_user_unknown_to_nexus(user_kp).await?;
+
+        if self.ensure_event_processing {
+            let user_id = PubkyId::from(user_kp.public_key());
+            default_ingestor_tests().maybe_ingest_user(&user_id).await?;
+            // A key an earlier test signed up, as every test does the moderator's, is known
+            // already and still bound to that test's homeserver: it is read here from now on.
+            set_user_homeserver(&user_id, &self.homeserver_id).await?;
+            set_user_homeserver_stale(&user_id, false, None).await?;
+        }
+
+        Ok(())
+    }
+
+    /// Signs `user_kp` up on the test homeserver and tells Nexus nothing: the account has no
+    /// node and no homeserver in the graph, so nothing it writes is read, until an event
+    /// that refers to it has it ingested.
+    pub async fn register_user_unknown_to_nexus(&self, user_kp: &Keypair) -> Result<()> {
         let pubky = PubkyConnector::get()?;
 
         let signer = pubky.signer(user_kp.clone());

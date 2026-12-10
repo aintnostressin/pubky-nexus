@@ -6,18 +6,14 @@ use pubky_social_specs::PubkyId;
 use serde::{de::Error, Deserialize, Deserializer, Serialize};
 use std::fmt::Debug;
 
-// Testnet homeserver key
-pub const HOMESERVER_PUBKY: &str = "8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo";
-/// Default for [WatcherConfig::events_limit]
-pub const DEFAULT_EVENTS_LIMIT: u16 = 1_000;
 /// Default for [WatcherConfig::key_based_events_limit]
 pub const DEFAULT_KEY_BASED_EVENTS_LIMIT: u16 = 50;
-/// Default for [WatcherConfig::monitored_homeservers_limit]
-pub const DEFAULT_MONITORED_HOMESERVERS_LIMIT: usize = 50;
-/// Default for [WatcherConfig::primary_hs_monitoring_interval_ms]
-pub const DEFAULT_PRIMARY_HS_MONITORING_INTERVAL_MS: u64 = 5_000;
-/// Default for [WatcherConfig::external_hs_monitoring_interval_ms]
-pub const DEFAULT_EXTERNAL_HS_MONITORING_INTERVAL_MS: u64 = 5_000;
+/// Default for [WatcherConfig::user_poll_interval_ms]
+pub const DEFAULT_USER_POLL_INTERVAL_MS: u64 = 5_000;
+/// Default for [WatcherConfig::user_idle_poll_interval_ms]
+pub const DEFAULT_USER_IDLE_POLL_INTERVAL_MS: u64 = 300_000;
+/// Default for [WatcherConfig::user_tasks_sync_interval_ms]
+pub const DEFAULT_USER_TASKS_SYNC_INTERVAL_MS: u64 = 10_000;
 /// Default for [WatcherConfig::hs_resolver_interval_ms]
 pub const DEFAULT_HS_RESOLVER_INTERVAL_MS: u64 = 10_000;
 /// Default for [WatcherConfig::hs_resolver_ttl]: 1 hour in milliseconds
@@ -29,8 +25,6 @@ pub const DEFAULT_INITIAL_BACKOFF_SECS: u64 = 60;
 /// Default for [WatcherConfig::max_backoff_secs]
 pub const DEFAULT_MAX_BACKOFF_SECS: u64 = 3_600;
 
-/// Extra-safety check: Upper bound for [WatcherConfig::events_limit]
-pub const MAX_EVENTS_LIMIT: u16 = 1_000;
 /// Extra-safety check: Upper bound for [WatcherConfig::key_based_events_limit]
 pub const MAX_KEY_BASED_EVENTS_LIMIT: u16 = 100;
 /// Default for [WatcherConfig::max_file_size] — the v0 blob size cap from `pubky-social-specs`
@@ -96,15 +90,7 @@ impl Default for EventRetryConfig {
 /// Configuration settings for the Nexus Watcher service
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct WatcherConfig {
-    /// Default, prioritized homeserver
-    pub homeserver: PubkyId,
-
-    /// Maximum number of events to fetch per run from the primary homeserver.
-    /// Must not exceed [MAX_EVENTS_LIMIT].
-    #[serde(deserialize_with = "deserialize_events_limit")]
-    pub events_limit: u16,
-
-    /// Maximum events per user per run for key-based (external) homeservers.
+    /// Maximum events per read of a user, on every homeserver.
     /// Must not exceed [MAX_KEY_BASED_EVENTS_LIMIT].
     #[serde(
         default = "default_key_based_events_limit",
@@ -112,23 +98,29 @@ pub struct WatcherConfig {
     )]
     pub key_based_events_limit: u16,
 
-    /// Maximum number of monitored homeservers
-    pub monitored_homeservers_limit: usize,
-
-    /// Scheduling interval (ms) at which the primary-HS monitoring task is triggered.
-    /// The alias `watcher_sleep` is kept for backward compatibility.
+    /// Wait (ms) before a user is read again after a read that found events. A read that
+    /// filled [`Self::key_based_events_limit`] is followed at once.
     #[serde(
-        alias = "watcher_sleep",
+        default = "default_user_poll_interval_ms",
         deserialize_with = "deserialize_nonzero_interval_ms"
     )]
-    pub primary_hs_monitoring_interval_ms: u64,
+    pub user_poll_interval_ms: u64,
 
-    /// Scheduling interval (ms) at which the key-based (external HS) monitoring task is triggered.
+    /// Longest wait (ms) between the reads of a user with no new events. The wait doubles
+    /// from [`Self::user_poll_interval_ms`] with every read that finds none.
     #[serde(
-        default = "default_external_hs_monitoring_interval_ms",
+        default = "default_user_idle_poll_interval_ms",
         deserialize_with = "deserialize_nonzero_interval_ms"
     )]
-    pub external_hs_monitoring_interval_ms: u64,
+    pub user_idle_poll_interval_ms: u64,
+
+    /// Scheduling interval (ms) at which the users' tasks are brought in line with the
+    /// graph: started for users newly read, stopped for users no longer read.
+    #[serde(
+        default = "default_user_tasks_sync_interval_ms",
+        deserialize_with = "deserialize_nonzero_interval_ms"
+    )]
+    pub user_tasks_sync_interval_ms: u64,
 
     /// Scheduling interval (ms) at which the user HS resolver task is triggered.
     /// The alias `hs_resolver_sleep` is kept for backward compatibility.
@@ -144,11 +136,11 @@ pub struct WatcherConfig {
     #[serde(default = "default_hs_resolver_ttl")]
     pub hs_resolver_ttl: u64,
 
-    /// Initial backoff duration (in seconds) after the first failure of a homeserver
+    /// Initial backoff duration (in seconds) after a failed read of a user's events
     #[serde(default = "default_initial_backoff_secs")]
     pub initial_backoff_secs: u64,
 
-    /// Maximum backoff duration (in seconds) for a failing homeserver
+    /// Maximum backoff duration (in seconds) for a user whose reads keep failing
     #[serde(default = "default_max_backoff_secs")]
     pub max_backoff_secs: u64,
 
@@ -180,22 +172,18 @@ pub struct WatcherConfig {
 
 impl Default for WatcherConfig {
     /// The default values are derived from predefined constants
-    /// This implementation is not secure as it may panic if the homeserver
+    /// This implementation is not secure as it may panic if the moderation
     /// identifier fails to parse, but it ensures a valid initial state
     fn default() -> Self {
-        let homeserver = PubkyId::try_from(HOMESERVER_PUBKY)
-            .expect("Hardcoded homeserver should be a valid pubky id");
         let moderation_id = PubkyId::try_from(DEFAULT_MODERATION_ID)
             .expect("Hardcoded default moderation should be a valid pubky id");
         Self {
             stack: StackConfig::default(),
             features: FeaturesConfig::default(),
-            homeserver,
-            events_limit: DEFAULT_EVENTS_LIMIT,
             key_based_events_limit: DEFAULT_KEY_BASED_EVENTS_LIMIT,
-            monitored_homeservers_limit: DEFAULT_MONITORED_HOMESERVERS_LIMIT,
-            primary_hs_monitoring_interval_ms: DEFAULT_PRIMARY_HS_MONITORING_INTERVAL_MS,
-            external_hs_monitoring_interval_ms: DEFAULT_EXTERNAL_HS_MONITORING_INTERVAL_MS,
+            user_poll_interval_ms: DEFAULT_USER_POLL_INTERVAL_MS,
+            user_idle_poll_interval_ms: DEFAULT_USER_IDLE_POLL_INTERVAL_MS,
+            user_tasks_sync_interval_ms: DEFAULT_USER_TASKS_SYNC_INTERVAL_MS,
             hs_resolver_interval_ms: DEFAULT_HS_RESOLVER_INTERVAL_MS,
             hs_resolver_ttl: DEFAULT_HS_RESOLVER_TTL,
             initial_backoff_secs: DEFAULT_INITIAL_BACKOFF_SECS,
@@ -213,16 +201,20 @@ fn default_hs_resolver_interval_ms() -> u64 {
     DEFAULT_HS_RESOLVER_INTERVAL_MS
 }
 
-fn default_external_hs_monitoring_interval_ms() -> u64 {
-    DEFAULT_EXTERNAL_HS_MONITORING_INTERVAL_MS
+fn default_user_poll_interval_ms() -> u64 {
+    DEFAULT_USER_POLL_INTERVAL_MS
+}
+
+fn default_user_idle_poll_interval_ms() -> u64 {
+    DEFAULT_USER_IDLE_POLL_INTERVAL_MS
+}
+
+fn default_user_tasks_sync_interval_ms() -> u64 {
+    DEFAULT_USER_TASKS_SYNC_INTERVAL_MS
 }
 
 fn default_key_based_events_limit() -> u16 {
     DEFAULT_KEY_BASED_EVENTS_LIMIT
-}
-
-fn deserialize_events_limit<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
-    check_limit(u16::deserialize(d)?, "events_limit", MAX_EVENTS_LIMIT)
 }
 
 fn deserialize_key_based_events_limit<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {

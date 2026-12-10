@@ -21,22 +21,24 @@ use nexus_common::db::kv::RedisOps;
 use nexus_common::db::{exec_single_row, queries};
 use nexus_common::models::event::EventLine;
 use nexus_common::models::file::FileDetails;
-use nexus_common::models::homeserver::Homeserver;
 use nexus_common::models::post::{PostCounts, PostDetails};
 use nexus_common::models::traits::Collection;
 use nexus_common::models::user::{
     set_user_homeserver, set_user_homeserver_stale, Epoch, UserCounts, UserDetails, UserIngestor,
 };
 use nexus_common::utils::test_utils::{default_ingestor_tests, random_pubky_id};
+use nexus_common::WatcherConfig;
 use nexus_watcher::errors::EventProcessorError;
 use nexus_watcher::events::retry::{
     IndexKey, InitialBackoff, RedisRetryStore, RetryEvent, RetryProcessor, RetryScheduler,
     RetryStore, RETRY_MANAGER_EVENTS_INDEX, RETRY_MANAGER_PREFIX,
 };
-use nexus_watcher::events::EventType;
-use nexus_watcher::events::{handlers, DefaultEventHandler, EventHandler};
+use nexus_watcher::events::{
+    handlers, DefaultEventHandler, Event, EventHandler, EventType, ParseResult,
+};
 use nexus_watcher::homeserver::HsErrorKind;
-use nexus_watcher::service::{HsEventProcessor, RunOutcome, TEventProcessor};
+use nexus_watcher::service::{TEventProcessor, UserEventProcessor};
+use pubky::Keypair;
 use pubky_social_specs::legacy_v0::traits::{HashId as _, TimestampId};
 use pubky_social_specs::legacy_v0::{
     blob_uri_builder, file_uri_builder as v0_file_uri_builder, follow_uri_builder,
@@ -1293,7 +1295,7 @@ async fn test_shutdown_interrupts_batch() -> Result<()> {
     shutdown_tx.send(true)?;
 
     // Run the processor - should return Ok(()) immediately due to shutdown
-    let result: Result<RunOutcome, EventProcessorError> = processor.run_internal().await;
+    let result: Result<(), EventProcessorError> = processor.run_internal().await;
 
     assert!(
         result.is_ok(),
@@ -1370,7 +1372,7 @@ async fn test_infrastructure_error_stops_batch() -> Result<()> {
     );
 
     // Run the processor - should propagate should_not_retry_now error
-    let result: Result<RunOutcome, EventProcessorError> = processor.run_internal().await;
+    let result: Result<(), EventProcessorError> = processor.run_internal().await;
 
     // Verify the error propagated up
     assert!(
@@ -1450,7 +1452,7 @@ async fn test_empty_batch_returns_ok() -> Result<()> {
     );
 
     // No events in queue - should return Ok(())
-    let result: Result<RunOutcome, EventProcessorError> = processor.run_internal().await;
+    let result: Result<(), EventProcessorError> = processor.run_internal().await;
     assert!(result.is_ok(), "Empty batch should return Ok(())");
 
     // No events, handler must never be called.
@@ -2954,41 +2956,54 @@ const MISSING_DEP_MS: i64 = 60_000;
 /// Attempts a missing dependency gets before it is dead-lettered.
 const MAX_DEPENDENCY_RETRIES: u32 = 50;
 
-/// The primary-homeserver runner: polls `client` once, handles the batch through `handler`
-/// and queues what fails on `store`.
+/// Handles the event lines scripted on a client, in order, the way a user's read handles
+/// the events it fetched: each through `handler`, a failure stopping the read, dropped or
+/// queued on `store`, with a fresh homeserver as the one the events were read from.
+struct ScriptedRead {
+    lines: Vec<String>,
+    processor: UserEventProcessor,
+}
+
+impl ScriptedRead {
+    async fn run_internal(&self) -> Result<(), EventProcessorError> {
+        for line in &self.lines {
+            if let ParseResult::Parsed(event) = Event::parse_event(line)? {
+                self.processor.handle_event(&event).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A [`ScriptedRead`] of the lines scripted on `client`. The name is left from the batch
+/// runner of the primary homeserver it replaced; there is no primary any more.
 async fn primary_runner(
     client: Arc<MockHomeserverClient>,
     handler: Arc<dyn EventHandler>,
     store: Arc<dyn RetryStore>,
-) -> Result<Arc<HsEventProcessor>> {
-    let homeserver = Homeserver {
-        id: random_pubky_id(),
-        cursor: 0,
-    };
-    homeserver.put_to_index().await?;
-    Ok(Arc::new(HsEventProcessor {
-        homeserver,
-        limit: 100,
-        event_handler: handler,
+) -> Result<ScriptedRead> {
+    let lines = client.lines().to_vec();
+    let processor = UserEventProcessor::new(
+        random_pubky_id(),
+        Keypair::random().public_key(),
+        WatcherConfig::default().key_based_events_limit,
+        handler,
         client,
-        shutdown_rx: watch::channel(false).1,
-        retry_scheduler: Arc::new(RetryScheduler::new(
+        Arc::new(RetryScheduler::new(
             store,
             InitialBackoff {
                 missing_dep_ms: MISSING_DEP_MS,
                 transient_ms: TRANSIENT_MS,
             },
         )),
-        hs_mapping_cache: Default::default(),
-    }))
+        watch::channel(false).1,
+    );
+    Ok(ScriptedRead { lines, processor })
 }
 
-/// Closes `event_lines` into a batch the runner accepts: a cursor line past the stored 0.
+/// The event lines of one read, in the order they are handled.
 fn batch(event_lines: impl IntoIterator<Item = String>) -> Vec<String> {
-    event_lines
-        .into_iter()
-        .chain(["cursor: 1".to_string()])
-        .collect()
+    event_lines.into_iter().collect()
 }
 
 /// The URI of `user_id`'s `pubky.app` profile.

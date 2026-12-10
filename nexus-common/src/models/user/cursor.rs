@@ -59,13 +59,14 @@ impl UserHsCursor {
     }
 
     /// Advances a user's event cursor for `hs_id`, rejecting a value that would
-    /// move it backward. Mirrors `Homeserver::put_to_index` so both cursor types
-    /// share one monotonicity rule.
+    /// move it backward.
     ///
-    /// Read-then-write is not atomic but is race-free in practice: the external-HS
-    /// event processor is its only caller, and it writes a given `(user_id, hs_id)`
-    /// pair from one run at a time (users are processed sequentially within a run,
-    /// and the watcher waits for each run to end before starting the next).
+    /// Read-then-write is not atomic but is race-free in practice. The per-user
+    /// event processor calls it, and a given `(user_id, hs_id)` pair is read by one
+    /// task at a time, one read after the other (the watcher starts a user's task on
+    /// a homeserver only once their earlier one there has ended). The
+    /// `UserCursorsFromFeedCursor1796913199` migration calls it too, and must run
+    /// with the watcher stopped, so the two never write one pair side by side.
     /// Per-process only: the invariant would not survive running the watcher as
     /// several replicas.
     pub async fn write(user_id: &str, hs_id: &str, cursor: u64) -> RedisResult<()> {
@@ -85,10 +86,10 @@ impl UserHsCursor {
     ///
     /// Seeded atomically (`ZADD NX`) rather than under [`Self::write`]'s
     /// single-writer invariant, which does not reach here: the caller is the user
-    /// ingestor, running on the primary-HS and retry-processor tasks, and it
-    /// publishes the user's `HOSTED_BY` edge before seeding — so the concurrent
-    /// external-HS task can fetch, index and `write` a real cursor in between. A
-    /// read-then-write would clobber that with 0 and re-index the user's history.
+    /// ingestor, running on the retry-processor task and in the API as well as on the
+    /// key-based task, and it publishes the user's `HOSTED_BY` edge before seeding —
+    /// so the key-based task can fetch, index and `write` a real cursor in between.
+    /// A read-then-write would clobber that with 0 and re-index the user's history.
     pub async fn init(user_id: &str, hs_id: &str) -> RedisResult<()> {
         let key = user_hs_cursor_key(user_id);
         Self::add_index_sorted_set_if_absent(&key, 0.0, hs_id, None).await

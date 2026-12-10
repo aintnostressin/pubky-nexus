@@ -95,14 +95,10 @@ mod tests {
 
         assert!(!c.stack.net.testnet);
         assert_eq!(c.stack.net.testnet_host, "localhost");
-        assert_eq!(
-            c.watcher.homeserver,
-            PubkyId::try_from("8um71us3fyw6h8wbcxb5ar3rwusy1a6u49956ikzojg3gcwd1dty").unwrap()
-        );
-        assert_eq!(c.watcher.events_limit, 50);
         assert_eq!(c.watcher.key_based_events_limit, 50);
-        assert_eq!(c.watcher.primary_hs_monitoring_interval_ms, 5_000);
-        assert_eq!(c.watcher.external_hs_monitoring_interval_ms, 5_000);
+        assert_eq!(c.watcher.user_poll_interval_ms, 5_000);
+        assert_eq!(c.watcher.user_idle_poll_interval_ms, 300_000);
+        assert_eq!(c.watcher.user_tasks_sync_interval_ms, 10_000);
         assert_eq!(c.watcher.hs_resolver_interval_ms, 10_000);
         assert_eq!(c.watcher.retry_processor_interval_ms, 10_000);
         assert_eq!(c.watcher.max_file_size, DEFAULT_MAX_FILE_SIZE);
@@ -531,39 +527,73 @@ mod tests {
         assert_eq!(config.stack.net.pubky_http_request_timeout_secs, 300);
     }
 
-    /// Legacy `watcher_sleep` / `hs_resolver_sleep` field names (renamed to
-    /// `*_interval_ms` to clarify they are scheduling intervals, not post-run
-    /// sleeps) must still parse via serde aliases.
+    /// A config written for an older build still loads: the legacy `hs_resolver_sleep`
+    /// field name (renamed to `hs_resolver_interval_ms` to clarify it is a scheduling
+    /// interval, not a post-run sleep) parses via its serde alias, and the removed
+    /// batch-feed fields are ignored, even with a value they used to reject.
     #[test]
-    fn test_legacy_watcher_interval_aliases_still_parse() {
+    fn test_legacy_hs_resolver_interval_alias_still_parses() {
         let toml = DEFAULT_CONFIG_TOML
-            .replace(
-                "primary_hs_monitoring_interval_ms = 5000",
-                "watcher_sleep = 7000",
-            )
             .replace(
                 "hs_resolver_interval_ms = 10000",
                 "hs_resolver_sleep = 20000",
+            )
+            .replace(
+                "[watcher]\n",
+                "[watcher]\n\
+                 homeserver = \"8um71us3fyw6h8wbcxb5ar3rwusy1a6u49956ikzojg3gcwd1dty\"\n\
+                 events_limit = 5000\n\
+                 primary_hs_monitoring_interval_ms = 5000\n\
+                 watcher_sleep = 7000\n",
             );
 
-        let c = DaemonConfig::try_from_str(&toml).expect(
-            "legacy watcher_sleep / hs_resolver_sleep field names must still parse via aliases",
-        );
+        let c = DaemonConfig::try_from_str(&toml)
+            .expect("legacy hs_resolver_sleep and the removed batch-feed fields must still parse");
 
-        assert_eq!(c.watcher.primary_hs_monitoring_interval_ms, 7_000);
         assert_eq!(c.watcher.hs_resolver_interval_ms, 20_000);
+    }
+
+    /// A config file written before each user had a task keeps loading: the keys that were
+    /// removed are ignored, and the keys that were added take their defaults.
+    #[test]
+    fn test_config_from_before_user_tasks_still_loads() {
+        let toml = DEFAULT_CONFIG_TOML
+            .replace(
+                "user_poll_interval_ms = 5000",
+                "external_hs_monitoring_interval_ms = 5000",
+            )
+            .replace(
+                "user_idle_poll_interval_ms = 300000",
+                "monitored_homeservers_limit = 50",
+            )
+            .replace("user_tasks_sync_interval_ms = 10000", "");
+        for removed in [
+            "external_hs_monitoring_interval_ms = 5000",
+            "monitored_homeservers_limit = 50",
+        ] {
+            assert!(toml.contains(removed), "{removed} is not in the config");
+        }
+        assert!(!toml.contains("_interval_ms = 300000"));
+        assert!(!toml.contains("user_tasks_sync_interval_ms = "));
+
+        let c = DaemonConfig::try_from_str(&toml).expect("an older config file must still load");
+
+        assert_eq!(c.watcher.user_poll_interval_ms, 5_000);
+        assert_eq!(c.watcher.user_idle_poll_interval_ms, 300_000);
+        assert_eq!(c.watcher.user_tasks_sync_interval_ms, 10_000);
     }
 
     #[test]
     fn test_periodic_watcher_intervals_reject_zero() {
         let zero_intervals = [
+            ("user_poll_interval_ms = 5000", "user_poll_interval_ms = 0"),
             (
-                "primary_hs_monitoring_interval_ms = 5000",
-                "primary_hs_monitoring_interval_ms = 0",
+                "user_idle_poll_interval_ms = 300000",
+                "user_idle_poll_interval_ms = 0",
             ),
             (
-                "external_hs_monitoring_interval_ms = 5000",
-                "external_hs_monitoring_interval_ms = 0",
+                "user_tasks_sync_interval_ms = 10000",
+                "user_tasks_sync_interval_ms = 0",
             ),
             (
                 "hs_resolver_interval_ms = 10000",
