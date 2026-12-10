@@ -116,8 +116,8 @@ pub enum EventProcessorError {
     HsBlacklisted { hs_id: String },
 
     /// A homeserver request that could not be built ([`HsErrorKind::Malformed`]). Not
-    /// retried: a fetch's event is dropped, and an event-stream request's user is skipped
-    /// for the run, cursor kept. The run goes on.
+    /// retried: a fetch's event is dropped, and an event-stream request fails its user's
+    /// read, cursor kept, so the user's task backs off.
     #[error("{0}")]
     Homeserver(HsError),
 

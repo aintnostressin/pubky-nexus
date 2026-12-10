@@ -37,7 +37,7 @@ The primary HS is trusted, which implies a different event validation model.
 > The single primary, prioritized HS. Its events are bulk-ingested.
 
 It is explicitly *excluded* from the third-party (`UserTaskSupervisor`)
-list so it is never double-indexed (`hs_by_priority`). Changing this re-points
+list so it is never double-indexed (`UserTaskSupervisor::users_to_read`). Changing this re-points
 the entire primary-HS pipeline; the HS is persisted to the graph on startup
 (`Homeserver::persist_if_unknown`).
 
@@ -102,8 +102,8 @@ read included.
 
 A task told to stop ends after the read it is in. A user is never read by two
 tasks from one HS at once: one who comes back before their stopped task has ended
-gets a new task at a later sync. A task that panics is logged, and the next sync
-gives its user a new one.
+gets a new task at a later sync. A read that panics is logged and counts as a
+failed read, see [below](#initial_backoff_secs--max_backoff_secs--failed-read-backoff).
 
 *Tuning:* lower → a newly ingested user is read sooner, at the cost of the graph
 queries listing the users (one per HS) more often.
@@ -148,10 +148,15 @@ Where the backoff starts depends on whose failure it was:
 
 - **The HS's or the user's**: the `/events-stream` request answered a 429, a 5xx,
   a 404 or another rejection, did not answer, or sent events out of cursor order
-  or of another user. The first wait is `initial_backoff_secs`.
+  or of another user; or the read panicked. The first wait is
+  `initial_backoff_secs`.
 - **Ours**: Neo4j or Redis failed, or the fetch of an event's content was rate
   limited. The read is tried again soon: the first wait is
   `user_poll_interval_ms`.
+
+No backoff is shorter than `user_poll_interval_ms`, whatever the two keys are set
+to, and an `initial_backoff_secs` above `max_backoff_secs` waits
+`max_backoff_secs`.
 
 A failed read never moves the cursor past the event it failed on, so the next
 read starts from that event. The backoff is each user's own: an HS that is down
