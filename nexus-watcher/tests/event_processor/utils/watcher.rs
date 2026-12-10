@@ -8,7 +8,9 @@ use nexus_common::models::file::FileDetails;
 use nexus_common::models::homeserver::Homeserver;
 use nexus_common::models::post::PostStream;
 use nexus_common::models::traits::Collection;
-use nexus_common::models::user::USER_SOCIAL_GRAPH_KEY_PARTS;
+use nexus_common::models::user::{
+    set_user_homeserver, set_user_homeserver_stale, USER_SOCIAL_GRAPH_KEY_PARTS,
+};
 use nexus_common::utils::test_utils::default_ingestor_tests;
 use nexus_common::WatcherConfig;
 use nexus_common::{StackConfig, StackManager};
@@ -320,9 +322,29 @@ impl WatcherTest {
         Ok(())
     }
 
-    /// Signs `user_kp` up on the test homeserver and has Nexus ingest the key, as an app
-    /// does for a new account: only a user Nexus knows and has bound to a homeserver is read.
+    /// Signs `user_kp` up on the test homeserver. While event processing is on, Nexus also
+    /// ingests the key, as an app has it do for a new account: only a user Nexus knows and has
+    /// bound to a homeserver is read. With event processing off the account stays unknown to
+    /// Nexus, until an event that refers to it has it ingested.
     pub async fn register_user(&self, user_kp: &Keypair) -> Result<()> {
+        self.register_user_unknown_to_nexus(user_kp).await?;
+
+        if self.ensure_event_processing {
+            let user_id = PubkyId::from(user_kp.public_key());
+            default_ingestor_tests().maybe_ingest_user(&user_id).await?;
+            // A key an earlier test signed up, as every test does the moderator's, is known
+            // already and still bound to that test's homeserver: it is read here from now on.
+            set_user_homeserver(&user_id, &self.homeserver_id).await?;
+            set_user_homeserver_stale(&user_id, false, None).await?;
+        }
+
+        Ok(())
+    }
+
+    /// Signs `user_kp` up on the test homeserver and tells Nexus nothing: the account has no
+    /// node and no homeserver in the graph, so nothing it writes is read, until an event
+    /// that refers to it has it ingested.
+    pub async fn register_user_unknown_to_nexus(&self, user_kp: &Keypair) -> Result<()> {
         let pubky = PubkyConnector::get()?;
 
         let signer = pubky.signer(user_kp.clone());
@@ -331,10 +353,6 @@ impl WatcherTest {
             .to_public_key()
             .expect("the test homeserver id is a real public key");
         signer.signup(&hs_pk, None).await?;
-
-        default_ingestor_tests()
-            .maybe_ingest_user(&PubkyId::from(user_kp.public_key()))
-            .await?;
 
         Ok(())
     }

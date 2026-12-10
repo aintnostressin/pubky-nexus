@@ -13,7 +13,7 @@ async fn test_homeserver_post_without_user() -> Result<()> {
 
     // In that case, that user will act as a NotSyncUser or user not registered in pubky.app
     // It will not have a profile.json
-    test.register_user(&user_kp).await?;
+    test.register_user_unknown_to_nexus(&user_kp).await?;
 
     let post = PubkyAppPost {
         content: "Watcher:PostEvent:PostWithoutUser".to_string(),
