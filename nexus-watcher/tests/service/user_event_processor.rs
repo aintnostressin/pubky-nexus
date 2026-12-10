@@ -464,32 +464,35 @@ async fn shutdown_during_a_read_stops_after_the_event_in_progress() -> Result<()
     Ok(())
 }
 
-/// What happens to a user's mapping while a read is fetching their events.
-enum MappingChange {
+/// What happens to a user while a read is fetching their events.
+enum ChangeDuringFetch {
     /// Their record names another homeserver or none, so the resolver marks the mapping stale.
     MarkedStale,
     /// They are bound to another homeserver.
     BoundElsewhere,
+    /// Their stored cursor moves to this one, past the events being fetched, so the cursor
+    /// of the last of them can no longer be stored: a cursor never moves back.
+    CursorMovedTo(u64),
 }
 
-/// A homeserver whose answer to the first fetch of a user's events arrives after the
-/// user's mapping has changed: a user's task is stopped only at the next sync with the
-/// graph, so the mapping it was started for is not always the one that holds when the events
-/// arrive.
-struct MappingChangesDuringFetch {
+/// A homeserver whose answer to a fetch of a user's events arrives after something about
+/// the user has changed. For the mapping: a user's task is stopped only at the next sync with
+/// the graph, so the mapping it was started for is not always the one that holds when the
+/// events arrive.
+struct ChangesDuringFetch {
     inner: MockHomeserverClient,
-    change: MappingChange,
+    change: ChangeDuringFetch,
 }
 
 #[async_trait::async_trait]
-impl PkdnsHomeserverResolver for MappingChangesDuringFetch {
+impl PkdnsHomeserverResolver for ChangesDuringFetch {
     async fn resolve_record(&self, user_pk: &PublicKey) -> PubkyClientResult<PkdnsRecord> {
         self.inner.resolve_record(user_pk).await
     }
 }
 
 #[async_trait::async_trait]
-impl HomeserverClient for MappingChangesDuringFetch {
+impl HomeserverClient for ChangesDuringFetch {
     async fn poll_events(
         &self,
         hs: &PubkyId,
@@ -508,12 +511,16 @@ impl HomeserverClient for MappingChangesDuringFetch {
     ) -> Result<Vec<HsStreamEvent>, HsError> {
         let user_id = user.z32();
         match self.change {
-            MappingChange::MarkedStale => set_user_homeserver_stale(&user_id, true, None).await,
-            MappingChange::BoundElsewhere => {
-                set_user_homeserver(&user_id, &random_pubky_id()).await
-            }
+            ChangeDuringFetch::MarkedStale => set_user_homeserver_stale(&user_id, true, None)
+                .await
+                .expect("the mapping goes stale"),
+            ChangeDuringFetch::BoundElsewhere => set_user_homeserver(&user_id, &random_pubky_id())
+                .await
+                .expect("the mapping changes"),
+            ChangeDuringFetch::CursorMovedTo(cursor) => UserHsCursor::write(&user_id, hs, cursor)
+                .await
+                .expect("the cursor moves"),
         }
-        .expect("the mapping changes");
         self.inner.user_events(hs, user, cursor, limit).await
     }
 
@@ -538,7 +545,7 @@ impl HomeserverClient for MappingChangesDuringFetch {
 /// fetched. Returns the read's outcome, how many events were handled and the user's cursor
 /// after.
 async fn read_while_the_mapping_changes(
-    change: MappingChange,
+    change: ChangeDuringFetch,
 ) -> Result<(ReadOutcome, usize, Option<isize>), DynError> {
     setup().await?;
     let user = User::create().await?;
@@ -552,7 +559,7 @@ async fn read_while_the_mapping_changes(
     let outcome = user
         .processor(
             handler.clone(),
-            Arc::new(MappingChangesDuringFetch { inner, change }),
+            Arc::new(ChangesDuringFetch { inner, change }),
         )
         .read()
         .await?;
@@ -565,7 +572,7 @@ async fn read_while_the_mapping_changes(
 /// unread: none is handled and the cursor stays, for the read after the mapping recovers.
 #[tokio_shared_rt::test(shared)]
 async fn leaves_events_of_a_user_marked_stale_during_the_fetch() -> Result<(), DynError> {
-    let read = read_while_the_mapping_changes(MappingChange::MarkedStale).await?;
+    let read = read_while_the_mapping_changes(ChangeDuringFetch::MarkedStale).await?;
 
     assert_eq!(read, (ReadOutcome::Idle, 0, Some(10)));
 
@@ -577,9 +584,41 @@ async fn leaves_events_of_a_user_marked_stale_during_the_fetch() -> Result<(), D
 /// theirs to index any more.
 #[tokio_shared_rt::test(shared)]
 async fn leaves_events_of_a_user_bound_elsewhere_during_the_fetch() -> Result<(), DynError> {
-    let read = read_while_the_mapping_changes(MappingChange::BoundElsewhere).await?;
+    let read = read_while_the_mapping_changes(ChangeDuringFetch::BoundElsewhere).await?;
 
     assert_eq!(read, (ReadOutcome::Idle, 0, Some(10)));
+
+    Ok(())
+}
+
+/// A cursor that cannot be stored fails the read, though every event was handled: the next
+/// read starts from where this one did, so it must come after a backoff and not at once, as
+/// it would after a read that filled the limit.
+#[tokio_shared_rt::test(shared)]
+async fn a_cursor_that_cannot_be_stored_fails_the_read() -> Result<(), DynError> {
+    setup().await?;
+    let user = User::create().await?;
+    let inner = MockHomeserverClient::default()
+        .with_events(vec![vec![user.event(1, PROFILE)?, user.event(2, PROFILE)?]]);
+    let source = Arc::new(ChangesDuringFetch {
+        inner,
+        change: ChangeDuringFetch::CursorMovedTo(1_000),
+    });
+    let handler = create_mock_handler(Ok(()), None);
+
+    let err = user
+        .processor_with(handler.clone(), source, 2)
+        .read()
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(err, EventProcessorError::IndexOperationFailed(..)),
+        "{err:?}"
+    );
+    assert!(err.is_ours(), "a Redis failure is tried again soon");
+    assert_eq!(handler.get_handle_count(), 2);
+    assert_eq!(user.cursor().await?, Some(1_000));
 
     Ok(())
 }

@@ -99,7 +99,8 @@ impl UserEventProcessor {
     /// them in order and stores the cursor of the last one handled.
     ///
     /// An error ends the read at the event it came from. The cursor stays before that event,
-    /// so the next read starts from it.
+    /// so the next read starts from it. A cursor that could not be stored fails the read too:
+    /// the next read starts from where this one did, and must not follow at once.
     #[tracing::instrument(
         name = "dx.user_events.process",
         skip_all,
@@ -144,16 +145,22 @@ impl UserEventProcessor {
 
         let (latest_cursor, result) = self.process_user_events(cursor, stream_events).await;
 
-        if let Some(cursor_val) = latest_cursor {
-            if let Err(write_err) = UserHsCursor::write(user_id, hs_id, cursor_val).await {
-                error!(
-                    %cursor_val, ?write_err,
-                    "Best-effort cursor persist failed; events may be re-processed by the next read",
-                );
-            }
-        }
+        let stored = match latest_cursor {
+            Some(cursor_val) => UserHsCursor::write(user_id, hs_id, cursor_val)
+                .await
+                .inspect_err(|write_err| {
+                    error!(
+                        %cursor_val, ?write_err,
+                        "Cursor persist failed; events may be re-processed by the next read",
+                    )
+                }),
+            None => Ok(()),
+        };
 
-        result.map(|()| outcome)
+        // The batch's own error says more than the write's, so it comes first.
+        result?;
+        stored?;
+        Ok(outcome)
     }
 
     /// Processes already-fetched events of the user's stream.
