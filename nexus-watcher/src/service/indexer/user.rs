@@ -12,7 +12,7 @@ use pubky_social_specs::PubkyId;
 use tokio::sync::watch::Receiver;
 use tracing::{debug, error, info, warn};
 
-use super::homeserver::HsMapping;
+use super::hs_mapping::HsMapping;
 use super::TEventProcessor;
 use crate::events::retry::RetryScheduler;
 use crate::events::EventHandler;
@@ -272,21 +272,12 @@ impl TEventProcessor for UserEventProcessor {
         &self.event_handler
     }
 
-    fn instance_name(&self) -> &'static str {
-        "UserEventProcessor"
-    }
-
     fn retry_scheduler(&self) -> Option<&Arc<RetryScheduler>> {
         Some(&self.retry_scheduler)
     }
 
     fn homeserver_id(&self) -> &PubkyId {
         &self.homeserver_id
-    }
-
-    /// One [`UserEventProcessor::read`].
-    async fn run_internal(self: Arc<Self>) -> Result<(), EventProcessorError> {
-        self.read().await.map(|_| ())
     }
 
     /// A rate-limited content fetch ends the read at its event instead of queueing it, until

@@ -53,8 +53,8 @@ struct UserTask {
 }
 
 /// Keeps one task running for every user Nexus reads: a user with a `HOSTED_BY` mapping that
-/// is not stale, to a homeserver that is neither the primary one, which is read as a whole,
-/// nor blacklisted.
+/// is not stale, to a homeserver that is not blacklisted. Every homeserver is read this way;
+/// none is read as a whole.
 ///
 /// The users change while the watcher runs: they are ingested, move to another homeserver,
 /// or their mapping goes stale. [`Self::sync`] brings the tasks in line with the graph, and
@@ -64,8 +64,6 @@ pub struct UserTaskSupervisor {
     limit: u16,
     timing: PollTiming,
 
-    /// Primary homeserver ID. Its users get no task.
-    primary_homeserver: PubkyId,
     /// HS PKs that must never be indexed. Their users get no task.
     hs_blacklist: HsBlacklist,
 
@@ -90,7 +88,6 @@ impl UserTaskSupervisor {
         Self {
             limit: config.key_based_events_limit,
             timing: PollTiming::from_config(config),
-            primary_homeserver: config.homeserver.clone(),
             hs_blacklist: HsBlacklist::from_config(&config.stack),
             client,
             event_handler,
@@ -160,12 +157,11 @@ impl UserTaskSupervisor {
     }
 
     /// The users to read, each with the homeserver they are read from: the users with a
-    /// mapping that is not stale to a homeserver that is neither the primary nor blacklisted.
+    /// mapping that is not stale to a homeserver that is not blacklisted.
     async fn users_to_read(&self) -> Result<HashMap<UserTaskKey, (PubkyId, PublicKey)>, DynError> {
         let mut users = HashMap::new();
         for hs_id in Homeserver::get_all_active_from_graph().await? {
-            if hs_id == self.primary_homeserver.as_ref() || self.hs_blacklist.is_blacklisted(&hs_id)
-            {
+            if self.hs_blacklist.is_blacklisted(&hs_id) {
                 continue;
             }
             // A format-valid id need not be a curve point, and then no user's stream on it

@@ -26,8 +26,6 @@ use nexus_watcher::events::retry::{
 };
 use nexus_watcher::events::{DefaultEventHandler, EventHandler, Moderation};
 use nexus_watcher::homeserver::{HomeserverClient, PubkyHomeserverClient};
-use nexus_watcher::service::user_hs_resolver::get_user_ids_by_homeserver;
-use nexus_watcher::service::{HsEventProcessorRunner, TEventProcessorRunner, UserEventProcessor};
 use nexus_watcher::EventProcessorError;
 use pubky::{ClientId, Keypair, PubkySession};
 use pubky_social_specs::legacy_v0::traits::{HasIdPath, HasPath, HashId, TimestampId};
@@ -46,21 +44,19 @@ use tempfile::TempDir;
 use tokio::sync::watch;
 
 use crate::migrator::{self, Report};
+use crate::reads::UserReads;
 
 pub struct SpecMigrationTest {
     /// Keeps the homeservers running.
     testnet: Testnet,
-    /// Bulk-indexed by nexus.
+    /// Read per user, like the other. The name is left from when it was read as a whole.
     pub primary: PubkyId,
     /// Read per user.
     pub external: PubkyId,
-    bulk: HsEventProcessorRunner,
-    client: Arc<dyn HomeserverClient>,
+    reads: UserReads,
     handler: Arc<dyn EventHandler>,
     ingestor: Arc<UserIngestor>,
     retry_queue: Arc<RetryQueue>,
-    retry: Arc<RetryScheduler>,
-    shutdown_rx: watch::Receiver<bool>,
     _shutdown_tx: watch::Sender<bool>,
     files: TempDir,
 }
@@ -76,7 +72,8 @@ impl SpecMigrationTest {
         testnet.create_http_relay().await?;
         let primary = PubkyId::from(testnet.create_random_homeserver().await?.public_key());
         let external = PubkyId::from(testnet.create_random_homeserver().await?.public_key());
-        Homeserver::persist_if_unknown(primary.clone())
+        Homeserver::new(primary.clone())
+            .put_to_graph()
             .await
             .map_err(|e| anyhow!("persisting the primary: {e}"))?;
 
@@ -111,26 +108,21 @@ impl SpecMigrationTest {
             },
         ));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let bulk = HsEventProcessorRunner {
-            limit: 1000,
+        let reads = UserReads {
             event_handler: handler.clone(),
-            client: client.clone(),
-            shutdown_rx: shutdown_rx.clone(),
-            primary_homeserver: primary.clone(),
-            retry_scheduler: retry.clone(),
+            client,
+            retry_scheduler: retry,
+            shutdown_rx,
         };
 
         Ok(Self {
             testnet,
             primary,
             external,
-            bulk,
-            client,
+            reads,
             handler,
             ingestor,
             retry_queue,
-            retry,
-            shutdown_rx,
             _shutdown_tx: shutdown_tx,
             files,
         })
@@ -138,32 +130,11 @@ impl SpecMigrationTest {
 
     // ----- nexus, one step at a time -----
 
-    /// One poll of the primary's stream, then one per-user read of the external homeserver:
-    /// everything written so far, read once.
+    /// The users of the primary read, then the users of the external homeserver: everything
+    /// written so far, read once, each homeserver's events in the order they were written.
     pub async fn index(&self) -> Result<()> {
-        self.bulk
-            .build(self.primary.as_ref())
-            .await
-            .map_err(|e| anyhow!("{e}"))?
-            .run()
-            .await
-            .map_err(|e| anyhow!("{e:?}"))?;
-        for user_id in get_user_ids_by_homeserver(&self.external).await? {
-            let processor = UserEventProcessor::new(
-                self.external.clone(),
-                user_id.parse()?,
-                100,
-                self.handler.clone(),
-                self.client.clone(),
-                self.retry.clone(),
-                self.shutdown_rx.clone(),
-            );
-            match processor.read().await {
-                Err(e) if e.should_not_retry_now() => return Err(anyhow!("{e:?}")),
-                _ => {}
-            }
-        }
-        Ok(())
+        self.reads.read_homeserver(&self.primary).await?;
+        self.reads.read_homeserver(&self.external).await
     }
 
     /// One pass of the retry processor over everything queued so far, as if every entry's
@@ -172,7 +143,7 @@ impl SpecMigrationTest {
         self.retry_queue.all_due.store(true, Ordering::SeqCst);
         Arc::new(RetryProcessor {
             event_handler: self.handler.clone(),
-            shutdown_rx: self.shutdown_rx.clone(),
+            shutdown_rx: self.reads.shutdown_rx.clone(),
             config: EventRetryConfig::default(),
             store: self.retry_queue.clone(),
         })
@@ -205,8 +176,8 @@ impl SpecMigrationTest {
 
     // ----- users -----
 
-    /// A user signed up on `hs` with a `pubky.app` profile named `name`. Nexus meets a user of
-    /// the external homeserver the way it meets an unknown one, through the ingestor.
+    /// A user signed up on `hs` with a `pubky.app` profile named `name`. Nexus meets a user
+    /// the way it meets an unknown one, through the ingestor.
     pub async fn user(&self, name: &str, hs: &PubkyId) -> Result<User> {
         let kp = Keypair::random();
         let device = self.testnet.sdk()?;
@@ -222,12 +193,10 @@ impl SpecMigrationTest {
         };
         user.put_json(&PubkyAppUser::create_path(), &v0_profile(name))
             .await?;
-        if hs == &self.external {
-            self.ingestor
-                .maybe_ingest_user(&user.id)
-                .await
-                .map_err(|e| anyhow!("ingesting the user: {e}"))?;
-        }
+        self.ingestor
+            .maybe_ingest_user(&user.id)
+            .await
+            .map_err(|e| anyhow!("ingesting the user: {e}"))?;
         Ok(user)
     }
 }

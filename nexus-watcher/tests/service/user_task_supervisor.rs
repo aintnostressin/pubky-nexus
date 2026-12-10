@@ -94,19 +94,15 @@ async fn a_user_keeps_one_task_across_syncs() -> Result<(), DynError> {
     Ok(())
 }
 
-/// The primary homeserver is read as a whole and a blacklisted one is not read at all, so
-/// their users get no task.
+/// A blacklisted homeserver is not read at all, so its users get no task.
 #[tokio_shared_rt::test(shared)]
-async fn users_of_the_primary_or_a_blacklisted_homeserver_get_no_task() -> Result<(), DynError> {
+async fn users_of_a_blacklisted_homeserver_get_no_task() -> Result<(), DynError> {
     setup().await?;
-    let primary = create_homeserver().await?;
     let blacklisted = create_homeserver().await?;
-    let external = create_homeserver().await?;
-    let on_primary = create_user_on(&primary).await?;
+    let other = create_homeserver().await?;
     let on_blacklisted = create_user_on(&blacklisted).await?;
-    let on_external = create_user_on(&external).await?;
+    let on_other = create_user_on(&other).await?;
     let mut config = idle_config();
-    config.homeserver = primary.clone();
     config.stack.net.external_hs_pk_blacklist = vec![blacklisted.clone()];
     let test = Supervised::new(
         config,
@@ -116,9 +112,8 @@ async fn users_of_the_primary_or_a_blacklisted_homeserver_get_no_task() -> Resul
 
     test.supervisor.sync().await?;
 
-    assert!(!test.runs(&on_primary, &primary).await);
     assert!(!test.runs(&on_blacklisted, &blacklisted).await);
-    assert!(test.runs(&on_external, &external).await);
+    assert!(test.runs(&on_other, &other).await);
 
     Ok(())
 }
@@ -501,15 +496,6 @@ impl PkdnsHomeserverResolver for BlocksFor {
 
 #[async_trait::async_trait]
 impl HomeserverClient for BlocksFor {
-    async fn poll_events(
-        &self,
-        hs: &PubkyId,
-        cursor: u64,
-        limit: u16,
-    ) -> Result<Vec<String>, HsError> {
-        self.inner.poll_events(hs, cursor, limit).await
-    }
-
     async fn user_events(
         &self,
         hs: &PubkyId,

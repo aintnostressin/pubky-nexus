@@ -1,15 +1,12 @@
 mod constants;
 pub mod indexer;
-pub mod runner;
-pub mod stats;
 mod task_runner;
 pub mod user_hs_resolver;
 pub mod user_tasks;
 
 /// Module exports
 pub use constants::{SLOW_RUN_THRESHOLD, WATCHER_CONFIG_FILE_NAME};
-pub use indexer::{HsEventProcessor, ReadOutcome, RunError, TEventProcessor, UserEventProcessor};
-pub use runner::{HsEventProcessorRunner, TEventProcessorRunner};
+pub use indexer::{ReadOutcome, RunError, TEventProcessor, UserEventProcessor};
 pub(crate) use task_runner::{run_periodic_tasks, PeriodicTask};
 pub use user_hs_resolver::UserHsResolverRunner;
 pub use user_tasks::UserTaskSupervisor;
@@ -22,7 +19,7 @@ use crate::service::task_runner::task_results_into_result;
 use crate::NexusWatcherBuilder;
 use nexus_common::db::PubkyConnector;
 use nexus_common::file::ConfigLoader;
-use nexus_common::models::homeserver::Homeserver;
+use nexus_common::models::user::UserDetails;
 use nexus_common::types::DynError;
 use nexus_common::WatcherConfig;
 use std::path::{Path, PathBuf};
@@ -62,12 +59,11 @@ impl NexusWatcher {
 
     /// Starts the Nexus Watcher with parallel periodic task loops.
     ///
-    /// Currently runs four tasks, each on its own tick interval:
-    /// 1. **Primary homeserver** ([`WatcherConfig::primary_hs_monitoring_interval_ms`]).
-    /// 2. **User tasks** ([`WatcherConfig::user_tasks_sync_interval_ms`]): keeps one task
-    ///    running per user hosted on an external homeserver, see [`UserTaskSupervisor`].
-    /// 3. **User HS resolver** ([`WatcherConfig::hs_resolver_interval_ms`]).
-    /// 4. **Retry processor** ([`WatcherConfig::retry_processor_interval_ms`]).
+    /// Runs three tasks, each on its own tick interval:
+    /// 1. **User tasks** ([`WatcherConfig::user_tasks_sync_interval_ms`]): keeps one task
+    ///    running per user Nexus reads, on whatever homeserver, see [`UserTaskSupervisor`].
+    /// 2. **User HS resolver** ([`WatcherConfig::hs_resolver_interval_ms`]).
+    /// 3. **Retry processor** ([`WatcherConfig::retry_processor_interval_ms`]).
     ///
     /// All tasks listen for the shutdown signal to exit gracefully. If any task panics,
     /// an internal cancellation signal is sent so that sibling tasks can finish their
@@ -75,16 +71,18 @@ impl NexusWatcher {
     ///
     /// The tasks share one [`HomeserverClient`], one event handler and one retry scheduler.
     ///
+    /// Before the tasks start, it writes a user row for [`WatcherConfig::moderation_id`] when
+    /// there is none, so the resolver binds the moderator like any user and its tags are read.
+    ///
     /// Expects [`PubkyConnector`] to be initialised.
     pub async fn start(shutdown_rx: Receiver<bool>, config: WatcherConfig) -> Result<(), DynError> {
         debug!(?config, "Running NexusWatcher with ");
 
-        Homeserver::persist_if_unknown(config.homeserver.clone()).await?;
-
-        let primary_hs_monitoring_interval_ms = config.primary_hs_monitoring_interval_ms;
         let user_tasks_sync_interval_ms = config.user_tasks_sync_interval_ms;
         let hs_resolver_interval_ms = config.hs_resolver_interval_ms;
         let retry_processor_interval_ms = config.retry_processor_interval_ms;
+
+        UserDetails::create_stub_in_graph(&config.moderation_id).await?;
 
         let client: Arc<dyn HomeserverClient> = Arc::new(PubkyHomeserverClient::from_config(
             PubkyConnector::get()?,
@@ -94,13 +92,6 @@ impl NexusWatcher {
             Arc::new(DefaultEventHandler::from_config(&config, client.clone()));
         let retry_scheduler = Arc::new(RetryScheduler::from_config(&config));
 
-        let hs_runner = Arc::new(HsEventProcessorRunner::new(
-            &config,
-            client.clone(),
-            event_handler.clone(),
-            retry_scheduler.clone(),
-            shutdown_rx.clone(),
-        ));
         let user_tasks = Arc::new(UserTaskSupervisor::new(
             &config,
             client.clone(),
@@ -122,14 +113,6 @@ impl NexusWatcher {
         ));
 
         let tasks = vec![
-            PeriodicTask::new(
-                "primary-homeserver",
-                primary_hs_monitoring_interval_ms,
-                move || {
-                    let runner = hs_runner.clone();
-                    async move { runner.run().await.map(|_| ()) }
-                },
-            ),
             PeriodicTask::new("user-tasks", user_tasks_sync_interval_ms, {
                 let user_tasks = user_tasks.clone();
                 move || {
@@ -177,6 +160,8 @@ mod tests {
     /// An invalid config file is an error. It's left as it is, and nothing else is written next to it.
     #[tokio::test]
     async fn test_start_from_path_rejects_an_invalid_config() {
+        // A wrong type on a field the config still has
+        const INVALID_CONFIG: &str = "key_based_events_limit = \"many\"";
         let dir = tempfile::tempdir().unwrap();
         let config_dir = dir.path().to_path_buf();
         let config_file_path = config_dir.join(WATCHER_CONFIG_FILE_NAME);
@@ -184,7 +169,7 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         shutdown_tx.send(true).unwrap();
 
-        std::fs::write(&config_file_path, "homeserver = 1").unwrap();
+        std::fs::write(&config_file_path, INVALID_CONFIG).unwrap();
         let err = NexusWatcher::start_from_path(config_dir.clone(), Some(shutdown_rx))
             .await
             .expect_err("an invalid config file must be an error");
@@ -192,7 +177,7 @@ mod tests {
 
         assert_eq!(
             std::fs::read_to_string(&config_file_path).unwrap(),
-            "homeserver = 1"
+            INVALID_CONFIG
         );
         let files: Vec<_> = std::fs::read_dir(&config_dir)
             .unwrap()

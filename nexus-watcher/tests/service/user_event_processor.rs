@@ -11,14 +11,18 @@ use nexus_common::models::user::{
 };
 use nexus_common::types::DynError;
 use nexus_common::utils::test_utils::random_pubky_id;
+use nexus_common::WatcherConfig;
 use nexus_watcher::errors::EventProcessorError;
 use nexus_watcher::events::retry::{IndexKey, InitialBackoff, RetryScheduler, RetryStore};
-use nexus_watcher::events::EventHandler;
-use nexus_watcher::events::{Event, EventType};
+use nexus_watcher::events::{DefaultEventHandler, Event, EventHandler, EventType, ParseResult};
 use nexus_watcher::homeserver::{HomeserverClient, HsError, HsErrorKind, HsStreamEvent};
 use nexus_watcher::service::indexer::RATE_LIMITED_FETCH_ATTEMPTS;
-use nexus_watcher::service::{ReadOutcome, TEventProcessor, UserEventProcessor};
+use nexus_watcher::service::{ReadOutcome, UserEventProcessor};
 use pubky::{Keypair, PubkyResource, PublicKey};
+use pubky_social_specs::legacy_v0::traits::{HashId, TimestampId};
+use pubky_social_specs::legacy_v0::{
+    blob_uri_builder, file_uri_builder, PubkyAppBlob, PubkyAppFile,
+};
 use pubky_social_specs::PubkyId;
 use tokio::sync::watch;
 
@@ -93,28 +97,6 @@ async fn a_read_that_fills_the_limit_says_more_are_waiting() -> Result<(), DynEr
     assert_eq!(processor.read().await?, ReadOutcome::CaughtUp);
     assert_eq!(processor.read().await?, ReadOutcome::Idle);
     assert_eq!(user.cursor().await?, Some(3));
-
-    Ok(())
-}
-
-/// The processor's run, as the test harnesses drive it, is one read.
-#[tokio_shared_rt::test(shared)]
-async fn a_run_is_one_read() -> Result<(), DynError> {
-    setup().await?;
-    let user = User::create().await?;
-    let source = Arc::new(MockHomeserverClient::default().with_events(vec![
-        vec![user.event(1, PROFILE)?],
-        vec![user.event(2, PROFILE)?],
-    ]));
-    let handler = create_mock_handler(Ok(()), None);
-
-    user.processor(handler.clone(), source.clone())
-        .run()
-        .await?;
-
-    assert_eq!(handler.get_handle_count(), 1);
-    assert_eq!(source.calls().await.len(), 1);
-    assert_eq!(user.cursor().await?, Some(1));
 
     Ok(())
 }
@@ -493,15 +475,6 @@ impl PkdnsHomeserverResolver for ChangesDuringFetch {
 
 #[async_trait::async_trait]
 impl HomeserverClient for ChangesDuringFetch {
-    async fn poll_events(
-        &self,
-        hs: &PubkyId,
-        cursor: u64,
-        limit: u16,
-    ) -> Result<Vec<String>, HsError> {
-        self.inner.poll_events(hs, cursor, limit).await
-    }
-
     async fn user_events(
         &self,
         hs: &PubkyId,
@@ -619,6 +592,54 @@ async fn a_cursor_that_cannot_be_stored_fails_the_read() -> Result<(), DynError>
     assert!(err.is_ours(), "a Redis failure is tried again soon");
     assert_eq!(handler.get_handle_count(), 2);
     assert_eq!(user.cursor().await?, Some(1_000));
+
+    Ok(())
+}
+
+/// The handler [`DefaultEventHandler::from_config`] builds resolves users' homeservers
+/// through its client: a file whose source user the client resolves to a blacklisted
+/// homeserver is refused, without any network.
+#[tokio_shared_rt::test(shared)]
+async fn test_handler_from_config_resolves_homeservers_through_its_client() -> Result<()> {
+    setup().await?;
+
+    let blacklisted_hs = random_pubky_id();
+    let source_user = Keypair::random();
+    let blob_uri = blob_uri_builder(
+        source_user.public_key().z32(),
+        PubkyAppBlob::new(b"blob".to_vec()).create_id(),
+    );
+    let file = PubkyAppFile {
+        name: "file".to_string(),
+        content_type: "text/plain".to_string(),
+        src: blob_uri,
+        size: 4,
+        created_at: Utc::now().timestamp_millis(),
+    };
+    let file_uri = file_uri_builder(random_pubky_id().to_string(), file.create_id());
+    let client = Arc::new(
+        MockHomeserverClient::default()
+            .with_homeserver_of(source_user, blacklisted_hs.clone())
+            .with_resource(&file_uri, serde_json::to_vec(&file)?),
+    );
+    let mut config = WatcherConfig::default();
+    config.stack.net.external_hs_pk_blacklist = vec![blacklisted_hs.clone()];
+    let files = tempfile::TempDir::new()?;
+    config.stack.files_path = files.path().to_path_buf();
+    let handler = DefaultEventHandler::from_config(&config, client);
+
+    let ParseResult::Parsed(event) = Event::parse_event(&format!("PUT {file_uri}"))? else {
+        panic!("the file event should parse");
+    };
+    let err = handler
+        .handle(&event, &random_pubky_id())
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(&err, EventProcessorError::HsBlacklisted { hs_id } if *hs_id == blacklisted_hs.to_string()),
+        "{err:?}"
+    );
 
     Ok(())
 }

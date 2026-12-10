@@ -1,5 +1,4 @@
-use crate::service::utils::HS_IDS;
-use crate::service::utils::{create_mock_event_processors, setup, MockEventProcessorRunner};
+use crate::service::utils::setup;
 
 use anyhow::Result;
 use chrono::Utc;
@@ -10,39 +9,6 @@ use nexus_common::models::user::{set_user_homeserver, Epoch, UserDetails};
 use nexus_common::types::DynError;
 use nexus_common::utils::test_utils::random_pubky_id;
 use pubky_social_specs::PubkyId;
-use std::sync::Arc;
-
-#[tokio_shared_rt::test(shared)]
-async fn test_mock_event_processor_runner_primary_homeserver_excluded() -> Result<(), DynError> {
-    // Initialize the test
-    setup().await?;
-
-    let event_processors = create_mock_event_processors(None, tokio::sync::watch::channel(false).1)
-        .into_iter()
-        .map(Arc::new)
-        .collect();
-
-    let runner = MockEventProcessorRunner {
-        event_processors,
-        monitored_hs_limit: 100,
-        shutdown_rx: tokio::sync::watch::channel(false).1,
-    };
-
-    // Persist the homeservers
-    for hs_id in HS_IDS {
-        let hs = Homeserver::new(PubkyId::try_from(hs_id).unwrap());
-        hs.put_to_graph().await.unwrap();
-    }
-
-    // The primary homeserver (HS_IDS[0]) should be excluded from the list
-    let hs_ids = runner.hs_by_priority().await?;
-    assert!(
-        !hs_ids.contains(&HS_IDS[0].to_string()),
-        "Primary homeserver should be excluded from hs_by_priority"
-    );
-
-    Ok(())
-}
 
 /// Ordering is by aggregate hosted trust, so a homeserver hosting a couple of
 /// well-connected users must outrank one hosting a crowd of unranked keys —
