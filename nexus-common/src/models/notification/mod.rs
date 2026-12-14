@@ -222,6 +222,11 @@ impl Notification {
     /// re-surfacing it. The cost: nothing tells a replay from the same thing done again, so
     /// a user who follows, unfollows and follows again, or puts a removed tag back, tells
     /// the other user once.
+    ///
+    /// Only an identical body is kept. A replay builds its body from the state it finds, so
+    /// one that finds another state than the first handling did is added at the replay's
+    /// time: a follow-back in between turns a follow into a new friend, and a post's kind
+    /// or address may have changed.
     async fn put_to_index_once(&self, user_id: &str) -> RedisResult<()> {
         let notification_body_json = serde_json::to_string(&self.body)
             .map_err(|e| RedisError::SerializationFailed(Box::new(e)))?;
