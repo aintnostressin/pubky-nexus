@@ -12,6 +12,7 @@ use serde_json::Value;
 // - VIDEO:   bitcoin by amsterdam (..095004)
 // - TIE_A:   tie by amsterdam (..095010)
 // - TIE_B:   tie by bogota (..095010), the same timestamp as TIE_A
+// - TOMBSTONE: takendown by bogota (..095020), taken down: no address, `deleted`
 //
 // Watcher tests share the graph and may add resources of their own, so the
 // assertions are about the seeded IDs: their presence, relative order and
@@ -28,6 +29,8 @@ const VIDEO: &str = "e23f778c4f2a84606f350e4df1a918e9";
 const TIE_A: &str = "f3ea0c8e7e7f84365e2a7da7e282c992";
 const TIE_B: &str = "b8fd38694cfe853c7aed179c9912618d";
 const TIE_TAG: u64 = 1724544095010;
+// A Resource the moderator took down; its only tag is the one edge labeled "takendown"
+const TOMBSTONE: &str = "0f67f6004edf1a1f6f6f96aa63334a4e";
 
 const ARTICLE_LATEST_TAG: u64 = 1724544095002;
 const EVENT_LATEST_TAG: u64 = 1724544095003;
@@ -255,6 +258,31 @@ async fn test_stream_resource_ids_empty_filter() -> Result<()> {
     let (ids, last_score) = get_ids("tags=nonexistent_label&sorting=timeline").await?;
     assert!(ids.is_empty(), "Non-existent label should return empty");
     assert_eq!(last_score, None);
+
+    Ok(())
+}
+
+/// The stream lists addresses, and a tombstone has none: it is left out of the whole stream and
+/// of its own label's, as ids and as views. The batch route still returns it when asked by id.
+#[tokio_shared_rt::test(shared)]
+async fn test_stream_resources_leaves_a_tombstone_out() -> Result<()> {
+    use crate::utils::post_request;
+    use serde_json::json;
+
+    let ids = get_request("/v1/stream/resources/ids?tags=takendown&sorting=timeline").await?;
+    assert_eq!(ids["resource_ids"], json!([]), "{ids}");
+    let views = get_request("/v1/stream/resources?tags=takendown&sorting=timeline").await?;
+    assert_eq!(views, json!([]));
+
+    let (all, _) = get_ids("sorting=timeline&limit=100").await?;
+    assert!(!all.contains(&TOMBSTONE.to_string()), "{all:?}");
+
+    let batch = post_request(BATCH_PATH, json!({ "resource_ids": [TOMBSTONE, VIDEO] })).await?;
+    assert_eq!(batch[0]["details"]["id"], TOMBSTONE, "{batch}");
+    assert_eq!(batch[0]["details"]["deleted"], true, "{batch}");
+    assert_eq!(batch[0]["details"]["uri"], "", "{batch}");
+    assert_eq!(batch[0]["tags"][0]["label"], "takendown", "{batch}");
+    assert_eq!(batch[1]["details"]["deleted"], false, "{batch}");
 
     Ok(())
 }

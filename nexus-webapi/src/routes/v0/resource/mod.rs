@@ -100,7 +100,7 @@ versioned_handlers! {
         get,
         path = RESOURCE_TAGS_ROUTE,
         operation_id = "resource_tags_handler",
-        description = "Resource tags",
+        description = "Resource tags. A resource the moderator took down comes back with `deleted: true` and an empty `uri`, with the tags on it, as a deleted post does.",
         tag = "Resource",
         params(
             ("resource_id" = ResourceId, Path, description = "Resource ID (32-char hex)"),
@@ -156,7 +156,7 @@ versioned_handlers! {
         get,
         path = RESOURCE_BY_URI_ROUTE,
         operation_id = "resource_by_uri_handler",
-        description = "Lookup resource tags by raw URI",
+        description = "Lookup resource tags by raw URI. A resource the moderator took down comes back with `deleted: true` and an empty `uri`, with the tags on it.",
         tag = "Resource",
         params(
             ("uri" = String, Query, description = "Raw URI to look up"),

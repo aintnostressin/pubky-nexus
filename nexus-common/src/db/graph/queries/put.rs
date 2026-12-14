@@ -396,11 +396,15 @@ pub fn create_user_tag(
 /// A resource tag is one edge per tagger, target and label, whichever app's folder wrote it,
 /// as post and user tags are. Edges written before that still carry an `app` property: nothing
 /// reads it, and the `MERGE` on `{label}` matches such an edge too, so a replay reuses it.
+///
+/// If the moderator took the Resource down (a `Takedown` under `takedown_key`), the tag lands on
+/// its tombstone: the address is cleared in the same write, so it is never stored.
 /// # Arguments
 /// * `tagger_id` - The user creating the tag.
 /// * `resource_id` - The deterministic 32-char hex Resource ID.
 /// * `uri` - The normalized URI of the resource.
 /// * `scheme` - The URI scheme (https, pubky, nostr, etc.)
+/// * `takedown_key` - The key a takedown of the resource is recorded under.
 /// * `tag_id` - A unique identifier for the tagging relationship.
 /// * `tag_uri` - The address of the tag file (its event path), stored as the edge `uri`.
 /// * `label` - The tag label.
@@ -411,6 +415,7 @@ pub fn create_resource_tag(
     resource_id: &str,
     uri: &str,
     scheme: &str,
+    takedown_key: &str,
     tag_id: &str,
     tag_uri: &str,
     label: &str,
@@ -419,11 +424,16 @@ pub fn create_resource_tag(
     Query::new(
         "create_resource_tag",
         "MATCH (tagger:User {id: $tagger_id})
+        OPTIONAL MATCH (takedown:Takedown {uri: $takedown_key})
         MERGE (resource:Resource {id: $resource_id})
         ON CREATE SET
             resource.uri = $uri,
             resource.scheme = $scheme,
             resource.indexed_at = $indexed_at
+        // A taken-down Resource is a tombstone, new or already there: the tag lands on it
+        // and its address is not kept.
+        FOREACH (_ IN CASE WHEN takedown IS NULL THEN [] ELSE [1] END |
+            SET resource.uri = '', resource.deleted = true)
         WITH tagger, resource
         OPTIONAL MATCH (tagger)-[existing:TAGGED {label: $label}]->(resource)
         MERGE (tagger)-[t:TAGGED {label: $label}]->(resource)
@@ -436,10 +446,23 @@ pub fn create_resource_tag(
     .param("resource_id", resource_id)
     .param("uri", uri)
     .param("scheme", scheme)
+    .param("takedown_key", takedown_key)
     .param("tag_id", tag_id)
     .param("tag_uri", tag_uri)
     .param("label", label)
     .param("indexed_at", indexed_at)
+}
+
+/// Makes tombstones of the Resource nodes `resource_ids` names: clears their address and flags
+/// them `deleted`. The tags on them stay. An id with no node is skipped.
+pub fn tombstone_resources(resource_ids: &[String]) -> Query {
+    Query::new(
+        "tombstone_resources",
+        "UNWIND $resource_ids AS resource_id
+         MATCH (r:Resource {id: resource_id})
+         SET r.uri = '', r.deleted = true",
+    )
+    .param("resource_ids", resource_ids.to_vec())
 }
 
 /// Create a file node. Its variant URLs are not stored: they are rebuilt on read.

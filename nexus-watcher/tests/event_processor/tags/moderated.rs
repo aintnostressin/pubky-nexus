@@ -1,17 +1,32 @@
-use super::resource_utils::{compute_resource_id, find_resource_tag};
+use super::resource_utils::{
+    compute_resource_id, count_resource_tags, delete_resources, find_resource_details,
+    find_resource_tag, forget_takedown, resource_exists_in_graph, resource_is_tombstone,
+    resource_stream_ids,
+};
 use super::utils::find_post_tag;
 use crate::event_processor::posts::utils::find_post_details;
-use crate::event_processor::users::utils::find_user_counts;
+use crate::event_processor::users::utils::{find_user_counts, set_user_epoch};
 use crate::event_processor::utils::watcher::{
     retrieve_and_handle_event_line, HomeserverHashIdPath, WatcherTest,
 };
 use anyhow::Result;
 use chrono::Utc;
+use nexus_common::models::resource::tag::TagResource;
+use nexus_common::models::tag::search::TagSearch;
+use nexus_common::models::tag::view::TagView;
+use nexus_common::models::takedown::{is_taken_down, record_takedown};
+use nexus_common::utils::test_utils::default_ingestor_tests;
+use nexus_watcher::events::handlers::tag::tombstone_resource_if_taken_down;
+use nexus_watcher::events::inputs::{Reference, ReferenceTarget};
+use nexus_watcher::events::retry::RedisRetryStore;
+use nexus_watcher::events::{DefaultEventHandler, Moderation};
 use pubky::{recovery_file, Keypair, ResourcePath};
-use pubky_social_specs::legacy_v0::traits::HashId;
+use pubky_social_specs::legacy_v0::traits::{HasIdPath, HashId};
 use pubky_social_specs::legacy_v0::{
     post_uri_builder, tag_uri_builder, PubkyAppPost, PubkyAppTag, PubkyAppUser,
 };
+use pubky_social_specs::{PubkyId, PubkySocialTag};
+use std::sync::Arc;
 use tokio::fs;
 
 const MODERATION_LABEL: &str = "label_to_moderate";
@@ -179,8 +194,8 @@ async fn test_moderation_keeps_same_label_pubky_app_tag_from_different_user() ->
     Ok(())
 }
 
-/// A moderator tag whose target names nothing Nexus deletes (a URL) is a no-op that succeeds:
-/// nothing is deleted or indexed.
+/// A moderator tag whose target names nothing Nexus deletes (a follow) is a no-op that
+/// succeeds: nothing is deleted or indexed.
 #[tokio_shared_rt::test(shared)]
 async fn test_moderation_of_an_unresolved_target_is_a_no_op() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
@@ -192,9 +207,9 @@ async fn test_moderation_of_an_unresolved_target_is_a_no_op() -> Result<()> {
     // Switch OFF event processing so the tag is handled only by the call below
     test = test.remove_event_processing().await;
 
-    let url = format!("https://example.com/moderate-other/{author_id}");
+    let follow = format!("pubky://{author_id}/pub/pubky.app/follows/{moderator_id}");
     let tag = PubkyAppTag {
-        uri: url.clone(),
+        uri: follow.clone(),
         label: MODERATION_LABEL.to_string(),
         created_at: Utc::now().timestamp_millis(),
     };
@@ -205,15 +220,13 @@ async fn test_moderation_of_an_unresolved_target_is_a_no_op() -> Result<()> {
     let event_handler = test.event_processor_runner.event_handler.clone();
     retrieve_and_handle_event_line(&tag_event, &test.homeserver_id, event_handler)
         .await
-        .unwrap_or_else(|err| panic!("moderating {url} should succeed: {err:?}"));
+        .unwrap_or_else(|err| panic!("moderating {follow} should succeed: {err:?}"));
 
     let post = find_post_details(&author_id, &post_id).await?;
     assert!(!post.deleted, "the v0 post must not be moderated");
     assert!(
-        find_resource_tag(&compute_resource_id(&url), MODERATION_LABEL)
-            .await?
-            .is_none(),
-        "the moderator tag must not be indexed on the URL"
+        !is_taken_down(&follow).await?,
+        "nothing is recorded for a target Nexus never deletes"
     );
     assert_eq!(
         find_user_counts(&moderator_id).await.tagged,
@@ -221,6 +234,411 @@ async fn test_moderation_of_an_unresolved_target_is_a_no_op() -> Result<()> {
         "the moderator tag must not be indexed"
     );
 
+    Ok(())
+}
+
+/// A moderator tag on a foreign URI, written with a fragment that normalizes away, makes its
+/// `Resource` a tombstone: its address is cleared and it is flagged `deleted`, and every tag on
+/// it stays, whoever wrote it, as on a deleted post. The resource stream leaves it out, and a
+/// tag's own view shows no address. Another URI's `Resource` is left alone. A later tag on the
+/// URI lands on the tombstone and doesn't bring the address back.
+#[tokio_shared_rt::test(shared)]
+async fn test_moderation_makes_a_foreign_resource_a_tombstone_and_keeps_its_tags() -> Result<()> {
+    let mut test = WatcherTest::setup(None).await?;
+    let moderator_kp = create_moderator(&mut test).await?;
+    let (tagger_kp, tagger_id) = create_tagger(&mut test, "resource-takedown").await?;
+    let (other_kp, other_id) = create_tagger(&mut test, "resource-takedown-other").await?;
+
+    let url = format!("https://example.com/takedown/{tagger_id}");
+    let kept_url = format!("{url}/kept");
+    let run = Utc::now().timestamp_millis() % 100_000_000;
+    let (label, other_label, later_label) = (
+        format!("restd{run}a"),
+        format!("restd{run}b"),
+        format!("restd{run}c"),
+    );
+    let (tag_uri, resource_id) =
+        put_pubky_app_resource_tag(&mut test, &tagger_kp, &tagger_id, &url, &label).await?;
+    let (other_tag_uri, _) =
+        put_pubky_app_resource_tag(&mut test, &other_kp, &other_id, &url, &other_label).await?;
+    let (kept_tag_uri, kept_id) =
+        put_pubky_app_resource_tag(&mut test, &tagger_kp, &tagger_id, &kept_url, &label).await?;
+    let before = find_resource_details(&resource_id)
+        .await?
+        .expect("the tags create the Resource");
+    assert_eq!((before.uri.as_str(), before.deleted), (url.as_str(), false));
+    assert!(resource_stream_ids(&label).await?.contains(&resource_id));
+
+    moderate_tag(&mut test, &moderator_kp, &format!("{url}#comments")).await?;
+
+    assert!(
+        resource_is_tombstone(&resource_id).await?,
+        "the Resource is flagged deleted and its address is cleared"
+    );
+    assert_eq!(
+        count_resource_tags(&resource_id).await?,
+        2,
+        "every tag on it stays"
+    );
+    assert!(
+        is_taken_down(&resource_id).await?,
+        "recorded under the Resource's id"
+    );
+    let kept = find_resource_details(&kept_id)
+        .await?
+        .expect("another URI's Resource stays");
+    assert_eq!(
+        (kept.uri.as_str(), kept.deleted),
+        (kept_url.as_str(), false),
+        "another URI's Resource is left alone"
+    );
+    let listed = resource_stream_ids(&label).await?;
+    assert!(
+        listed.contains(&kept_id) && !listed.contains(&resource_id),
+        "the stream lists the kept Resource and leaves the tombstone out: {listed:?}"
+    );
+    let (_, tag_id) = tag_uri
+        .rsplit_once('/')
+        .expect("a tag address ends in its id");
+    let tag_view = TagView::get_by_tagger_and_id(&tagger_id, tag_id)
+        .await?
+        .expect("the tag stays");
+    assert_eq!(tag_view.uri, "", "the tag's view shows no address");
+
+    let (later_tag_uri, _) =
+        put_pubky_app_resource_tag(&mut test, &tagger_kp, &tagger_id, &url, &later_label).await?;
+    assert!(
+        find_resource_tag(&resource_id, &later_label)
+            .await?
+            .is_some(),
+        "a later tag lands on the tombstone"
+    );
+    assert!(
+        resource_is_tombstone(&resource_id).await?,
+        "a later tag doesn't bring the address back"
+    );
+
+    del_tag(&mut test, &other_kp, &other_tag_uri).await?;
+    for tag_uri in [&tag_uri, &kept_tag_uri, &later_tag_uri] {
+        del_tag(&mut test, &tagger_kp, tag_uri).await?;
+    }
+    forget_takedown(&resource_id).await?;
+    for label in [label, other_label, later_label] {
+        TagSearch::del_from_index(&label).await?;
+    }
+    test.cleanup_user(&tagger_kp).await?;
+    test.cleanup_user(&other_kp).await?;
+    Ok(())
+}
+
+/// A moderator tag on a URL longer than a `social/v1` tag's target may be is refused like any
+/// such tag, so no takedown is recorded, and the moderator's next tag still applies.
+#[tokio_shared_rt::test(shared)]
+async fn test_moderation_of_a_url_over_the_cap_is_refused() -> Result<()> {
+    let mut test = WatcherTest::setup(None).await?;
+    let moderator_kp = create_moderator(&mut test).await?;
+
+    let run = Utc::now().timestamp_millis();
+    let long_url = format!(
+        "https://example.com/takedown-long/{run}?q={}",
+        "a".repeat(9_000)
+    );
+    let short_url = format!("https://example.com/takedown-long/{run}");
+    moderate_tag(&mut test, &moderator_kp, &long_url).await?;
+    moderate_tag(&mut test, &moderator_kp, &short_url).await?;
+
+    assert!(
+        !is_taken_down(&compute_resource_id(&long_url)).await?,
+        "no takedown is recorded"
+    );
+    assert!(
+        is_taken_down(&compute_resource_id(&short_url)).await?,
+        "the moderator's next tag applies"
+    );
+    forget_takedown(&compute_resource_id(&short_url)).await?;
+
+    Ok(())
+}
+
+/// A `social/v1` moderator tag on a URL of 1,000 CJK characters, which `social/v1` accepts and
+/// which normalizes to over 8 kB, takes down the `Resource` a `social/v1` tag created on it, and
+/// its event processes: the takedown is keyed by the `Resource`'s id, which Neo4j's index on
+/// `Takedown(uri)` holds whatever the URL's length. Read again by a Nexus whose moderator it
+/// isn't, the same tag lands on the tombstone like any other.
+#[tokio_shared_rt::test(shared)]
+async fn test_social_v1_moderation_of_a_long_cjk_url_takes_its_resource_down() -> Result<()> {
+    let mut test = WatcherTest::setup(None).await?;
+    // A moderator of its own, at `v1` so its `social/v1` tag is read: the shared moderator
+    // never flips.
+    let (moderator_kp, moderator_id) = create_tagger(&mut test, "cjk-takedown-moderator").await?;
+    let (tagger_kp, tagger_id) = create_tagger(&mut test, "cjk-takedown").await?;
+    for user_id in [&moderator_id, &tagger_id] {
+        set_user_epoch(user_id, "v1").await?;
+    }
+
+    // Unique per run, in the characters themselves: a prefix would take the URL over the cap.
+    let run = Utc::now().timestamp_millis().to_string();
+    let cjk: String = run
+        .bytes()
+        .map(|digit| char::from_u32(0x4E00 + u32::from(digit - b'0')).expect("a CJK character"))
+        .chain(std::iter::repeat('中'))
+        .take(1_000)
+        .collect();
+    let url = format!("https://example.com/{cjk}");
+    assert!(url.chars().count() <= 1_024, "social/v1 accepts the URL");
+    let resource_id = compute_resource_id(&url);
+
+    let label = format!("cjktd{}", &run[run.len() - 8..]);
+    let tagger_tag_path = test
+        .put_v1_tag(&tagger_kp, &PubkySocialTag::new(url.clone(), label.clone()))
+        .await?;
+    assert!(
+        find_resource_tag(&resource_id, &label).await?.is_some(),
+        "the social/v1 tag creates the Resource"
+    );
+
+    // Read only by the handler below, whose moderator is the one above.
+    test.ensure_event_processing = false;
+    let moderator_tag = PubkySocialTag::new(url.clone(), MODERATION_LABEL.to_string());
+    let tag_path = test.put_v1_tag(&moderator_kp, &moderator_tag).await?;
+    let moderation = Arc::new(Moderation {
+        id: PubkyId::try_from(moderator_id.as_str()).expect("a valid user id"),
+        tags: vec![MODERATION_LABEL.to_string()],
+    });
+    let handler = Arc::new(DefaultEventHandler::new(
+        moderation,
+        default_ingestor_tests(),
+        test.event_processor_runner.client.clone(),
+        test.temp_dir.path().to_path_buf(),
+        Arc::new(RedisRetryStore::new()),
+    ));
+    let tag_event = format!("PUT pubky://{moderator_id}{tag_path}");
+    retrieve_and_handle_event_line(&tag_event, &test.homeserver_id, handler)
+        .await
+        .unwrap_or_else(|err| panic!("the moderator's tag should process: {err:?}"));
+
+    assert!(
+        resource_is_tombstone(&resource_id).await?,
+        "the Resource becomes a tombstone"
+    );
+    assert_eq!(
+        count_resource_tags(&resource_id).await?,
+        1,
+        "the tagger's tag stays"
+    );
+    assert!(
+        is_taken_down(&resource_id).await?,
+        "recorded under the Resource's id"
+    );
+
+    // The watcher's own processor reads the same tag as an ordinary one: it lands on the
+    // tombstone.
+    test.ensure_event_processing = true;
+    test.ensure_event_processing_complete().await?;
+    assert!(
+        resource_is_tombstone(&resource_id).await?,
+        "the takedown holds against a tag on the URL"
+    );
+    assert_eq!(count_resource_tags(&resource_id).await?, 2);
+
+    // While both are at `v1`, so the gate lets their `social/v1` deletes through.
+    test.del(&moderator_kp, &tag_path).await?;
+    test.del(&tagger_kp, &tagger_tag_path).await?;
+    assert!(
+        !resource_exists_in_graph(&resource_id).await?,
+        "the Resource goes with its last tag"
+    );
+    forget_takedown(&resource_id).await?;
+    for label in [label.as_str(), MODERATION_LABEL] {
+        TagSearch::del_from_index(label).await?;
+    }
+    // Back to `v0`, so the gate lets the `pubky.app` cleanup through.
+    for (user_kp, user_id) in [(&moderator_kp, &moderator_id), (&tagger_kp, &tagger_id)] {
+        set_user_epoch(user_id, "v0").await?;
+        test.cleanup_user(user_kp).await?;
+    }
+    Ok(())
+}
+
+/// A takedown of a foreign URI that nobody tagged yet is recorded, so the first tag read after
+/// it creates the `Resource` as a tombstone. Once its last tag is deleted the `Resource` goes,
+/// as any does, and the takedown stays, so the next tag creates a tombstone again.
+#[tokio_shared_rt::test(shared)]
+async fn test_takedown_of_a_foreign_resource_read_before_its_tags_holds() -> Result<()> {
+    let mut test = WatcherTest::setup(None).await?;
+    let moderator_kp = create_moderator(&mut test).await?;
+    let (tagger_kp, tagger_id) = create_tagger(&mut test, "resource-takedown-first").await?;
+
+    let url = format!("https://example.com/takedown-first/{tagger_id}");
+    let resource_id = compute_resource_id(&url);
+    moderate_tag(&mut test, &moderator_kp, &url).await?;
+    assert!(
+        !resource_exists_in_graph(&resource_id).await?,
+        "a takedown alone creates no Resource"
+    );
+
+    let (tag_uri, _) =
+        put_pubky_app_resource_tag(&mut test, &tagger_kp, &tagger_id, &url, "mod_first").await?;
+    assert!(
+        resource_is_tombstone(&resource_id).await?,
+        "the tag read after the takedown creates a tombstone"
+    );
+    assert_eq!(
+        count_resource_tags(&resource_id).await?,
+        1,
+        "the tag is kept"
+    );
+
+    del_tag(&mut test, &tagger_kp, &tag_uri).await?;
+    assert!(
+        !resource_exists_in_graph(&resource_id).await?,
+        "a Resource left with no tag goes"
+    );
+    let (tag_uri, _) =
+        put_pubky_app_resource_tag(&mut test, &tagger_kp, &tagger_id, &url, "mod_first").await?;
+    assert!(
+        resource_is_tombstone(&resource_id).await?,
+        "the next tag creates a tombstone again"
+    );
+
+    del_tag(&mut test, &tagger_kp, &tag_uri).await?;
+    forget_takedown(&resource_id).await?;
+    test.cleanup_user(&tagger_kp).await?;
+    Ok(())
+}
+
+/// The write of a `Resource` tag looks for the takedown itself: with one recorded under the key
+/// it is given, a new `Resource` is created as a tombstone and its address is never stored; with
+/// none, the `Resource` keeps its address.
+#[tokio_shared_rt::test(shared)]
+async fn test_a_resource_tag_write_creates_a_tombstone_under_a_recorded_takedown() -> Result<()> {
+    let mut test = WatcherTest::setup(None).await?;
+    let (tagger_kp, tagger_id) = create_tagger(&mut test, "resource-takedown-write").await?;
+
+    let url = format!("https://example.com/takedown-write/{tagger_id}");
+    let kept_url = format!("{url}/kept");
+    let (resource_id, kept_id) = (compute_resource_id(&url), compute_resource_id(&kept_url));
+    let moderator_tag = tag_uri_builder(tagger_id.clone(), "MODERATORTAG".to_string());
+    record_takedown(&resource_id, &moderator_tag).await?;
+
+    for (uri, id, tag_id) in [
+        (&url, &resource_id, "TAGONE"),
+        (&kept_url, &kept_id, "TAGTWO"),
+    ] {
+        TagResource::put_to_graph_resource(
+            &tagger_id,
+            id,
+            uri,
+            "https",
+            id,
+            tag_id,
+            &tag_uri_builder(tagger_id.clone(), tag_id.to_string()),
+            "mod_write",
+            Utc::now().timestamp_millis(),
+        )
+        .await?;
+    }
+
+    assert!(
+        resource_is_tombstone(&resource_id).await?,
+        "created as a tombstone"
+    );
+    assert_eq!(count_resource_tags(&resource_id).await?, 1, "with its tag");
+    let kept = find_resource_details(&kept_id)
+        .await?
+        .expect("the Resource with no takedown is created");
+    assert_eq!(
+        (kept.uri.as_str(), kept.deleted),
+        (kept_url.as_str(), false)
+    );
+
+    delete_resources(&[&resource_id, &kept_id]).await?;
+    forget_takedown(&resource_id).await?;
+    test.cleanup_user(&tagger_kp).await?;
+    Ok(())
+}
+
+/// A tag written while the moderator's tag was read elsewhere doesn't keep its `Resource` up:
+/// once written, a recorded takedown makes the `Resource` a tombstone, with the tag on it. A
+/// `Resource` not taken down is left alone.
+#[tokio_shared_rt::test(shared)]
+async fn test_resource_tagged_while_its_takedown_was_recorded_becomes_a_tombstone() -> Result<()> {
+    let mut test = WatcherTest::setup(None).await?;
+    let (tagger_kp, tagger_id) = create_tagger(&mut test, "resource-takedown-race").await?;
+
+    let url = format!("https://example.com/takedown-race/{tagger_id}");
+    let kept_url = format!("{url}/kept");
+    let (resource_id, kept_id) = (compute_resource_id(&url), compute_resource_id(&kept_url));
+    // The writes that looked for the takedown before it was recorded.
+    let (tag_uri, _) =
+        put_pubky_app_resource_tag(&mut test, &tagger_kp, &tagger_id, &url, "mod_race").await?;
+    let (kept_tag_uri, _) =
+        put_pubky_app_resource_tag(&mut test, &tagger_kp, &tagger_id, &kept_url, "mod_race")
+            .await?;
+
+    // The takedown, recorded by another loop that found no Resource yet.
+    let moderator_tag = tag_uri_builder(tagger_id.clone(), "MODERATORTAG".to_string());
+    record_takedown(&resource_id, &moderator_tag).await?;
+    assert!(!resource_is_tombstone(&resource_id).await?);
+
+    let foreign = |uri: &str| Reference {
+        uri: uri.to_string(),
+        target: ReferenceTarget::Foreign,
+    };
+    assert!(tombstone_resource_if_taken_down(&foreign(&url)).await?);
+    assert!(!tombstone_resource_if_taken_down(&foreign(&kept_url)).await?);
+
+    assert!(
+        resource_is_tombstone(&resource_id).await?,
+        "the Resource written before the takedown was recorded becomes a tombstone"
+    );
+    assert_eq!(count_resource_tags(&resource_id).await?, 1, "its tag stays");
+    assert!(!resource_is_tombstone(&kept_id).await?);
+    assert!(resource_exists_in_graph(&kept_id).await?);
+
+    for tag_uri in [&tag_uri, &kept_tag_uri] {
+        del_tag(&mut test, &tagger_kp, tag_uri).await?;
+    }
+    forget_takedown(&resource_id).await?;
+    test.cleanup_user(&tagger_kp).await?;
+    Ok(())
+}
+
+/// A takedown left unfinished (its write failed, or the watcher stopped before it) is finished
+/// by the next tag on the URI: the `Resource` becomes a tombstone, with both tags on it.
+#[tokio_shared_rt::test(shared)]
+async fn test_a_later_tag_finishes_an_unfinished_resource_takedown() -> Result<()> {
+    let mut test = WatcherTest::setup(None).await?;
+    let (tagger_kp, tagger_id) = create_tagger(&mut test, "resource-takedown-finish").await?;
+
+    let url = format!("https://example.com/takedown-finish/{tagger_id}");
+    let resource_id = compute_resource_id(&url);
+    let (tag_uri, _) =
+        put_pubky_app_resource_tag(&mut test, &tagger_kp, &tagger_id, &url, "mod_finish").await?;
+    // Recorded, but the `Resource` kept its address.
+    let moderator_tag = tag_uri_builder(tagger_id.clone(), "MODERATORTAG".to_string());
+    record_takedown(&resource_id, &moderator_tag).await?;
+    assert!(!resource_is_tombstone(&resource_id).await?);
+
+    let (later_tag_uri, _) =
+        put_pubky_app_resource_tag(&mut test, &tagger_kp, &tagger_id, &url, "mod_finish_later")
+            .await?;
+
+    assert!(
+        resource_is_tombstone(&resource_id).await?,
+        "the next tag on the URI finishes the takedown"
+    );
+    assert_eq!(
+        count_resource_tags(&resource_id).await?,
+        2,
+        "both tags stay"
+    );
+
+    for tag_uri in [&tag_uri, &later_tag_uri] {
+        del_tag(&mut test, &tagger_kp, tag_uri).await?;
+    }
+    forget_takedown(&resource_id).await?;
+    test.cleanup_user(&tagger_kp).await?;
     Ok(())
 }
 
@@ -432,6 +850,16 @@ async fn put_pubky_app_resource_tag(
     let tag_path = tag.hs_path();
     test.put(tagger_kp, &tag_path, tag).await?;
     Ok((tag_uri, resource_id))
+}
+
+/// Deletes the `pubky.app` tag at `tag_uri` from its tagger's homeserver. A `Resource` left with
+/// no tag goes with it.
+async fn del_tag(test: &mut WatcherTest, tagger_kp: &Keypair, tag_uri: &str) -> Result<()> {
+    let (_, tag_id) = tag_uri
+        .rsplit_once('/')
+        .expect("a tag address ends in its id");
+    let tag_path: ResourcePath = PubkyAppTag::create_path(tag_id).parse()?;
+    test.del(tagger_kp, &tag_path).await
 }
 
 /// The address the same tag file had in another app's folder (`mapky`).

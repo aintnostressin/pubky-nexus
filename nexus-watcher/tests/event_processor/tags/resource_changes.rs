@@ -149,6 +149,7 @@ async fn test_resource_changes_recovers_put_after_graph_commit() -> Result<()> {
         &resource_id,
         &uri,
         &scheme,
+        &resource_id,
         &tag_id,
         &tag_uri,
         &tag.label,

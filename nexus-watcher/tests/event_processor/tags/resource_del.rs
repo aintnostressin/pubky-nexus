@@ -269,6 +269,7 @@ async fn test_old_resource_tag_edge_with_app_is_reused_and_deleted() -> Result<(
         OLD_EDGE_RESOURCE_ID,
         OLD_EDGE_RESOURCE_URI,
         "pubky",
+        OLD_EDGE_RESOURCE_ID,
         OLD_EDGE_TAG_ID,
         OLD_EDGE_TAG_URI,
         OLD_EDGE_LABEL,
