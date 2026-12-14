@@ -119,6 +119,10 @@ async fn test_an_untag_and_tag_of_a_post_read_again_tell_the_author_nothing() ->
         Some(2),
         "a tag and its removal: {told_before}"
     );
+    assert_eq!(
+        told_before[0]["body"]["type"], "untag_post",
+        "the tag put back is told once and keeps its first time: {told_before}"
+    );
 
     read_del_and_put_again(&test, &tagger_id, &tag_path).await?;
 
@@ -153,6 +157,10 @@ async fn test_an_untag_and_tag_of_a_user_read_again_tell_the_tagged_user_nothing
         told_before.as_array().map(Vec::len),
         Some(2),
         "a tag and its removal: {told_before}"
+    );
+    assert_eq!(
+        told_before[0]["body"]["type"], "untag_profile",
+        "the tag put back is told once and keeps its first time: {told_before}"
     );
 
     read_del_and_put_again(&test, &tagger_id, &tag_path).await?;
