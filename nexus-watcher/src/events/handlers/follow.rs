@@ -106,7 +106,7 @@ pub async fn sync_del(
     indexing_results.0?;
     indexing_results.1?;
 
-    // Only after indexes are confirmed clean: the non-idempotent notification
+    // Only after indexes are confirmed clean: the notification
     if still_indexed {
         Notification::lost_follow(&follower_id, &followee_id, were_friends).await?;
     }
