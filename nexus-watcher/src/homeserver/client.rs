@@ -255,7 +255,8 @@ async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response, HsE
 
 /// Fetches a user's events with `fetch`, and labels a failure as the `/events-stream`
 /// request's, which decides that it ends the user's read. A rate-limited request is not
-/// retried here: the user's task reads them again after its backoff.
+/// retried here: the user's task reads them again after the wait its `Retry-After` asked for,
+/// or after its backoff when it named none.
 async fn user_events_with(
     hs: &PubkyId,
     fetch: impl Future<Output = Result<Vec<HsStreamEvent>, HsErrorKind>>,
@@ -325,7 +326,9 @@ async fn successful(response: reqwest::Response) -> Result<reqwest::Response, Hs
     let (body, _) = read_stream_capped(response.bytes_stream(), MAX_ERROR_BODY)
         .await
         .unwrap_or_default();
-    Err(HsErrorKind::from_status(status, &body))
+    // No wait is read from a refused fetch: only a rate-limited `/events-stream` request, which
+    // the SDK makes, sets when its user is read again.
+    Err(HsErrorKind::from_status(status, &body, None))
 }
 
 #[cfg(test)]
@@ -491,7 +494,7 @@ mod tests {
             let classified_right = matches!(
                 (status, &kind),
                 (404, HsErrorKind::NotFound(_))
-                    | (429, HsErrorKind::RateLimited(_))
+                    | (429, HsErrorKind::RateLimited(..))
                     | (503, HsErrorKind::ServerError(503, _))
                     | (400, HsErrorKind::Rejected(400, _))
             );
@@ -618,7 +621,7 @@ mod tests {
         for kind in [
             HsErrorKind::ServerError(530, "".into()),
             HsErrorKind::transport("connection reset"),
-            HsErrorKind::RateLimited("slow down".into()),
+            HsErrorKind::RateLimited("slow down".into(), None),
         ] {
             let error = user_events_with(&hs_id(), async { Err(kind) })
                 .await
@@ -630,7 +633,7 @@ mod tests {
                     error,
                     crate::errors::EventProcessorError::HsEventsStreamServerError(_)
                         | crate::errors::EventProcessorError::HsEventsStreamTransportFailed(_)
-                        | crate::errors::EventProcessorError::HsEventsStreamRateLimited
+                        | crate::errors::EventProcessorError::HsEventsStreamRateLimited { .. }
                 ),
                 "{error:?}"
             );
