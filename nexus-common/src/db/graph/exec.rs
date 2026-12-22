@@ -1,5 +1,5 @@
 use super::query::Query;
-use crate::db::{get_neo4j_graph, graph::error::GraphResult};
+use crate::db::{get_neo4j_graph, graph::error::GraphResult, Db};
 use futures::TryStreamExt;
 use neo4rs::Row;
 use serde::de::DeserializeOwned;
@@ -37,8 +37,7 @@ pub async fn execute_graph_operation(query: Query) -> GraphResult<OperationOutco
 
 /// Exec a fire-and-forget graph query (no rows needed).
 pub async fn exec_single_row(query: Query) -> GraphResult<()> {
-    let graph = get_neo4j_graph()?;
-    graph.run(query).await.map_err(Into::into)
+    Db::shared()?.run(query).await
 }
 
 pub async fn fetch_row_from_graph(query: Query) -> GraphResult<Option<Row>> {
@@ -50,11 +49,7 @@ pub async fn fetch_row_from_graph(query: Query) -> GraphResult<Option<Row>> {
 }
 
 pub async fn fetch_all_rows_from_graph(query: Query) -> GraphResult<Vec<Row>> {
-    let graph = get_neo4j_graph()?;
-
-    let result = graph.execute(query).await?;
-
-    result.try_collect().await.map_err(Into::into)
+    Db::shared()?.fetch_all_rows(query).await
 }
 
 /// Fetch the value of type T mapped to a specific key from the first row of a graph query's result

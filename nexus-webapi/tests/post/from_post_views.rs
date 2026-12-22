@@ -1,6 +1,8 @@
 use crate::utils::server::TestServiceServer;
 use anyhow::Result;
+use nexus_common::models::file::FileStore;
 use nexus_common::models::post::PostView;
+use nexus_common::utils::test_utils::default_db_tests;
 use nexus_webapi::models::PostStreamDetailed;
 
 // Cairo user and post 00000039YD9DP from posts.cypher
@@ -15,12 +17,13 @@ const FILE_ID_2: &str = "2ZK3E5F6G7H80";
 async fn test_from_post_views_with_attachment_metadata() -> Result<()> {
     TestServiceServer::get_test_server().await;
 
+    let files = FileStore::new(default_db_tests().await);
     let post_view = PostView::get_by_id(CAIRO_USER, POST_ID, None, None, None)
         .await
         .unwrap()
         .expect("Post 00000039YD9DP should exist in the test database");
 
-    let result = PostStreamDetailed::from_post_views(vec![post_view], true)
+    let result = PostStreamDetailed::from_post_views(vec![post_view], true, &files)
         .await
         .unwrap();
 

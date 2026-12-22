@@ -1,8 +1,8 @@
 use crate::event_processor::utils::watcher::{assert_file_details, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::models::file::FileDetails;
-use nexus_common::models::traits::Collection;
+use nexus_common::db::Db;
+use nexus_common::models::file::FileStore;
 use nexus_common::models::user::UserIngestor;
 use nexus_common::utils::test_utils::random_pubky_id;
 use nexus_watcher::events::handlers::file::sync_put;
@@ -87,9 +87,11 @@ async fn test_file_ingest_aborts_on_blacklisted_source_homeserver() -> Result<()
         test.homeserver_id
     );
 
-    let files = FileDetails::get_by_ids(&[&[user_id.as_str(), file_id.as_str()]]).await?;
+    let stored = FileStore::new(Db::shared()?)
+        .get(user_id.as_str(), file_id.as_str())
+        .await?;
     assert!(
-        files[0].is_none(),
+        stored.is_none(),
         "file from blacklisted source HS must not be indexed"
     );
     assert!(
@@ -153,9 +155,11 @@ async fn test_file_ingest_aborts_when_source_is_blacklisted_hs_pk_directly() -> 
         test.homeserver_id
     );
 
-    let files = FileDetails::get_by_ids(&[&[owner_id.as_ref(), file_id.as_str()]]).await?;
+    let stored = FileStore::new(Db::shared()?)
+        .get(owner_id.as_ref(), file_id.as_str())
+        .await?;
     assert!(
-        files[0].is_none(),
+        stored.is_none(),
         "file with a blacklisted HS PK as direct source must not be indexed"
     );
     assert!(

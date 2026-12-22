@@ -4,7 +4,8 @@ use anyhow::Result;
 use axum::http::StatusCode;
 use chrono::Utc;
 use futures_util::FutureExt;
-use nexus_common::models::{file::FileDetails, traits::Collection};
+use nexus_common::models::file::FileStore;
+use nexus_common::utils::test_utils::default_db_tests;
 use nexus_webapi::models::ErrorResponsePayload;
 use pubky_social_specs::legacy_v0::file_uri_builder;
 
@@ -46,21 +47,21 @@ async fn test_file_details_follow_graph_updates() -> Result<()> {
     let body = get_request(&path).await?;
     assert_eq!(body["name"], GRAPH_UPDATE_FILE_NAME);
 
-    let mut file = FileDetails::get_by_ids(&[&[GRAPH_UPDATE_FILE_OWNER, GRAPH_UPDATE_FILE_ID]])
+    let file_store = FileStore::new(default_db_tests().await);
+    let mut file = file_store
+        .get(GRAPH_UPDATE_FILE_OWNER, GRAPH_UPDATE_FILE_ID)
         .await?
-        .pop()
-        .flatten()
         .expect("fixture file in the graph");
     let renamed = format!("renamed-{}", Utc::now().timestamp_millis());
     file.name = renamed.clone();
-    file.put_to_graph().await?;
+    file_store.put(&file).await?;
 
     // Catch a failed request, error or status panic, so it cannot skip the restore below.
     let read = AssertUnwindSafe(get_request(&path)).catch_unwind().await;
 
     // Put the fixture back before checking the read, so a failure does not leave it renamed.
     file.name = GRAPH_UPDATE_FILE_NAME.to_string();
-    file.put_to_graph().await?;
+    file_store.put(&file).await?;
 
     let body = read.unwrap_or_else(|panic| resume_unwind(panic))?;
     assert_eq!(body["name"], renamed);

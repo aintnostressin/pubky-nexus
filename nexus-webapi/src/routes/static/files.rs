@@ -16,10 +16,7 @@ use crate::models::{FileId, FileRef, PubkyId};
 use crate::routes::AppState;
 use crate::routes::Path;
 use crate::{Error, Result};
-use nexus_common::{
-    media::{validate_variant_for_content_type, FileVariant},
-    models::{file::FileDetails, traits::Collection},
-};
+use nexus_common::media::{validate_variant_for_content_type, FileVariant};
 
 #[derive(Deserialize)]
 pub struct FileParams {
@@ -166,19 +163,13 @@ async fn serve_legacy_file(
 ) -> Result<Response<ServeFileSystemResponseBody>> {
     let file_path: &PathBuf = &app_state.files_path;
 
-    let files = FileDetails::get_by_ids(vec![vec![&**owner_id, &**file_id].as_slice()].as_slice())
+    let file = app_state
+        .file_store
+        .get(owner_id, file_id)
         .await
         .inspect_err(|_| {
             error!("Error while fetching file details for user: {owner_id} and file: {file_id}")
-        })?;
-
-    if files.is_empty() {
-        return Err(Error::FileNotFound {});
-    }
-
-    let file = files
-        .first()
-        .and_then(Clone::clone)
+        })?
         .ok_or(Error::FileNotFound {})?;
 
     if !validate_variant_for_content_type(file.content_type.as_str(), variant) {

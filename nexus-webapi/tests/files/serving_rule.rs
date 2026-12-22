@@ -8,8 +8,8 @@ use anyhow::{ensure, Result};
 use axum::body::Body;
 use axum::http::{header, Request, Response, StatusCode};
 use axum::Router;
-use nexus_common::models::{file::FileDetails, traits::Collection};
-use nexus_common::utils::test_utils::default_ingestor_tests;
+use nexus_common::models::file::{FileDetails, FileStore};
+use nexus_common::utils::test_utils::{default_db_tests, default_ingestor_tests};
 use nexus_common::RateLimitConfig;
 use nexus_webapi::media::test_utils::default_subprocess_tests;
 use nexus_webapi::media::MediaPermits;
@@ -59,7 +59,9 @@ impl SeededFile {
             content_type: content_type.to_string(),
             ..Default::default()
         };
-        details.put_to_graph().await?;
+        FileStore::new(default_db_tests().await)
+            .put(&details)
+            .await?;
 
         let folder = files_dir.join(OWNER).join(id);
         create_dir_all(&folder).await?;
@@ -73,7 +75,9 @@ impl SeededFile {
     }
 
     pub(crate) async fn remove(self) -> Result<()> {
-        self.details.delete().await?;
+        FileStore::new(default_db_tests().await)
+            .delete(&self.details.owner_id, &self.details.id)
+            .await?;
         Ok(())
     }
 }
@@ -91,6 +95,7 @@ pub(crate) async fn test_app_with_permits(files_dir: &Path, permits: usize) -> R
     let _ = TestServiceServer::get_test_server().await;
 
     let state = AppState::new(
+        default_db_tests().await,
         files_dir.to_path_buf(),
         default_ingestor_tests(),
         MediaPermits::new(permits),

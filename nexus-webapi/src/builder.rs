@@ -15,7 +15,7 @@ use axum::Router;
 use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use axum_server::Handle;
 use futures_util::TryFutureExt;
-use nexus_common::db::{DatabaseConfig, PubkyConnector};
+use nexus_common::db::{DatabaseConfig, Db, PubkyConnector};
 use nexus_common::file::ConfigLoader;
 use nexus_common::types::DynError;
 use nexus_common::utils::create_shutdown_rx;
@@ -176,8 +176,11 @@ impl NexusApi {
         enable_key_republisher: bool,
         shutdown_rx: Receiver<bool>,
     ) -> Result<Self, DynError> {
+        // The API's own connections, so it does not wait behind the watcher and the jobs for one
+        let db = Db::connect(&ctx.api_config.stack.db).await?;
+
         // Create all the routes of the API
-        let router = routes::routes(&ctx, shutdown_rx);
+        let router = routes::routes(&ctx, db, shutdown_rx);
         debug!(?ctx.api_config, "Running NexusAPI with config");
 
         let (icann_http_handle, icann_http_socket) =

@@ -10,7 +10,8 @@ use crate::files::serving_rule::{
 use anyhow::Result;
 use axum::http::{header, StatusCode};
 use nexus_common::media::{file_folder, FileVariant};
-use nexus_common::models::{file::FileDetails, traits::Collection};
+use nexus_common::models::file::FileStore;
+use nexus_common::utils::test_utils::default_db_tests;
 use pubky_social_specs::traits::HashId;
 use pubky_social_specs::PubkySocialFile;
 use std::path::Path;
@@ -69,10 +70,9 @@ async fn test_v1_route_serves_both_id_forms() -> Result<()> {
         Some(png.len().to_string().as_str())
     );
 
-    let legacy = FileDetails::get_by_ids(&[&[OTHER_OWNER, OTHER_FILE_ID]])
+    let legacy = FileStore::new(default_db_tests().await)
+        .get(OTHER_OWNER, OTHER_FILE_ID)
         .await?
-        .pop()
-        .flatten()
         .expect("fixture file in the graph");
     let legacy_folder = files_dir
         .path()

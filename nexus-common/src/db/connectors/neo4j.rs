@@ -17,20 +17,32 @@ pub struct Neo4jConnector {
 impl Neo4jConnector {
     /// Initialize and register the global Neo4j connector and verify connectivity
     pub async fn init(neo4j_config: &Neo4JConfig) -> Result<(), DynError> {
-        let neo4j_connector = Neo4jConnector::new_connection(neo4j_config).await?;
-
-        // Only the redacted URI may reach logs and errors
-        let neo4j_uri = redact_url(&neo4j_config.uri);
-        neo4j_connector.ping(&neo4j_uri).await?;
+        let neo4j_connector = Neo4jConnector::connect(neo4j_config).await?;
 
         match NEO4J_CONNECTOR.set(neo4j_connector) {
             Err(e) => debug!("Neo4jConnector was already set: {:?}", e),
-            Ok(()) => info!("Neo4jConnector successfully set up on {}", neo4j_uri),
+            Ok(()) => info!(
+                "Neo4jConnector successfully set up on {}",
+                redact_url(&neo4j_config.uri)
+            ),
         }
 
         // Set Neo4J graph data constraints
         setup_graph().await?;
         Ok(())
+    }
+
+    /// Opens a connection pool and verifies connectivity, without registering it globally
+    pub(crate) async fn connect(neo4j_config: &Neo4JConfig) -> Result<Self, DynError> {
+        let neo4j_connector = Neo4jConnector::new_connection(neo4j_config).await?;
+
+        // Only the redacted URI may reach logs and errors
+        neo4j_connector.ping(&redact_url(&neo4j_config.uri)).await?;
+        Ok(neo4j_connector)
+    }
+
+    pub(crate) fn graph(&self) -> Arc<dyn GraphOps> {
+        self.graph.clone()
     }
 
     /// Create and return a new connector after defining a database connection
@@ -82,7 +94,7 @@ pub fn get_neo4j_graph() -> GraphResult<Arc<dyn GraphOps>> {
     NEO4J_CONNECTOR
         .get()
         .ok_or(GraphError::ConnectionNotInitialized)
-        .map(|neo4j_connector| neo4j_connector.graph.clone())
+        .map(Neo4jConnector::graph)
 }
 
 pub static NEO4J_CONNECTOR: OnceLock<Neo4jConnector> = OnceLock::new();

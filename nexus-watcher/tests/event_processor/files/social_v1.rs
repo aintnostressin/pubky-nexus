@@ -9,10 +9,10 @@ use crate::event_processor::utils::default_moderation_tests;
 use crate::event_processor::utils::watcher::{retrieve_and_handle_event_line, WatcherTest};
 use crate::service::utils::{new_in_memory_store, MockHomeserverClient};
 use anyhow::Result;
+use nexus_common::db::Db;
 use nexus_common::media::file_folder;
 use nexus_common::models::event::EventLine;
-use nexus_common::models::file::FileDetails;
-use nexus_common::models::traits::Collection;
+use nexus_common::models::file::FileStore;
 use nexus_common::models::user::UserIngestor;
 use nexus_common::utils::test_utils::default_ingestor_tests;
 use nexus_watcher::events::handlers::file::sync_put_v1;
@@ -168,11 +168,10 @@ async fn assert_stored(test: &WatcherTest, user_id: &str, file: &V1File) -> Resu
         temp_files(test.temp_dir.path()).await.is_empty(),
         "a finished write leaves no temp file"
     );
-    let nodes = FileDetails::get_by_ids(&[&[user_id, &file.filename]]).await?;
-    assert!(
-        nodes.is_empty() || nodes[0].is_none(),
-        "a v1 file has no File node"
-    );
+    let node = FileStore::new(Db::shared()?)
+        .get(user_id, &file.filename)
+        .await?;
+    assert!(node.is_none(), "a v1 file has no File node");
     Ok(())
 }
 

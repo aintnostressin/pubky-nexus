@@ -18,12 +18,12 @@ use anyhow::Result;
 use chrono::Utc;
 use nexus_common::config::EventRetryConfig;
 use nexus_common::db::kv::RedisOps;
+use nexus_common::db::Db;
 use nexus_common::db::{exec_single_row, queries};
 use nexus_common::models::event::EventLine;
-use nexus_common::models::file::FileDetails;
+use nexus_common::models::file::FileStore;
 use nexus_common::models::homeserver::Homeserver;
 use nexus_common::models::post::{PostCounts, PostDetails};
-use nexus_common::models::traits::Collection;
 use nexus_common::models::user::{
     set_user_homeserver, set_user_homeserver_stale, Epoch, UserCounts, UserDetails, UserIngestor,
 };
@@ -2553,10 +2553,9 @@ async fn content_snapshot(
     let (post_counts, _) = PostCounts::get_from_graph(user_id, post_id)
         .await?
         .expect("the post has counts");
-    let file = FileDetails::get_by_ids(&[&[user_id, file_id]])
+    let file = FileStore::new(Db::shared()?)
+        .get(user_id, file_id)
         .await?
-        .pop()
-        .flatten()
         .expect("the file is indexed");
     let mut tag_uris = Vec::new();
     for tag_id in tag_ids {
@@ -3679,10 +3678,9 @@ async fn test_del_fails_while_the_put_of_what_its_path_holds_is_tried_again() ->
         RetryScheduler::should_enqueue_related_event(&error),
         "{error:?}"
     );
-    let indexed = FileDetails::get_by_ids(&[&[user_id.as_str(), file_id.as_str()]])
-        .await?
-        .pop()
-        .flatten();
+    let indexed = FileStore::new(Db::shared()?)
+        .get(user_id.as_str(), file_id.as_str())
+        .await?;
     assert!(indexed.is_some(), "the file stays indexed");
     let (lines, _) = EventLine::get_from_index(None, usize::MAX).await?;
     let stored_line = EventLine::new(&del, &hs_id);
@@ -3703,10 +3701,9 @@ async fn test_del_fails_while_the_put_of_what_its_path_holds_is_tried_again() ->
     );
     processor.run_internal().await?;
 
-    let indexed = FileDetails::get_by_ids(&[&[user_id.as_str(), file_id.as_str()]])
-        .await?
-        .pop()
-        .flatten();
+    let indexed = FileStore::new(Db::shared()?)
+        .get(user_id.as_str(), file_id.as_str())
+        .await?;
     assert!(indexed.is_none(), "the DEL is applied at its retry limit");
     assert!(store.get(&IndexKey::for_uri(&file_uri)).await?.is_none());
 

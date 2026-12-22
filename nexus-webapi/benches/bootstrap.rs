@@ -1,5 +1,7 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use nexus_common::models::bootstrap::{AttachmentFiles, Bootstrap, ViewType};
+use nexus_common::models::file::FileStore;
+use nexus_common::utils::test_utils::default_db_tests;
 use setup::run_setup;
 use std::time::Duration;
 use tokio::runtime::Runtime;
@@ -15,13 +17,14 @@ fn bench_bootstrap_user(c: &mut Criterion) {
 
     let user_id = "zdbg13k5gh4tfz9qz11quohrxetgqxs7awandu8h57147xddcuhy";
     let rt = Runtime::new().unwrap();
+    let files = FileStore::new(rt.block_on(default_db_tests()));
 
     c.bench_with_input(
         BenchmarkId::new("user_bootstrap_handler", user_id),
         &user_id,
         |b, &id| {
             b.to_async(&rt).iter(|| async {
-                let user = Bootstrap::get_by_id(id, ViewType::Full, AttachmentFiles::Fetch)
+                let user = Bootstrap::get_by_id(id, ViewType::Full, AttachmentFiles::Fetch, &files)
                     .await
                     .unwrap();
                 std::hint::black_box(user);

@@ -11,9 +11,8 @@ use futures::stream::{self, StreamExt};
 use super::error::ModelResult;
 
 use crate::models::{
-    file::FileDetails,
+    file::{FileDetails, FileStore},
     post::{PostStream, StreamSource},
-    traits::Collection,
     user::{Influencers, UserStream},
 };
 use serde::{Deserialize, Serialize};
@@ -83,10 +82,15 @@ impl Bootstrap {
     /// - `view_type: ViewType`
     ///   Controls whether to fetch replies and include full stream entries (`Full`)
     ///   or only base posts (`Partial`)
+    /// - `files: AttachmentFiles`
+    ///   Whether the payload's `files` list is filled
+    /// - `file_store: &FileStore`
+    ///   Where the details of the attachments are read from
     pub async fn get_by_id(
         user_id: &str,
         view_type: ViewType,
         files: AttachmentFiles,
+        file_store: &FileStore,
     ) -> ModelResult<Self> {
         let mut bootstrap = Self::default();
         let mut user_ids = HashSet::new();
@@ -136,7 +140,9 @@ impl Bootstrap {
 
         // Fetch file metadata for all collected attachments, if the caller serves it
         if files == AttachmentFiles::Fetch {
-            bootstrap.fetch_file_details(&attachment_uris).await?;
+            bootstrap
+                .fetch_file_details(&attachment_uris, file_store)
+                .await?;
         }
 
         // Merge all the users related with posts, post replies, influencers, recommended, hot tags
@@ -369,23 +375,17 @@ impl Bootstrap {
     ///
     /// # Parameters
     /// - `attachment_uris: &HashSet<String>` A set of file URIs collected from posts and replies
-    async fn fetch_file_details(&mut self, attachment_uris: &HashSet<String>) -> ModelResult<()> {
+    async fn fetch_file_details(
+        &mut self,
+        attachment_uris: &HashSet<String>,
+        file_store: &FileStore,
+    ) -> ModelResult<()> {
         let file_keys: Vec<(String, String)> = attachment_uris
             .iter()
             .filter_map(|uri| FileDetails::file_key_from_uri(uri))
             .collect();
 
-        if file_keys.is_empty() {
-            return Ok(());
-        }
-
-        let key_arrays: Vec<[&str; 2]> = file_keys
-            .iter()
-            .map(|(owner, fid)| [owner.as_str(), fid.as_str()])
-            .collect();
-        let key_slices: Vec<&[&str]> = key_arrays.iter().map(|a| a.as_slice()).collect();
-
-        let results = FileDetails::get_by_ids(&key_slices).await?;
+        let results = file_store.get_many(&file_keys).await?;
         self.files = results.into_iter().flatten().collect();
 
         Ok(())

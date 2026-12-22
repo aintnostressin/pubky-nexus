@@ -1,8 +1,8 @@
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::models::file::FileDetails;
-use nexus_common::models::traits::Collection;
+use nexus_common::db::Db;
+use nexus_common::models::file::FileStore;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::traits::{HasIdPath, HashId};
 use pubky_social_specs::legacy_v0::{blob_uri_builder, PubkyAppBlob, PubkyAppFile, PubkyAppUser};
@@ -62,14 +62,15 @@ async fn test_small_file_written_to_disk() -> Result<()> {
     test.ensure_event_processing_complete().await?;
 
     // Assert: file IS in the graph
-    let stored = FileDetails::get_by_ids(&[&[&user_id, &file_id]])
+    let stored = FileStore::new(Db::shared()?)
+        .get(&user_id, &file_id)
         .await
         .expect("Failed to fetch files from Nexus");
     assert!(
-        !stored.is_empty() && stored[0].is_some(),
+        stored.is_some(),
         "Small file must be persisted in the graph"
     );
-    let file_details = stored[0].as_ref().unwrap();
+    let file_details = stored.as_ref().unwrap();
     assert_eq!(file_details.name, "smallfile");
 
     // Assert: blob directory and file exist on disk
@@ -124,11 +125,12 @@ async fn test_rejected_file_not_written_to_disk() -> Result<()> {
     test.ensure_event_processing_complete().await?;
 
     // Assert: file must NOT be in the graph
-    let stored = FileDetails::get_by_ids(&[&[&user_id, &file_id]])
+    let stored = FileStore::new(Db::shared()?)
+        .get(&user_id, &file_id)
         .await
         .expect("Failed to fetch files from Nexus");
     assert!(
-        stored.is_empty() || stored[0].is_none(),
+        stored.is_none(),
         "Rejected file must not be persisted in the graph"
     );
 
@@ -193,11 +195,12 @@ async fn test_ingestion_continues_after_rejection() -> Result<()> {
     test.ensure_event_processing_complete().await?;
 
     // Assert: file must NOT be in the graph (rejected)
-    let stored = FileDetails::get_by_ids(&[&[&user_id, &file_id]])
+    let stored = FileStore::new(Db::shared()?)
+        .get(&user_id, &file_id)
         .await
         .expect("Failed to fetch files from Nexus");
     assert!(
-        stored.is_empty() || stored[0].is_none(),
+        stored.is_none(),
         "Rejected file must not be persisted in the graph"
     );
 

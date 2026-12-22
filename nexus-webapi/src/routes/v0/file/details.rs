@@ -1,9 +1,9 @@
 use crate::routes::v0::endpoints::FILE_ROUTE;
 use crate::routes::Path;
 use crate::{Error, Result};
+use axum::extract::State;
 use axum::Json;
-use nexus_common::models::file::FileDetails;
-use nexus_common::models::traits::Collection;
+use nexus_common::models::file::{FileDetails, FileStore};
 use tracing::debug;
 
 #[utoipa::path(
@@ -22,16 +22,16 @@ use tracing::debug;
         (status = 500, description = "Internal server error")
     )
 )]
-pub async fn file_details_handler(Path(file_uri): Path<String>) -> Result<Json<FileDetails>> {
+pub async fn file_details_handler(
+    State(file_store): State<FileStore>,
+    Path(file_uri): Path<String>,
+) -> Result<Json<FileDetails>> {
     debug!("GET {FILE_ROUTE} file_uri:{}", file_uri);
 
     let (owner_id, file_id) = FileDetails::file_key_from_uri(&file_uri)
         .ok_or(Error::invalid_input("Malformed file URI"))?;
-    let files = FileDetails::get_by_ids(&[&[&owner_id, &file_id]]).await?;
-
-    let file = &files[0];
-    match file {
+    match file_store.get(&owner_id, &file_id).await? {
         None => Err(Error::FileNotFound {}),
-        Some(value) => Ok(Json(value.clone())),
+        Some(file) => Ok(Json(file)),
     }
 }

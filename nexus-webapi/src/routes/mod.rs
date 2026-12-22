@@ -4,11 +4,13 @@ use std::{path::PathBuf, sync::Arc};
 use crate::api_context::ApiContext;
 use crate::media::{FailFastGate, MediaPermits, MediaSubprocess, QueuedGate, VariantController};
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts};
+use axum::extract::{DefaultBodyLimit, FromRef, FromRequest, FromRequestParts};
 use axum::http::request::Parts;
 use axum::http::{header::ETAG, HeaderName, Request, StatusCode};
 use axum::Json as AxumJson;
 use axum::Router;
+use nexus_common::db::Db;
+use nexus_common::models::file::FileStore;
 use nexus_common::models::user::UserIngestor;
 use nexus_common::RateLimitConfig;
 use tokio::sync::watch::Receiver;
@@ -79,6 +81,8 @@ where
 
 #[derive(Clone)]
 pub struct AppState {
+    /// Over the API's own connections, not the process-wide ones the watcher uses.
+    pub file_store: FileStore,
     pub files_path: Arc<PathBuf>,
     /// Shared ingestor enforcing the HS blacklist on API-triggered ingestion.
     pub ingestor: Arc<UserIngestor>,
@@ -95,12 +99,14 @@ impl AppState {
     /// Build state through here rather than field-by-field: a second pool would let each
     /// gate run `max_concurrency` subprocesses of its own.
     pub fn new(
+        db: Db,
         files_path: PathBuf,
         ingestor: Arc<UserIngestor>,
         permits: MediaPermits,
         subprocess: MediaSubprocess,
     ) -> Self {
         Self {
+            file_store: FileStore::new(db),
             files_path: Arc::new(files_path),
             ingestor,
             queued_variant_controller: VariantController::new(
@@ -115,8 +121,16 @@ impl AppState {
     }
 }
 
-pub fn routes(ctx: &ApiContext, shutdown_rx: Receiver<bool>) -> Router {
+/// Lets a handler take the one store it reads instead of the whole state.
+impl FromRef<AppState> for FileStore {
+    fn from_ref(state: &AppState) -> Self {
+        state.file_store.clone()
+    }
+}
+
+pub fn routes(ctx: &ApiContext, db: Db, shutdown_rx: Receiver<bool>) -> Router {
     let state = AppState::new(
+        db,
         ctx.api_config.stack.files_path.clone(),
         ctx.ingestor.clone(),
         MediaPermits::new(ctx.api_config.stack.media.max_concurrency),

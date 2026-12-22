@@ -1,9 +1,4 @@
-use crate::db::graph::{GraphResult, Query};
-use crate::db::{exec_single_row, queries, RedisOps};
 use crate::media::{get_valid_variants_for_content_type, FileVariant};
-use crate::models::error::ModelResult;
-use crate::models::traits::Collection;
-use async_trait::async_trait;
 use pubky_social_specs::legacy_v0::{ParsedUri, Resource};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -100,36 +95,7 @@ impl From<StoredFileDetails> for FileDetails {
     }
 }
 
-impl RedisOps for FileDetails {}
-
-/// File details live in the graph only. Reads go there on every call, so an update is visible
-/// at once and nothing is refilled on a miss.
-#[async_trait]
-impl<'a, 'b> Collection<&'a [&'b str]> for FileDetails {
-    async fn get_by_ids(ids: &[&'a [&'b str]]) -> ModelResult<Vec<Option<Self>>> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        Ok(Self::get_from_graph(ids).await?)
-    }
-
-    fn collection_details_graph_query(id_list: &[&'a [&'b str]]) -> Query {
-        queries::get::get_files_by_ids(id_list)
-    }
-
-    fn put_graph_query(&self) -> GraphResult<Query> {
-        queries::put::create_file(self)
-    }
-}
-
 impl FileDetails {
-    pub async fn delete(&self) -> ModelResult<()> {
-        exec_single_row(queries::del::delete_file(&self.owner_id, &self.id))
-            .await
-            .inspect_err(|e| tracing::error!("Graph file deletion, {}: {:?}", self.id, e))?;
-        Ok(())
-    }
-
     pub fn file_key_from_uri(uri: &str) -> Option<(String, String)> {
         let parsed_uri = ParsedUri::try_from(uri).ok()?;
         if let Resource::File(file_id) = parsed_uri.resource {

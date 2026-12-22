@@ -13,6 +13,7 @@ use pubky::{Keypair, PublicKey};
 use pubky_social_specs::PubkyId;
 
 use crate::db::kv::{RedisError, RedisResult};
+use crate::db::{DatabaseConfig, Db};
 use crate::models::error::{ModelError, ModelResult};
 use crate::models::user::{PubkyConnectorResolver, UserIngestor};
 
@@ -158,6 +159,13 @@ pub fn signed_packet_naming(
         None => builder,
     };
     builder.sign(keypair).expect("a signed packet")
+}
+
+/// A [`Db`] for tests, with a pool of its own on the default stack's databases.
+pub async fn default_db_tests() -> Db {
+    Db::connect(&DatabaseConfig::default())
+        .await
+        .expect("the test databases answer")
 }
 
 /// Default user ingestor for tests: empty HS blacklist (ingest everything).
