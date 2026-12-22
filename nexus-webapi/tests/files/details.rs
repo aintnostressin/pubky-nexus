@@ -4,11 +4,15 @@ use anyhow::Result;
 use axum::http::StatusCode;
 use chrono::Utc;
 use futures_util::FutureExt;
+use nexus_common::db::get_neo4j_graph;
+use nexus_common::db::graph::Query;
 use nexus_common::models::file::FileStore;
 use nexus_common::utils::test_utils::default_db_tests;
 use nexus_webapi::models::ErrorResponsePayload;
 use pubky_social_specs::legacy_v0::file_uri_builder;
+use tokio::time::{timeout, Duration};
 
+use crate::utils::server::TestServiceServer;
 use crate::utils::{get_request, invalid_get_request};
 
 // From docker/test-graph/mocks/files.cypher; no other test reads this file.
@@ -66,6 +70,36 @@ async fn test_file_details_follow_graph_updates() -> Result<()> {
     let body = read.unwrap_or_else(|panic| resume_unwind(panic))?;
     assert_eq!(body["name"], renamed);
 
+    Ok(())
+}
+
+/// A busy watcher does not hold up the API's file reads: with every connection of the
+/// process-wide pool taken, the running API still answers from its own.
+#[tokio_shared_rt::test(shared)]
+async fn test_file_details_with_the_process_wide_pool_exhausted() -> Result<()> {
+    TestServiceServer::get_test_server().await;
+    let uri = file_uri_builder(GRAPH_UPDATE_FILE_OWNER.into(), GRAPH_UPDATE_FILE_ID.into());
+
+    // A result nobody reads keeps its connection. Take them until none is left to give.
+    let graph = get_neo4j_graph()?;
+    let mut held = Vec::new();
+    while let Ok(result) = timeout(
+        Duration::from_millis(500),
+        graph.execute(Query::new("hold_connection", "RETURN 1")),
+    )
+    .await
+    {
+        held.push(result?);
+    }
+
+    let body = timeout(
+        Duration::from_secs(5),
+        get_request(&file_details_path(&uri)),
+    )
+    .await
+    .expect("the API waited for a process-wide connection")?;
+
+    assert_eq!(body["id"], GRAPH_UPDATE_FILE_ID);
     Ok(())
 }
 
