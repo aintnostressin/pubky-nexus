@@ -2,10 +2,11 @@ use std::collections::HashSet;
 
 use crate::utils::get_request;
 use anyhow::Result;
-use nexus_common::db::{exec_single_row, graph::Query, queries, PubkyConnector};
-use nexus_common::models::bootstrap::{Bootstrap, BOOTSTRAP_HOT_TAGS_LIMIT};
+use nexus_common::db::{exec_single_row, graph::Query, queries, PubkyConnector, RedisOps};
+use nexus_common::models::bootstrap::Bootstrap;
 use nexus_common::models::notification::Notification;
 use nexus_common::models::notification::NotificationBody;
+use nexus_common::services::BOOTSTRAP_HOT_TAGS_LIMIT;
 use nexus_common::utils::test_utils::random_pubky_id;
 
 #[tokio_shared_rt::test(shared)]
@@ -48,6 +49,14 @@ async fn test_bootstrap_user() -> Result<()> {
             "user_ids is missing author `{author_id}`"
         );
     }
+
+    // The replies of the streamed posts come along, outside the stream itself
+    let streamed: HashSet<&String> = user_bootstrap_respose.ids.stream.iter().collect();
+    let has_reply = user_bootstrap_respose.posts.0.iter().any(|post| {
+        let key = format!("{}:{}", post.details.author, post.details.id);
+        post.relationships.replied.is_some() && !streamed.contains(&key)
+    });
+    assert!(has_reply, "Bootstrap should contain replies to its posts");
 
     // MLOW1TGL5BKH4 has 2 attachments pointing to Cairo's files
     assert!(
@@ -156,20 +165,46 @@ async fn test_api_start_initialises_the_pubky_client() -> Result<()> {
 async fn test_bootstrap_user_with_unreadable_node_is_indexed() -> Result<()> {
     crate::utils::server::TestServiceServer::get_test_server().await;
     let user_id = random_pubky_id().to_string();
-    // A tombstone without `indexed_at`, which every user node needs to deserialize
-    exec_single_row(
-        Query::new(
-            "unreadable_viewer_fixture",
-            "MERGE (u:User {id: $id}) SET u.name = '', u.deleted = true",
-        )
-        .param("id", user_id.clone()),
-    )
-    .await?;
+    put_unreadable_user(&user_id).await?;
 
     let body = get_request(&format!("/v0/bootstrap/{user_id}")).await;
     exec_single_row(queries::del::delete_user(&user_id)).await?;
 
     let bootstrap: Bootstrap = serde_json::from_value(body?)?;
     assert!(bootstrap.indexed, "a viewer with a node is indexed");
+    Ok(())
+}
+
+/// The payload holds the latest 30 notifications, however many the viewer has.
+#[tokio_shared_rt::test(shared)]
+async fn test_bootstrap_caps_the_notifications() -> Result<()> {
+    crate::utils::server::TestServiceServer::get_test_server().await;
+    // A viewer of its own, so no other test's notifications are pushed off the list
+    let user_id = random_pubky_id().to_string();
+    put_unreadable_user(&user_id).await?;
+    for _ in 0..31 {
+        Notification::new_follow(&random_pubky_id(), &user_id, false).await?;
+    }
+
+    let body = get_request(&format!("/v0/bootstrap/{user_id}")).await;
+    exec_single_row(queries::del::delete_user(&user_id)).await?;
+    Notification::replace_index_sorted_set(&["Notification", &user_id], &[], None, None).await?;
+
+    let bootstrap: Bootstrap = serde_json::from_value(body?)?;
+    assert_eq!(bootstrap.notifications.len(), 30);
+    Ok(())
+}
+
+/// Writes a user node that exists but does not deserialize: a tombstone without the
+/// `indexed_at` every user node needs.
+async fn put_unreadable_user(user_id: &str) -> Result<()> {
+    exec_single_row(
+        Query::new(
+            "unreadable_viewer_fixture",
+            "MERGE (u:User {id: $id}) SET u.name = '', u.deleted = true",
+        )
+        .param("id", user_id.to_string()),
+    )
+    .await?;
     Ok(())
 }

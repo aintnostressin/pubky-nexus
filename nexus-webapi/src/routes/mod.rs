@@ -12,6 +12,7 @@ use axum::Router;
 use nexus_common::db::Db;
 use nexus_common::models::file::FileStore;
 use nexus_common::models::user::UserIngestor;
+use nexus_common::services::BootstrapService;
 use nexus_common::RateLimitConfig;
 use tokio::sync::watch::Receiver;
 use tower_http::compression::CompressionLayer;
@@ -83,6 +84,7 @@ where
 pub struct AppState {
     /// Over the API's own connections, not the process-wide ones the watcher uses.
     pub file_store: FileStore,
+    pub bootstrap_service: BootstrapService,
     pub files_path: Arc<PathBuf>,
     /// Shared ingestor enforcing the HS blacklist on API-triggered ingestion.
     pub ingestor: Arc<UserIngestor>,
@@ -105,8 +107,10 @@ impl AppState {
         permits: MediaPermits,
         subprocess: MediaSubprocess,
     ) -> Self {
+        let file_store = FileStore::new(db);
         Self {
-            file_store: FileStore::new(db),
+            bootstrap_service: BootstrapService::new(file_store.clone()),
+            file_store,
             files_path: Arc::new(files_path),
             ingestor,
             queued_variant_controller: VariantController::new(
@@ -121,10 +125,16 @@ impl AppState {
     }
 }
 
-/// Lets a handler take the one store it reads instead of the whole state.
+/// Lets a handler take the one store or service it uses instead of the whole state.
 impl FromRef<AppState> for FileStore {
     fn from_ref(state: &AppState) -> Self {
         state.file_store.clone()
+    }
+}
+
+impl FromRef<AppState> for BootstrapService {
+    fn from_ref(state: &AppState) -> Self {
+        state.bootstrap_service.clone()
     }
 }
 

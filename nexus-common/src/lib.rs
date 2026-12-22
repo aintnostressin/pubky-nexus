@@ -8,6 +8,7 @@
 //! - **Media Vocabulary:** Naming file variants and the table of which ones a content type has
 //!   (deriving them lives in `nexus-webapi`, the only service that does it).
 //! - **Data Models:** Defining common models for files, users, posts, tags, notifications, and follow relationships.
+//! - **Services:** Building the payloads that combine several models, on the stores they are given.
 //! - **Indexing and Caching:** Offering utilities for indexing data in Redis and retrieving it using cache-first strategies.
 //! - **Shared Types and Traits:** Exposing common types (e.g. pagination, timeframe, stream sorting) and traits
 //!   used throughout the Nexus stack.
@@ -19,6 +20,7 @@ pub mod db;
 mod macros;
 pub mod media;
 pub mod models;
+pub mod services;
 mod stack;
 pub mod types;
 pub mod universal_tag;
