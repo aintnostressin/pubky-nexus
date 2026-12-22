@@ -3,7 +3,6 @@
 //! download. Driven through the router with `File` nodes written to the graph and bytes seeded on
 //! disk, so each row is a real request and its headers.
 
-use crate::utils::server::TestServiceServer;
 use anyhow::{ensure, Result};
 use axum::body::Body;
 use axum::http::{header, Request, Response, StatusCode};
@@ -91,9 +90,6 @@ pub(crate) async fn test_app(files_dir: &Path) -> Router {
 /// [`test_app`] over a chosen number of media permits: none, and a derived variant sheds before
 /// any subprocess starts.
 pub(crate) async fn test_app_with_permits(files_dir: &Path, permits: usize) -> Router {
-    // Initialises the shared DB connectors; the router below never touches the shared server.
-    let _ = TestServiceServer::get_test_server().await;
-
     let state = AppState::new(
         default_db_tests().await,
         files_dir.to_path_buf(),
