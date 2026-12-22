@@ -78,7 +78,8 @@ async fn test_file_details_follow_graph_updates() -> Result<()> {
 #[tokio_shared_rt::test(shared)]
 async fn test_file_details_with_the_process_wide_pool_exhausted() -> Result<()> {
     TestServiceServer::get_test_server().await;
-    let uri = file_uri_builder(GRAPH_UPDATE_FILE_OWNER.into(), GRAPH_UPDATE_FILE_ID.into());
+    let file_id = "2ZK2H8P2T5NG0";
+    let uri = file_uri_builder(GRAPH_UPDATE_FILE_OWNER.into(), file_id.into());
 
     // A result nobody reads keeps its connection. Take them until none is left to give.
     let graph = get_neo4j_graph()?;
@@ -99,7 +100,7 @@ async fn test_file_details_with_the_process_wide_pool_exhausted() -> Result<()> 
     .await
     .expect("the API waited for a process-wide connection")?;
 
-    assert_eq!(body["id"], GRAPH_UPDATE_FILE_ID);
+    assert_eq!(body["id"], file_id);
     Ok(())
 }
 
