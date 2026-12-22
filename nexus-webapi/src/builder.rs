@@ -176,7 +176,9 @@ impl NexusApi {
         enable_key_republisher: bool,
         shutdown_rx: Receiver<bool>,
     ) -> Result<Self, DynError> {
-        // The API's own connections, so it does not wait behind the watcher and the jobs for one
+        // The API's own connections, so it does not wait behind the watcher and the jobs for one.
+        // On top of the process-wide pool, which the models not yet on a store still read
+        // through: until they move, a standalone API can open twice the connections too.
         let db = Db::connect(&ctx.api_config.stack.db).await?;
 
         // Create all the routes of the API
