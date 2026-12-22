@@ -44,7 +44,7 @@ const TEXT_FILE_ID: &str = "2ZK2H8P2T5NG0";
 // defined in docker/test-graph/mocks/files.cypher.
 //
 // USER_PUBKY/FILE_ID is intentionally shared across the avatar tests: the
-// handler resolves the file via FileDetails::get_by_ids, so it needs a real
+// handler resolves the file via FileStore::get, so it needs a real
 // FileDetails that exists in the graph rather than a synthetic on-disk-only file.
 const USER_PUBKY: &str = "4snwyct86m383rsduhw5xgcxpw7c63j3pq8x4ycqikxgik8y64ro";
 const FILE_ID: &str = "003286NSMY490";
