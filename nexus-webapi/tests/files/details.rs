@@ -91,6 +91,7 @@ async fn test_file_details_with_the_process_wide_pool_exhausted() -> Result<()> 
     .await
     {
         held.push(result?);
+        assert!(held.len() < 64, "the pool never ran out: it holds 16");
     }
 
     let body = timeout(
