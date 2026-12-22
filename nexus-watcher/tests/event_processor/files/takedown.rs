@@ -11,7 +11,7 @@ use crate::event_processor::utils::watcher::{
 };
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::db::Db;
+use nexus_common::db::get_neo4j_graph;
 use nexus_common::models::file::FileStore;
 use nexus_common::models::takedown::is_taken_down;
 use nexus_watcher::events::handlers::file::blob_takedown_key;
@@ -97,7 +97,9 @@ async fn create_v1_file(
 
 /// Whether the owner's `File` node for `file_id` exists.
 async fn v0_file_node_exists(user_id: &str, file_id: &str) -> Result<bool> {
-    let node = FileStore::new(Db::shared()?).get(user_id, file_id).await?;
+    let node = FileStore::new(get_neo4j_graph()?)
+        .get(user_id, file_id)
+        .await?;
     Ok(node.is_some())
 }
 

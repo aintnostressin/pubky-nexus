@@ -9,7 +9,7 @@ pub mod setup;
 
 pub use error::{GraphError, GraphResult};
 pub(crate) use instrumented::InstrumentedGraph;
-pub(crate) use ops::Graph;
-pub use ops::GraphOps;
+pub use ops::Graph;
+pub(crate) use ops::Neo4jGraph;
 pub use pagination::{keyset_scan, keyset_scan_composite};
 pub use query::Query;

@@ -2,7 +2,7 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use nexus_common::models::bootstrap::{AttachmentFiles, ViewType};
 use nexus_common::models::file::FileStore;
 use nexus_common::services::BootstrapService;
-use nexus_common::utils::test_utils::default_db_tests;
+use nexus_common::utils::test_utils::default_graph_tests;
 use setup::run_setup;
 use std::time::Duration;
 use tokio::runtime::Runtime;
@@ -18,7 +18,7 @@ fn bench_bootstrap_user(c: &mut Criterion) {
 
     let user_id = "zdbg13k5gh4tfz9qz11quohrxetgqxs7awandu8h57147xddcuhy";
     let rt = Runtime::new().unwrap();
-    let bootstrap = BootstrapService::new(FileStore::new(rt.block_on(default_db_tests())));
+    let bootstrap = BootstrapService::new(FileStore::new(rt.block_on(default_graph_tests())));
 
     c.bench_with_input(
         BenchmarkId::new("user_bootstrap_handler", user_id),

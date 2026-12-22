@@ -7,7 +7,7 @@ use crate::event_processor::utils::watcher::{retrieve_and_handle_event_line, Wat
 use crate::service::utils::{new_in_memory_store, setup, MockHomeserverClient};
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::db::Db;
+use nexus_common::db::get_neo4j_graph;
 use nexus_common::models::file::FileStore;
 use nexus_common::models::user::UserIngestor;
 use nexus_common::utils::test_utils::random_pubky_id;
@@ -62,7 +62,9 @@ fn assert_not_retried(err: &EventProcessorError) {
 
 /// Neither a `File` node nor a folder on disk exists for the file.
 async fn assert_nothing_indexed(files_path: &Path, owner_id: &str, file_id: &str) -> Result<()> {
-    let stored = FileStore::new(Db::shared()?).get(owner_id, file_id).await?;
+    let stored = FileStore::new(get_neo4j_graph()?)
+        .get(owner_id, file_id)
+        .await?;
     assert!(stored.is_none(), "a dropped file must not be in the graph");
     assert!(
         !files_path.join(owner_id).join(file_id).exists(),

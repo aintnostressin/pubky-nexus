@@ -11,7 +11,7 @@ use anyhow::Result;
 use axum::http::{header, StatusCode};
 use nexus_common::media::{file_folder, FileVariant};
 use nexus_common::models::file::FileStore;
-use nexus_common::utils::test_utils::default_db_tests;
+use nexus_common::utils::test_utils::default_graph_tests;
 use pubky_social_specs::traits::HashId;
 use pubky_social_specs::PubkySocialFile;
 use std::path::Path;
@@ -70,7 +70,7 @@ async fn test_v1_route_serves_both_id_forms() -> Result<()> {
         Some(png.len().to_string().as_str())
     );
 
-    let legacy = FileStore::new(default_db_tests().await)
+    let legacy = FileStore::new(default_graph_tests().await)
         .get(OTHER_OWNER, OTHER_FILE_ID)
         .await?
         .expect("fixture file in the graph");

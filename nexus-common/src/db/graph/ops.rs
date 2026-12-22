@@ -3,12 +3,17 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use neo4rs::Row;
 
+use super::error::GraphResult;
 use super::query::Query;
 
-/// Abstraction over graph database operations.
-/// Callers depend on this trait, not the concrete implementations.
+/// The graph database, over one connection pool.
+///
+/// Callers depend on this trait, not the concrete implementations. The stores, such as
+/// [`FileStore`](crate::models::file::FileStore), are built on it. A service that must not
+/// compete with another for connections opens its own with
+/// [`Neo4jConnector::connect`](crate::db::Neo4jConnector::connect).
 #[async_trait]
-pub trait GraphOps: Send + Sync {
+pub trait Graph: Send + Sync {
     /// Execute query, return boxed row stream.
     async fn execute(
         &self,
@@ -17,22 +22,28 @@ pub trait GraphOps: Send + Sync {
 
     /// Fire-and-forget query execution.
     async fn run(&self, query: Query) -> neo4rs::Result<()>;
+
+    /// Executes a query and collects its rows.
+    async fn fetch_all_rows(&self, query: Query) -> GraphResult<Vec<Row>> {
+        let rows = self.execute(query).await?;
+        rows.try_collect().await.map_err(Into::into)
+    }
 }
 
-/// Thin wrapper around `neo4rs::Graph` implementing `GraphOps` without any observability overhead.
+/// Thin wrapper around `neo4rs::Graph` implementing `Graph` without any observability overhead.
 #[derive(Clone)]
-pub struct Graph {
+pub struct Neo4jGraph {
     inner: neo4rs::Graph,
 }
 
-impl Graph {
+impl Neo4jGraph {
     pub fn new(graph: neo4rs::Graph) -> Self {
         Self { inner: graph }
     }
 }
 
 #[async_trait]
-impl GraphOps for Graph {
+impl Graph for Neo4jGraph {
     async fn execute(
         &self,
         query: Query,

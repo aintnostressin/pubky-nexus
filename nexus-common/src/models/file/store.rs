@@ -1,19 +1,20 @@
 use super::FileDetails;
-use crate::db::{queries, Db};
+use crate::db::{queries, Graph, GraphError};
 use crate::models::error::ModelResult;
+use std::sync::Arc;
 
-/// Reads and writes the `File` nodes, over the [`Db`] it is built on.
+/// Reads and writes the `File` nodes, over the [`Graph`] it is built on.
 ///
 /// File details live in the graph only. Reads go there on every call, so an update is visible
 /// at once and nothing is refilled on a miss.
 #[derive(Clone)]
 pub struct FileStore {
-    db: Db,
+    graph: Arc<dyn Graph>,
 }
 
 impl FileStore {
-    pub fn new(db: Db) -> Self {
-        Self { db }
+    pub fn new(graph: Arc<dyn Graph>) -> Self {
+        Self { graph }
     }
 
     pub async fn get(&self, owner_id: &str, file_id: &str) -> ModelResult<Option<FileDetails>> {
@@ -41,21 +42,26 @@ impl FileStore {
     /// Writes the file's node, or overwrites it: a file written again keeps the `indexed_at` of
     /// the first write.
     pub async fn put(&self, file: &FileDetails) -> ModelResult<()> {
-        Ok(self.db.run(queries::put::create_file(file)?).await?)
+        self.graph
+            .run(queries::put::create_file(file)?)
+            .await
+            .map_err(GraphError::from)?;
+        Ok(())
     }
 
     /// Deletes the file's node; a file that has none is a no-op.
     pub async fn delete(&self, owner_id: &str, file_id: &str) -> ModelResult<()> {
-        self.db
+        self.graph
             .run(queries::del::delete_file(owner_id, file_id))
             .await
+            .map_err(GraphError::from)
             .inspect_err(|e| tracing::error!("Graph file deletion, {file_id}: {e:?}"))?;
         Ok(())
     }
 
     async fn fetch(&self, pairs: &[&[&str]]) -> ModelResult<Vec<Option<FileDetails>>> {
         let rows = self
-            .db
+            .graph
             .fetch_all_rows(queries::get::get_files_by_ids(pairs))
             .await?;
         Ok(rows.iter().map(|row| row.get("record").ok()).collect())

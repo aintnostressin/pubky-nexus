@@ -78,7 +78,7 @@ mod live {
         TAG_GLOBAL_POST_ENGAGEMENT, TAG_GLOBAL_POST_TIMELINE,
     };
     use crate::db::kv::SortOrder;
-    use crate::db::{fetch_all_rows_from_graph, queries, Db};
+    use crate::db::{fetch_all_rows_from_graph, get_neo4j_graph, queries};
     use crate::models::bootstrap::{AttachmentFiles, ViewType};
     use crate::models::file::FileStore;
     use crate::models::post::PostKind;
@@ -634,7 +634,7 @@ mod live {
             .to_string();
         let rank: Option<f64> = conn.zscore(ranking_key(), &author).await?;
         let rank = rank.ok_or("the fixture ranks the newest post's author")?;
-        let bootstrap = BootstrapService::new(FileStore::new(Db::shared()?));
+        let bootstrap = BootstrapService::new(FileStore::new(get_neo4j_graph()?));
 
         let _: () = conn.zrem(ranking_key(), &author).await?;
         let hidden = reconcile().await;

@@ -1,17 +1,16 @@
 use crate::db::graph::Query;
-use std::fmt;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tracing::{debug, info};
 
 use crate::db::graph::error::{GraphError, GraphResult};
-use crate::db::graph::{Graph, GraphOps, InstrumentedGraph};
+use crate::db::graph::{Graph, InstrumentedGraph, Neo4jGraph};
 use crate::db::setup::setup_graph;
 use crate::db::{redact_url, Neo4JConfig};
 use crate::types::DynError;
 
 pub struct Neo4jConnector {
-    graph: Arc<dyn GraphOps>,
+    graph: Arc<dyn Graph>,
 }
 
 impl Neo4jConnector {
@@ -20,7 +19,7 @@ impl Neo4jConnector {
         let neo4j_connector = Neo4jConnector::connect(neo4j_config).await?;
 
         match NEO4J_CONNECTOR.set(neo4j_connector) {
-            Err(e) => debug!("Neo4jConnector was already set: {:?}", e),
+            Err(_) => debug!("Neo4jConnector was already set"),
             Ok(()) => info!(
                 "Neo4jConnector successfully set up on {}",
                 redact_url(&neo4j_config.uri)
@@ -32,8 +31,10 @@ impl Neo4jConnector {
         Ok(())
     }
 
-    /// Opens a connection pool and verifies connectivity, without registering it globally
-    pub(crate) async fn connect(neo4j_config: &Neo4JConfig) -> Result<Self, DynError> {
+    /// Opens a connection pool and verifies connectivity, without registering it globally.
+    ///
+    /// Applies no constraints or indexes: [`Neo4jConnector::init`] does, once per process.
+    pub async fn connect(neo4j_config: &Neo4JConfig) -> Result<Self, DynError> {
         let neo4j_connector = Neo4jConnector::new_connection(neo4j_config).await?;
 
         // Only the redacted URI may reach logs and errors
@@ -41,18 +42,18 @@ impl Neo4jConnector {
         Ok(neo4j_connector)
     }
 
-    pub(crate) fn graph(&self) -> Arc<dyn GraphOps> {
+    pub fn graph(&self) -> Arc<dyn Graph> {
         self.graph.clone()
     }
 
     /// Create and return a new connector after defining a database connection
     async fn new_connection(config: &Neo4JConfig) -> GraphResult<Self> {
         let neo4j_graph = neo4rs::Graph::new(&config.uri, &config.user, &config.password).await?;
-        let graph = Graph::new(neo4j_graph);
+        let graph = Neo4jGraph::new(neo4j_graph);
 
         // Always wrap with InstrumentedGraph to collect OpenTelemetry metrics.
         // slow_query_threshold is None when slow-query logging is disabled.
-        let graph: Arc<dyn GraphOps> = Arc::new(
+        let graph: Arc<dyn Graph> = Arc::new(
             InstrumentedGraph::new(graph)
                 .with_slow_query_threshold(
                     config
@@ -81,16 +82,8 @@ impl Neo4jConnector {
     }
 }
 
-impl fmt::Debug for Neo4jConnector {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Neo4jConnector")
-            .field("graph", &"GraphOps instance")
-            .finish()
-    }
-}
-
 /// Helper to retrieve a Neo4j graph connection.
-pub fn get_neo4j_graph() -> GraphResult<Arc<dyn GraphOps>> {
+pub fn get_neo4j_graph() -> GraphResult<Arc<dyn Graph>> {
     NEO4J_CONNECTOR
         .get()
         .ok_or(GraphError::ConnectionNotInitialized)

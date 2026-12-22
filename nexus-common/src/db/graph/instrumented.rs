@@ -10,7 +10,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tracing::warn;
 
-use super::ops::{Graph, GraphOps};
+use super::ops::{Graph, Neo4jGraph};
 use super::query::{Query, TelemetryValue};
 use crate::utils::ms;
 
@@ -223,21 +223,21 @@ impl Drop for InstrumentedStream {
     }
 }
 
-/// Decorator around [`GraphOps`] that provides slow-query logging and
+/// Decorator around [`Graph`] that provides slow-query logging and
 /// OpenTelemetry metrics for every Neo4j query.
 ///
-/// Wrap a plain [`Graph`] with `InstrumentedGraph::new(graph)` to gain
+/// Wrap a plain [`Neo4jGraph`] with `InstrumentedGraph::new(graph)` to gain
 /// automatic observability. When the global OTLP meter provider is not
 /// configured, the metric instruments are no-ops with negligible overhead.
 #[derive(Clone)]
-pub struct InstrumentedGraph<G = Graph> {
+pub struct InstrumentedGraph<G = Neo4jGraph> {
     inner: G,
     slow_query_threshold: Option<Duration>,
     log_cypher: bool,
     metrics: GraphMetrics,
 }
 
-impl<G: GraphOps> InstrumentedGraph<G> {
+impl<G: Graph> InstrumentedGraph<G> {
     pub fn new(graph: G) -> Self {
         Self {
             inner: graph,
@@ -281,7 +281,7 @@ impl<G: GraphOps> InstrumentedGraph<G> {
 }
 
 #[async_trait]
-impl<G: GraphOps> GraphOps for InstrumentedGraph<G> {
+impl<G: Graph> Graph for InstrumentedGraph<G> {
     async fn execute(
         &self,
         query: Query,
@@ -388,7 +388,6 @@ impl<G: GraphOps> GraphOps for InstrumentedGraph<G> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::graph::GraphOps;
     use futures::stream;
     use neo4rs::{BoltList, BoltType};
     use tracing_test::traced_test;
@@ -526,14 +525,14 @@ mod tests {
 
     // ── InstrumentedGraph ──────────────────────────────────────────
 
-    /// Mock `GraphOps` for testing `InstrumentedGraph` without a real Neo4j connection.
+    /// Mock `Graph` for testing `InstrumentedGraph` without a real Neo4j connection.
     #[derive(Clone)]
     struct MockGraph {
         row_count: usize,
     }
 
     #[async_trait]
-    impl GraphOps for MockGraph {
+    impl Graph for MockGraph {
         async fn execute(
             &self,
             _query: Query,

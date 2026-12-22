@@ -9,7 +9,7 @@ use axum::http::request::Parts;
 use axum::http::{header::ETAG, HeaderName, Request, StatusCode};
 use axum::Json as AxumJson;
 use axum::Router;
-use nexus_common::db::Db;
+use nexus_common::db::Graph;
 use nexus_common::models::file::FileStore;
 use nexus_common::models::user::UserIngestor;
 use nexus_common::services::BootstrapService;
@@ -101,13 +101,13 @@ impl AppState {
     /// Build state through here rather than field-by-field: a second pool would let each
     /// gate run `max_concurrency` subprocesses of its own.
     pub fn new(
-        db: Db,
+        graph: Arc<dyn Graph>,
         files_path: PathBuf,
         ingestor: Arc<UserIngestor>,
         permits: MediaPermits,
         subprocess: MediaSubprocess,
     ) -> Self {
-        let file_store = FileStore::new(db);
+        let file_store = FileStore::new(graph);
         Self {
             bootstrap_service: BootstrapService::new(file_store.clone()),
             file_store,
@@ -138,9 +138,9 @@ impl FromRef<AppState> for BootstrapService {
     }
 }
 
-pub fn routes(ctx: &ApiContext, db: Db, shutdown_rx: Receiver<bool>) -> Router {
+pub fn routes(ctx: &ApiContext, graph: Arc<dyn Graph>, shutdown_rx: Receiver<bool>) -> Router {
     let state = AppState::new(
-        db,
+        graph,
         ctx.api_config.stack.files_path.clone(),
         ctx.ingestor.clone(),
         MediaPermits::new(ctx.api_config.stack.media.max_concurrency),

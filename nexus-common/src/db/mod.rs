@@ -1,7 +1,6 @@
 mod config;
 mod connectors;
 pub mod graph;
-mod handle;
 pub mod kv;
 pub mod reindex;
 
@@ -14,6 +13,7 @@ pub use graph::error::{GraphError, GraphResult};
 pub use graph::exec::*;
 pub use graph::queries;
 pub use graph::setup;
-pub use graph::GraphOps;
-pub use handle::Db;
-pub use kv::{release_lock, setup_cache, try_acquire_lock, RedisError, RedisOps, RedisResult};
+pub use graph::Graph;
+pub use kv::{
+    release_lock, setup_cache, try_acquire_lock, Cache, RedisError, RedisOps, RedisResult,
+};

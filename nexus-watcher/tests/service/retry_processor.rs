@@ -17,8 +17,8 @@ use crate::service::utils::{
 use anyhow::Result;
 use chrono::Utc;
 use nexus_common::config::EventRetryConfig;
+use nexus_common::db::get_neo4j_graph;
 use nexus_common::db::kv::RedisOps;
-use nexus_common::db::Db;
 use nexus_common::db::{exec_single_row, queries};
 use nexus_common::models::event::EventLine;
 use nexus_common::models::file::FileStore;
@@ -2553,7 +2553,7 @@ async fn content_snapshot(
     let (post_counts, _) = PostCounts::get_from_graph(user_id, post_id)
         .await?
         .expect("the post has counts");
-    let file = FileStore::new(Db::shared()?)
+    let file = FileStore::new(get_neo4j_graph()?)
         .get(user_id, file_id)
         .await?
         .expect("the file is indexed");
@@ -3678,7 +3678,7 @@ async fn test_del_fails_while_the_put_of_what_its_path_holds_is_tried_again() ->
         RetryScheduler::should_enqueue_related_event(&error),
         "{error:?}"
     );
-    let indexed = FileStore::new(Db::shared()?)
+    let indexed = FileStore::new(get_neo4j_graph()?)
         .get(user_id.as_str(), file_id.as_str())
         .await?;
     assert!(indexed.is_some(), "the file stays indexed");
@@ -3701,7 +3701,7 @@ async fn test_del_fails_while_the_put_of_what_its_path_holds_is_tried_again() ->
     );
     processor.run_internal().await?;
 
-    let indexed = FileStore::new(Db::shared()?)
+    let indexed = FileStore::new(get_neo4j_graph()?)
         .get(user_id.as_str(), file_id.as_str())
         .await?;
     assert!(indexed.is_none(), "the DEL is applied at its retry limit");

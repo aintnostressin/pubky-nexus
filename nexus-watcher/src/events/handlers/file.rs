@@ -8,7 +8,7 @@ use crate::events::translation::social_v1::read_v1_file;
 use crate::events::EventProcessorError;
 use crate::homeserver::HomeserverClient;
 
-use nexus_common::db::Db;
+use nexus_common::db::get_neo4j_graph;
 use nexus_common::media::{file_folder, is_v1_file_id, FileVariant, V1_FILES_DIR};
 use nexus_common::models::file::FileStore;
 use nexus_common::models::user::UserIngestor;
@@ -54,7 +54,9 @@ pub async fn sync_put(
     .await?;
 
     let file_details = file.into_details(&key);
-    FileStore::new(Db::shared()?).put(&file_details).await?;
+    FileStore::new(get_neo4j_graph()?)
+        .put(&file_details)
+        .await?;
 
     Ok(())
 }
@@ -249,7 +251,7 @@ pub(crate) async fn temp_files(files_path: &Path) -> Vec<String> {
 pub async fn del(key: ResourceKey, files_path: &Path) -> Result<(), EventProcessorError> {
     debug!("Deleting file");
     if !is_v1_file_id(&key.resource_id) {
-        FileStore::new(Db::shared()?)
+        FileStore::new(get_neo4j_graph()?)
             .delete(&key.owner_id, &key.resource_id)
             .await?;
     }

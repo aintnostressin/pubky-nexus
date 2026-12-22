@@ -7,7 +7,7 @@ use futures_util::FutureExt;
 use nexus_common::db::get_neo4j_graph;
 use nexus_common::db::graph::Query;
 use nexus_common::models::file::FileStore;
-use nexus_common::utils::test_utils::default_db_tests;
+use nexus_common::utils::test_utils::default_graph_tests;
 use nexus_webapi::models::ErrorResponsePayload;
 use pubky_social_specs::legacy_v0::file_uri_builder;
 use tokio::time::{timeout, Duration};
@@ -51,7 +51,7 @@ async fn test_file_details_follow_graph_updates() -> Result<()> {
     let body = get_request(&path).await?;
     assert_eq!(body["name"], GRAPH_UPDATE_FILE_NAME);
 
-    let file_store = FileStore::new(default_db_tests().await);
+    let file_store = FileStore::new(default_graph_tests().await);
     let mut file = file_store
         .get(GRAPH_UPDATE_FILE_OWNER, GRAPH_UPDATE_FILE_ID)
         .await?

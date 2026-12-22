@@ -9,7 +9,7 @@ use crate::event_processor::utils::default_moderation_tests;
 use crate::event_processor::utils::watcher::{retrieve_and_handle_event_line, WatcherTest};
 use crate::service::utils::{new_in_memory_store, MockHomeserverClient};
 use anyhow::Result;
-use nexus_common::db::Db;
+use nexus_common::db::get_neo4j_graph;
 use nexus_common::media::file_folder;
 use nexus_common::models::event::EventLine;
 use nexus_common::models::file::FileStore;
@@ -168,7 +168,7 @@ async fn assert_stored(test: &WatcherTest, user_id: &str, file: &V1File) -> Resu
         temp_files(test.temp_dir.path()).await.is_empty(),
         "a finished write leaves no temp file"
     );
-    let node = FileStore::new(Db::shared()?)
+    let node = FileStore::new(get_neo4j_graph()?)
         .get(user_id, &file.filename)
         .await?;
     assert!(node.is_none(), "a v1 file has no File node");

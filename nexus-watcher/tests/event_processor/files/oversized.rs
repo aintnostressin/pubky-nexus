@@ -1,7 +1,7 @@
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::db::Db;
+use nexus_common::db::get_neo4j_graph;
 use nexus_common::models::file::FileStore;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::traits::{HasIdPath, HashId};
@@ -62,7 +62,7 @@ async fn test_small_file_written_to_disk() -> Result<()> {
     test.ensure_event_processing_complete().await?;
 
     // Assert: file IS in the graph
-    let stored = FileStore::new(Db::shared()?)
+    let stored = FileStore::new(get_neo4j_graph()?)
         .get(&user_id, &file_id)
         .await
         .expect("Failed to fetch files from Nexus");
@@ -125,7 +125,7 @@ async fn test_rejected_file_not_written_to_disk() -> Result<()> {
     test.ensure_event_processing_complete().await?;
 
     // Assert: file must NOT be in the graph
-    let stored = FileStore::new(Db::shared()?)
+    let stored = FileStore::new(get_neo4j_graph()?)
         .get(&user_id, &file_id)
         .await
         .expect("Failed to fetch files from Nexus");
@@ -195,7 +195,7 @@ async fn test_ingestion_continues_after_rejection() -> Result<()> {
     test.ensure_event_processing_complete().await?;
 
     // Assert: file must NOT be in the graph (rejected)
-    let stored = FileStore::new(Db::shared()?)
+    let stored = FileStore::new(get_neo4j_graph()?)
         .get(&user_id, &file_id)
         .await
         .expect("Failed to fetch files from Nexus");

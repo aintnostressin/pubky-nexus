@@ -1,4 +1,4 @@
-//! The file routes read through the API's own [`Db`], not the process-wide connection the
+//! The file routes read through the API's own graph connections, not the process-wide ones the
 //! watcher and the jobs use. No test here starts the shared server or sets the stack up, so a
 //! read that reached for the process-wide connection would find none and answer 500. That
 //! needs a process per test, which nextest gives.
@@ -7,7 +7,7 @@ use anyhow::Result;
 use axum::body::{to_bytes, Body};
 use axum::http::{header::CONTENT_TYPE, Request, StatusCode};
 use axum::Router;
-use nexus_common::utils::test_utils::{default_db_tests, default_ingestor_tests};
+use nexus_common::utils::test_utils::{default_graph_tests, default_ingestor_tests};
 use nexus_common::RateLimitConfig;
 use nexus_webapi::media::test_utils::default_subprocess_tests;
 use nexus_webapi::media::MediaPermits;
@@ -24,7 +24,7 @@ const FILE_ID: &str = "2ZK2H8P2T5NG0";
 
 async fn app(files_dir: &TempDir) -> Result<Router> {
     let state = AppState::new(
-        default_db_tests().await,
+        default_graph_tests().await,
         files_dir.path().to_path_buf(),
         default_ingestor_tests(),
         MediaPermits::new(1),

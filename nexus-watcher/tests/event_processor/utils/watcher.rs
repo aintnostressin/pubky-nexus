@@ -2,7 +2,7 @@ use crate::event_processor::utils::default_moderation_tests;
 use anyhow::{anyhow, Error, Result};
 use base32::{encode, Alphabet};
 use chrono::Utc;
-use nexus_common::db::Db;
+use nexus_common::db::get_neo4j_graph;
 use nexus_common::db::{PubkyConnector, RedisOps};
 use nexus_common::models::file::{FileDetails, FileStore};
 use nexus_common::models::homeserver::Homeserver;
@@ -610,7 +610,7 @@ pub async fn assert_file_details(
 ) -> FileDetails {
     let file_absolute_url = file_uri_builder(user_id.into(), file_id.into());
 
-    let stored = FileStore::new(Db::shared().expect("the stack is set up"))
+    let stored = FileStore::new(get_neo4j_graph().expect("the stack is set up"))
         .get(user_id, file_id)
         .await
         .expect("Failed to fetch files from Nexus");

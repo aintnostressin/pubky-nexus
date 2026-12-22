@@ -5,7 +5,7 @@ use crate::utils::server::TestServiceServer;
 use anyhow::Result;
 use nexus_common::media::FileVariant;
 use nexus_common::models::file::FileStore;
-use nexus_common::utils::test_utils::default_db_tests;
+use nexus_common::utils::test_utils::default_graph_tests;
 use tokio::fs::{copy, create_dir_all};
 
 const IMAGE_BLOB_NAME: &str = "SynonymLogo.png";
@@ -33,7 +33,7 @@ async fn test_static_image_serving_main() -> Result<()> {
     )
     .await?;
 
-    let stored = FileStore::new(default_db_tests().await)
+    let stored = FileStore::new(default_graph_tests().await)
         .get(USER_PUBKY, FILE_ID)
         .await
         .expect("Failed to fetch files from Nexus");
@@ -78,7 +78,7 @@ async fn test_static_image_serving_feed() -> Result<()> {
     )
     .await?;
 
-    let stored = FileStore::new(default_db_tests().await)
+    let stored = FileStore::new(default_graph_tests().await)
         .get(USER_PUBKY, FILE_ID)
         .await
         .expect("Failed to fetch files from Nexus");
@@ -130,7 +130,7 @@ async fn test_static_image_serving_large() -> Result<()> {
     )
     .await?;
 
-    let stored = FileStore::new(default_db_tests().await)
+    let stored = FileStore::new(default_graph_tests().await)
         .get(USER_PUBKY, FILE_ID)
         .await
         .expect("Failed to fetch files from Nexus");
@@ -183,7 +183,7 @@ async fn test_static_image_serving_small() -> Result<()> {
     )
     .await?;
 
-    let stored = FileStore::new(default_db_tests().await)
+    let stored = FileStore::new(default_graph_tests().await)
         .get(USER_PUBKY, FILE_ID)
         .await
         .expect("Failed to fetch files from Nexus");

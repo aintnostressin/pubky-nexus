@@ -1,7 +1,8 @@
 use crate::db::kv::setup::setup_cache_on;
-use crate::db::kv::{RedisError, RedisResult};
+use crate::db::kv::{Cache, RedisError, RedisResult};
 use crate::db::redact_url;
 use crate::types::DynError;
+use async_trait::async_trait;
 use deadpool_redis::{Config, Connection, Pool, Runtime};
 use std::fmt;
 use std::sync::OnceLock;
@@ -26,11 +27,7 @@ impl RedisConnector {
         // so a failed FT.CREATE leaves the global slot empty and a later init can
         // still succeed with a different URI.
         {
-            let mut conn = redis_connector
-                .pool()
-                .get()
-                .await
-                .map_err(|e| RedisError::ConnectionPoolError(Box::new(e)))?;
+            let mut conn = redis_connector.connection().await?;
             setup_cache_on(&mut conn).await?;
         }
 
@@ -51,11 +48,6 @@ impl RedisConnector {
         Ok(Self { pool })
     }
 
-    /// Returns a reference to the underlying connection pool.
-    fn pool(&self) -> &Pool {
-        &self.pool
-    }
-
     /// Perform a health-check PING against the Redis server
     async fn ping(&self, redis_uri: &str) -> Result<(), DynError> {
         let redis_conn = self.pool.get().await;
@@ -67,6 +59,16 @@ impl RedisConnector {
             Err(_) => return Err(format!("Failed to PING to Redis at {redis_uri}").into()),
         }
         Ok(())
+    }
+}
+
+#[async_trait]
+impl Cache for RedisConnector {
+    async fn connection(&self) -> RedisResult<Connection> {
+        self.pool
+            .get()
+            .await
+            .map_err(|e| RedisError::ConnectionPoolError(Box::new(e)))
     }
 }
 
@@ -84,15 +86,11 @@ pub static REDIS_CONNECTOR: OnceLock<RedisConnector> = OnceLock::new();
 
 /// Retrieves a Redis connection from the pool.
 pub async fn get_redis_conn() -> RedisResult<Connection> {
-    let connector = REDIS_CONNECTOR
+    REDIS_CONNECTOR
         .get()
-        .ok_or(RedisError::ConnectionNotInitialized)?;
-
-    connector
-        .pool()
-        .get()
+        .ok_or(RedisError::ConnectionNotInitialized)?
+        .connection()
         .await
-        .map_err(|e| RedisError::ConnectionPoolError(Box::new(e)))
 }
 
 #[cfg(test)]
