@@ -1,7 +1,7 @@
 use crate::event_processor::utils::watcher::WatcherTest;
 use nexus_common::db::exec_single_row;
 use nexus_common::db::graph::Query;
-use nexus_common::models::homeserver::Homeserver;
+use nexus_common::models::homeserver::{Homeserver, HomeserverStore};
 use nexus_common::models::user::UserStore;
 use nexus_common::types::DynError;
 use pubky::Keypair;
@@ -24,7 +24,8 @@ async fn create_orphan_hs() -> Result<PubkyId, DynError> {
     let keys = Keypair::random();
     let id = PubkyId::try_from(&keys.public_key().to_z32())?;
     let hs = Homeserver::new(id.clone());
-    hs.put_to_graph().await?;
+    let homeserver_store = HomeserverStore::process_wide()?;
+    homeserver_store.put_to_graph(&hs).await?;
     Ok(id)
 }
 
@@ -60,7 +61,8 @@ async fn test_get_all_active_homeservers() -> Result<(), DynError> {
         .await?;
     user_store.set_homeserver(&id_b2, &hs_b).await?;
 
-    let hs_ids = Homeserver::get_all_active_from_graph().await?;
+    let homeserver_store = HomeserverStore::process_wide()?;
+    let hs_ids = homeserver_store.active().await?;
 
     // Orphans excluded
     assert!(
@@ -86,7 +88,7 @@ async fn test_get_all_active_homeservers() -> Result<(), DynError> {
     // -- Reassign one user from HS-B to HS-A; both HSs must stay active --
     user_store.set_homeserver(&id_b2, &hs_a).await?;
 
-    let hs_ids = Homeserver::get_all_active_from_graph().await?;
+    let hs_ids = homeserver_store.active().await?;
     assert!(
         hs_ids.contains(&hs_a.to_string()),
         "HS-A should still be active"
@@ -140,7 +142,8 @@ async fn test_deleted_users_keep_their_homeserver_active() -> Result<(), DynErro
     .param("user_id", user_id.to_string());
     exec_single_row(tombstone).await?;
 
-    let hs_ids = Homeserver::get_all_active_from_graph().await?;
+    let homeserver_store = HomeserverStore::process_wide()?;
+    let hs_ids = homeserver_store.active().await?;
     assert!(
         hs_ids.contains(&hs.to_string()),
         "HS whose only user is tombstoned should stay listed"
@@ -163,8 +166,9 @@ async fn test_stale_users_excluded_from_active_homeservers() -> Result<(), DynEr
         .await?;
     user_store.set_homeserver(&user_id, &hs).await?;
 
+    let homeserver_store = HomeserverStore::process_wide()?;
     // With an active mapping the homeserver is listed.
-    let hs_ids = Homeserver::get_all_active_from_graph().await?;
+    let hs_ids = homeserver_store.active().await?;
     assert!(
         hs_ids.contains(&hs.to_string()),
         "HS with an active user should be listed"
@@ -174,7 +178,7 @@ async fn test_stale_users_excluded_from_active_homeservers() -> Result<(), DynEr
     user_store
         .set_homeserver_stale(&user_id, true, None)
         .await?;
-    let hs_ids = Homeserver::get_all_active_from_graph().await?;
+    let hs_ids = homeserver_store.active().await?;
     assert!(
         !hs_ids.contains(&hs.to_string()),
         "HS with only stale users should be excluded"

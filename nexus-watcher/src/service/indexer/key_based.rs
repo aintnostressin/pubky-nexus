@@ -8,8 +8,7 @@ use tokio::time::Instant;
 use crate::errors::EventProcessorError;
 use crate::events::Event;
 use crate::homeserver::{HomeserverClient, HsStreamEvent};
-use nexus_common::models::homeserver::HsBlacklist;
-use nexus_common::models::user::UserHsCursor;
+use nexus_common::models::homeserver::{HomeserverStore, HsBlacklist};
 use opentelemetry::metrics::Counter;
 use opentelemetry::{global, KeyValue};
 use pubky::{EventCursor, PublicKey};
@@ -207,7 +206,8 @@ impl KeyBasedEventProcessor {
         }
 
         let user_id_strs: Vec<&str> = valid_users.iter().map(|(_, id)| *id).collect();
-        let cursors = UserHsCursor::read(&user_id_strs, hs_id).await?;
+        let homeserver_store = HomeserverStore::process_wide()?;
+        let cursors = homeserver_store.user_cursors(&user_id_strs, hs_id).await?;
 
         let users = valid_users
             .into_iter()
@@ -258,7 +258,11 @@ impl KeyBasedEventProcessor {
             .await;
 
         if let Some(cursor_val) = latest_cursor {
-            if let Err(write_err) = UserHsCursor::write(&user_id, hs_id, cursor_val).await {
+            let homeserver_store = HomeserverStore::process_wide()?;
+            if let Err(write_err) = homeserver_store
+                .advance_user_cursor(&user_id, hs_id, cursor_val)
+                .await
+            {
                 error!(
                     %user_id, %cursor_val, ?write_err,
                     "Best-effort cursor persist failed; events may be re-processed on next run",

@@ -1,5 +1,5 @@
 use crate::service::utils::processor::MockEventProcessor;
-use nexus_common::models::homeserver::Homeserver;
+use nexus_common::models::homeserver::HomeserverStore;
 use nexus_common::types::DynError;
 use nexus_watcher::service::{TEventProcessor, TEventProcessorRunner};
 use std::sync::Arc;
@@ -31,7 +31,8 @@ impl MockEventProcessorRunner {
         }
     }
     pub async fn hs_by_priority(&self) -> Result<Vec<String>, DynError> {
-        let persisted_hs_ids = Homeserver::get_all_active_from_graph().await?;
+        let homeserver_store = HomeserverStore::process_wide()?;
+        let persisted_hs_ids = homeserver_store.active().await?;
 
         let mut hs_ids = vec![];
 

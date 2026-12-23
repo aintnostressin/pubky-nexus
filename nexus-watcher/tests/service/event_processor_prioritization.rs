@@ -8,7 +8,7 @@ use anyhow::Result;
 use chrono::Utc;
 use nexus_common::db::graph::exec::exec_single_row;
 use nexus_common::db::graph::Query;
-use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
+use nexus_common::models::homeserver::{Homeserver, HomeserverStore, HsBlacklist};
 use nexus_common::models::user::{Epoch, UserDetails, UserStore};
 use nexus_common::types::DynError;
 use nexus_common::utils::test_utils::{default_ingestor_tests, random_pubky_id};
@@ -58,10 +58,11 @@ async fn test_event_processor_runner_primary_homeserver_excluded() -> Result<(),
         retry_scheduler,
     };
 
+    let homeserver_store = HomeserverStore::process_wide()?;
     // Persist the homeservers
     for hs_id in HS_IDS {
         let hs = Homeserver::new(PubkyId::try_from(hs_id).unwrap());
-        hs.put_to_graph().await.unwrap();
+        homeserver_store.put_to_graph(&hs).await.unwrap();
     }
 
     // The primary homeserver should be excluded from the list
@@ -114,11 +115,14 @@ async fn test_event_processor_runner_blacklisted_homeserver_excluded() -> Result
         retry_scheduler,
     };
 
+    let homeserver_store = HomeserverStore::process_wide()?;
     // Both HSs need a hosted user to count as "active" in `get_all_active_from_graph`.
-    Homeserver::new(blacklisted_hs.clone())
-        .put_to_graph()
+    homeserver_store
+        .put_to_graph(&Homeserver::new(blacklisted_hs.clone()))
         .await?;
-    Homeserver::new(allowed_hs.clone()).put_to_graph().await?;
+    homeserver_store
+        .put_to_graph(&Homeserver::new(allowed_hs.clone()))
+        .await?;
     create_active_user_on_homeserver(&blacklisted_hs).await?;
     create_active_user_on_homeserver(&allowed_hs).await?;
 
@@ -153,10 +157,11 @@ async fn test_mock_event_processor_runner_primary_homeserver_excluded() -> Resul
         shutdown_rx: tokio::sync::watch::channel(false).1,
     };
 
+    let homeserver_store = HomeserverStore::process_wide()?;
     // Persist the homeservers
     for hs_id in HS_IDS {
         let hs = Homeserver::new(PubkyId::try_from(hs_id).unwrap());
-        hs.put_to_graph().await.unwrap();
+        homeserver_store.put_to_graph(&hs).await.unwrap();
     }
 
     // The primary homeserver (HS_IDS[0]) should be excluded from the list
@@ -183,8 +188,13 @@ async fn test_event_processor_runner_orders_homeservers_by_hosted_trust() -> Res
 
     let trusted_hs = random_pubky_id();
     let crowded_hs = random_pubky_id();
-    Homeserver::new(trusted_hs.clone()).put_to_graph().await?;
-    Homeserver::new(crowded_hs.clone()).put_to_graph().await?;
+    let homeserver_store = HomeserverStore::process_wide()?;
+    homeserver_store
+        .put_to_graph(&Homeserver::new(trusted_hs.clone()))
+        .await?;
+    homeserver_store
+        .put_to_graph(&Homeserver::new(crowded_hs.clone()))
+        .await?;
 
     // Two ranked users against eight unranked ones: the crowded HS wins on raw
     // count, so if it still sorts first the trust term is not being applied.
@@ -202,7 +212,7 @@ async fn test_event_processor_runner_orders_homeservers_by_hosted_trust() -> Res
     // Clean up before the `?` and before asserting: a failed read would otherwise
     // skip cleanup and leak scored users into the shared graph, which is the one
     // thing this test must not do.
-    let hs_ids = Homeserver::get_all_active_from_graph().await;
+    let hs_ids = homeserver_store.active().await;
     delete_users(&created).await?;
     let hs_ids = hs_ids?;
     let rank = |id: &PubkyId| {

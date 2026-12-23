@@ -4,7 +4,7 @@ use crate::events::EventHandler;
 use crate::homeserver::HomeserverClient;
 use crate::service::indexer::{HsEventProcessor, TEventProcessor};
 use crate::service::stats::{ProcessedStats, RunAllProcessorsStats};
-use nexus_common::models::homeserver::Homeserver;
+use nexus_common::models::homeserver::HomeserverStore;
 use nexus_common::types::DynError;
 use nexus_common::WatcherConfig;
 use pubky_social_specs::PubkyId;
@@ -60,7 +60,9 @@ impl TEventProcessorRunner for HsEventProcessorRunner {
     /// Creates and returns a new event processor instance for the specified homeserver
     async fn build(&self, homeserver_id: &str) -> Result<Arc<dyn TEventProcessor>, DynError> {
         let homeserver_id = PubkyId::try_from(homeserver_id)?;
-        let homeserver = Homeserver::get_by_id(homeserver_id)
+        let homeserver_store = HomeserverStore::process_wide()?;
+        let homeserver = homeserver_store
+            .by_id(homeserver_id)
             .await?
             .ok_or("Homeserver not found")?;
 

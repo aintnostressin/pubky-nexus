@@ -4,8 +4,8 @@ use pubky_social_specs::PubkyId;
 
 use super::{PkdnsHomeserverResolver, StoredRecord};
 use crate::models::error::{ModelError, ModelResult};
-use crate::models::homeserver::HsBlacklist;
-use crate::models::user::{UserHsCursor, UserStore};
+use crate::models::homeserver::{HomeserverStore, HsBlacklist};
+use crate::models::user::UserStore;
 use crate::StackConfig;
 
 /// Ingests previously-unknown users unless their HS is blacklisted.
@@ -144,8 +144,9 @@ impl UserIngestor {
             .set_homeserver_from_record(&user_id_str, &hs_id, &record)
             .await?;
 
+        let homeserver_store = HomeserverStore::process_wide()?;
         // Seed the user's HS cursor floor (no-op if we're already tracking them).
-        UserHsCursor::init(user_id, &hs_id).await?;
+        homeserver_store.seed_user_cursor(user_id, &hs_id).await?;
 
         Ok(())
     }

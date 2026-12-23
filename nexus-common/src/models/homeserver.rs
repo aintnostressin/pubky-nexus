@@ -1,10 +1,7 @@
-use crate::db::exec_single_row;
-use crate::db::fetch_key_from_graph;
-use crate::db::kv::ensure_cursor_not_backwards;
-use crate::db::kv::RedisResult;
-use crate::db::queries;
-use crate::db::GraphResult;
-use crate::db::RedisOps;
+use std::sync::Arc;
+
+use crate::db::kv::{ensure_cursor_not_backwards, json, RedisResult};
+use crate::db::{get_neo4j_graph, get_redis_cache, queries, Cache, Graph, GraphResult};
 use crate::models::error::ModelError;
 use crate::models::error::ModelResult;
 use pubky_social_specs::PubkyId;
@@ -62,19 +59,45 @@ where
     }
 }
 
-impl RedisOps for Homeserver {}
-
 impl Homeserver {
     /// Instantiates a new homeserver with default cursor
     pub fn new(id: PubkyId) -> Self {
         Homeserver { id, cursor: 0 }
     }
+}
 
-    /// Creates a new homeserver instance with the specified cursor.
+const HOMESERVER_PREFIX: &str = "Homeserver";
+
+/// Reads and writes the homeservers Nexus indexes, and how far it read each of them.
+///
+/// The graph knows which homeservers there are and who they host. The cursors are in Redis
+/// only: one per homeserver for its whole feed, and one per user and homeserver for the
+/// homeservers read user by user.
+#[derive(Clone)]
+pub struct HomeserverStore {
+    graph: Arc<dyn Graph>,
+    pub(super) cache: Arc<dyn Cache>,
+}
+
+impl HomeserverStore {
+    pub fn new(graph: Arc<dyn Graph>, cache: Arc<dyn Cache>) -> Self {
+        Self { graph, cache }
+    }
+
+    /// Over the process-wide connections, for the callers that are given no store.
+    pub fn process_wide() -> ModelResult<Self> {
+        Ok(Self::new(get_neo4j_graph()?, get_redis_cache()?))
+    }
+
+    /// `id` at `cursor`, as its feed gave it, if the stored cursor may move there.
     ///
     /// Includes a validation call to [Self::validate_cursor_change],
     /// so that callers can detect invalid cursors early.
-    pub async fn try_from_cursor<T: Into<String>>(id: PubkyId, cursor: T) -> ModelResult<Self> {
+    pub async fn at_cursor<T: Into<String>>(
+        &self,
+        id: PubkyId,
+        cursor: T,
+    ) -> ModelResult<Homeserver> {
         let cursor = cursor.into();
         let cursor = cursor.parse().map_err(|_| {
             ModelError::from_generic(format!(
@@ -82,58 +105,67 @@ impl Homeserver {
             ))
         })?;
 
-        Self::validate_cursor_change(&id, cursor).await?;
+        self.validate_cursor_change(&id, cursor).await?;
 
         Ok(Homeserver { id, cursor })
     }
 
-    /// Stores this homeserver in the graph.
-    pub async fn put_to_graph(&self) -> GraphResult<()> {
-        let query = queries::put::create_homeserver(&self.id);
-        exec_single_row(query).await
+    /// Stores the homeserver in the graph.
+    pub async fn put_to_graph(&self, homeserver: &Homeserver) -> GraphResult<()> {
+        let query = queries::put::create_homeserver(&homeserver.id);
+        Ok(self.graph.run(query).await?)
     }
 
     /// Retrieves a homeserver from Neo4j.
     ///
     /// Note that the cursor in the returned homeserver will have the default value, as it is not persisted in the graph.
-    pub async fn get_from_graph(id: &str) -> GraphResult<Option<Homeserver>> {
+    pub async fn from_graph(&self, id: &str) -> GraphResult<Option<Homeserver>> {
         let query = queries::get::get_homeserver_by_id(id);
 
-        let maybe_id = fetch_key_from_graph(query, "id").await?;
+        let maybe_id = self.graph.fetch_key(query, "id").await?;
         let maybe_hs = maybe_id.map(Homeserver::new);
 
         Ok(maybe_hs)
     }
 
     /// Retrieves the homeserver from Redis.
-    pub async fn get_from_index(id: &str) -> RedisResult<Option<Self>> {
-        Self::try_from_index_json(&[id], None).await
+    pub async fn from_index(&self, id: &str) -> RedisResult<Option<Homeserver>> {
+        json::get(&*self.cache, HOMESERVER_PREFIX, id, None).await
     }
 
-    /// Stores this homeserver in Redis.
-    pub async fn put_to_index(&self) -> RedisResult<()> {
-        Self::validate_cursor_change(&self.id, self.cursor).await?;
-        self.put_index_json(&[&self.id], None, None).await
+    /// Stores the homeserver in Redis.
+    pub async fn put_to_index(&self, homeserver: &Homeserver) -> RedisResult<()> {
+        self.validate_cursor_change(&homeserver.id, homeserver.cursor)
+            .await?;
+        json::put(
+            &*self.cache,
+            HOMESERVER_PREFIX,
+            &homeserver.id,
+            homeserver,
+            None,
+            None,
+        )
+        .await
     }
 
-    async fn validate_cursor_change(id: &PubkyId, new_cursor: u64) -> RedisResult<()> {
+    async fn validate_cursor_change(&self, id: &PubkyId, new_cursor: u64) -> RedisResult<()> {
         // Read-then-write is non-atomic but race-free: a given HS is only ever written by one
         // processor run at a time, as the watcher waits for each run to end before the next.
-        if let Some(existing) = Self::get_from_index(id).await? {
+        if let Some(existing) = self.from_index(id).await? {
             ensure_cursor_not_backwards(new_cursor, existing.cursor)?;
         }
 
         Ok(())
     }
 
-    pub async fn get_by_id(homeserver_id: PubkyId) -> ModelResult<Option<Homeserver>> {
+    pub async fn by_id(&self, homeserver_id: PubkyId) -> ModelResult<Option<Homeserver>> {
         // No graph fallback. A cache miss (or a Redis read error silently
         // surfaced as `Ok(None)` by `json::get`) is treated as a failure
         // and propagated to the caller, which puts the homeserver into
         // backoff. The previous behaviour rebuilt from the graph (which
         // does not store the cursor) and wrote cursor=0 back to Redis,
         // silently overwriting the real value on a transient Redis hiccup.
-        Ok(Self::get_from_index(&homeserver_id).await?)
+        Ok(self.from_index(&homeserver_id).await?)
     }
 
     /// Ensures the homeserver is recorded in both the graph and the index.
@@ -149,12 +181,12 @@ impl Homeserver {
     ///   after a Redis crash by design.
     /// - Both already present: no-op.
     ///
-    /// Safe to call repeatedly. Relies on `get_from_index` returning a
+    /// Safe to call repeatedly. Relies on `from_index` returning a
     /// reliable `Ok(None)` for genuine cache misses; if the read errors, the
     /// error propagates and the re-seed never fires.
-    pub async fn persist_if_unknown(homeserver_id: PubkyId) -> ModelResult<()> {
-        let in_graph = Self::get_from_graph(&homeserver_id).await?.is_some();
-        let in_index = Self::get_from_index(&homeserver_id).await?.is_some();
+    pub async fn persist_if_unknown(&self, homeserver_id: PubkyId) -> ModelResult<()> {
+        let in_graph = self.from_graph(&homeserver_id).await?.is_some();
+        let in_index = self.from_index(&homeserver_id).await?.is_some();
 
         if in_graph && in_index {
             return Ok(());
@@ -164,7 +196,7 @@ impl Homeserver {
 
         if !in_graph {
             info!("Persisting new homeserver to graph: {homeserver_id}");
-            homeserver.put_to_graph().await?;
+            self.put_to_graph(&homeserver).await?;
         }
 
         if !in_index {
@@ -176,7 +208,7 @@ impl Homeserver {
             } else {
                 info!("Persisting new homeserver to index: {homeserver_id}");
             }
-            homeserver.put_to_index().await?;
+            self.put_to_index(&homeserver).await?;
         }
 
         Ok(())
@@ -192,9 +224,9 @@ impl Homeserver {
     ///
     /// # Returns
     /// A list of active homeserver IDs.
-    pub async fn get_all_active_from_graph() -> GraphResult<Vec<String>> {
+    pub async fn active(&self) -> GraphResult<Vec<String>> {
         let query = queries::get::get_all_homeservers_with_active_users();
-        let maybe_hs_ids = fetch_key_from_graph(query, "homeservers_list").await?;
+        let maybe_hs_ids = self.graph.fetch_key(query, "homeservers_list").await?;
         Ok(maybe_hs_ids.unwrap_or_default())
     }
 }
@@ -239,11 +271,14 @@ mod tests {
         let id = PubkyId::from(keys.public_key());
 
         let hs = Homeserver::new(id.clone());
-        hs.put_to_graph()
+        let homeserver_store = HomeserverStore::process_wide()?;
+        homeserver_store
+            .put_to_graph(&hs)
             .await
             .expect("Failed to put homeserver to graph");
 
-        let hs_from_graph = Homeserver::get_from_graph(&id)
+        let hs_from_graph = homeserver_store
+            .from_graph(&id)
             .await
             .ok()
             .flatten()
@@ -262,11 +297,14 @@ mod tests {
         let id = PubkyId::from(keys.public_key());
 
         let hs = Homeserver::new(id.clone());
-        hs.put_to_index()
+        let homeserver_store = HomeserverStore::process_wide()?;
+        homeserver_store
+            .put_to_index(&hs)
             .await
             .expect("Failed to put homeserver to index");
 
-        let hs_from_index = Homeserver::get_from_index(&id)
+        let hs_from_index = homeserver_store
+            .from_index(&id)
             .await
             .ok()
             .flatten()
@@ -282,16 +320,16 @@ mod tests {
         StackManager::setup(&StackConfig::default()).await?;
 
         let id = PubkyId::from(Keypair::random().public_key());
-        Homeserver::try_from_cursor(id.clone(), "100")
-            .await?
-            .put_to_index()
+        let homeserver_store = HomeserverStore::process_wide()?;
+        homeserver_store
+            .put_to_index(&homeserver_store.at_cursor(id.clone(), "100").await?)
             .await?;
-        Homeserver::try_from_cursor(id.clone(), "200")
-            .await?
-            .put_to_index()
+        homeserver_store
+            .put_to_index(&homeserver_store.at_cursor(id.clone(), "200").await?)
             .await?;
 
-        let homeserver = Homeserver::get_from_index(&id)
+        let homeserver = homeserver_store
+            .from_index(&id)
             .await?
             .expect("homeserver should be in the index");
         assert_eq!(homeserver.cursor, 200);
@@ -304,21 +342,22 @@ mod tests {
         StackManager::setup(&StackConfig::default()).await?;
 
         let id = PubkyId::from(Keypair::random().public_key());
-        Homeserver::try_from_cursor(id.clone(), "500")
-            .await?
-            .put_to_index()
+        let homeserver_store = HomeserverStore::process_wide()?;
+        homeserver_store
+            .put_to_index(&homeserver_store.at_cursor(id.clone(), "500").await?)
             .await?;
 
-        let err = Homeserver {
-            id: id.clone(),
-            cursor: 100,
-        }
-        .put_to_index()
-        .await
-        .expect_err("backward cursor must be rejected");
+        let err = homeserver_store
+            .put_to_index(&Homeserver {
+                id: id.clone(),
+                cursor: 100,
+            })
+            .await
+            .expect_err("backward cursor must be rejected");
         assert!(matches!(err, RedisError::InvalidInput(_)));
 
-        let homeserver = Homeserver::get_from_index(&id)
+        let homeserver = homeserver_store
+            .from_index(&id)
             .await?
             .expect("homeserver should remain in the index");
         assert_eq!(homeserver.cursor, 500);
@@ -327,16 +366,17 @@ mod tests {
     }
 
     #[tokio_shared_rt::test(shared)]
-    async fn test_cursor_backwards_rejected_by_try_from_cursor() -> Result<(), DynError> {
+    async fn test_cursor_backwards_rejected_by_at_cursor() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
 
         let id = PubkyId::from(Keypair::random().public_key());
-        Homeserver::try_from_cursor(id.clone(), "300")
-            .await?
-            .put_to_index()
+        let homeserver_store = HomeserverStore::process_wide()?;
+        homeserver_store
+            .put_to_index(&homeserver_store.at_cursor(id.clone(), "300").await?)
             .await?;
 
-        let err = Homeserver::try_from_cursor(id.clone(), "50")
+        let err = homeserver_store
+            .at_cursor(id.clone(), "50")
             .await
             .expect_err("backward cursor must be rejected");
         assert!(matches!(
@@ -344,7 +384,7 @@ mod tests {
             ModelError::KvOperationFailed(RedisError::InvalidInput(_))
         ));
 
-        let homeserver = Homeserver::try_from_cursor(id, "400").await?;
+        let homeserver = homeserver_store.at_cursor(id, "400").await?;
         assert_eq!(homeserver.cursor, 400);
 
         Ok(())
@@ -355,16 +395,16 @@ mod tests {
         StackManager::setup(&StackConfig::default()).await?;
 
         let id = PubkyId::from(Keypair::random().public_key());
-        Homeserver::try_from_cursor(id.clone(), "200")
-            .await?
-            .put_to_index()
+        let homeserver_store = HomeserverStore::process_wide()?;
+        homeserver_store
+            .put_to_index(&homeserver_store.at_cursor(id.clone(), "200").await?)
             .await?;
-        Homeserver::try_from_cursor(id.clone(), "200")
-            .await?
-            .put_to_index()
+        homeserver_store
+            .put_to_index(&homeserver_store.at_cursor(id.clone(), "200").await?)
             .await?;
 
-        let homeserver = Homeserver::get_from_index(&id)
+        let homeserver = homeserver_store
+            .from_index(&id)
             .await?
             .expect("homeserver should be in the index");
         assert_eq!(homeserver.cursor, 200);
@@ -379,10 +419,11 @@ mod tests {
         let keys = Keypair::random();
         let id = PubkyId::try_from(&keys.public_key().to_z32())?;
 
-        Homeserver::persist_if_unknown(id.clone()).await?;
+        let homeserver_store = HomeserverStore::process_wide()?;
+        homeserver_store.persist_if_unknown(id.clone()).await?;
 
-        assert!(Homeserver::get_from_graph(&id).await?.is_some());
-        assert!(Homeserver::get_from_index(&id).await?.is_some());
+        assert!(homeserver_store.from_graph(&id).await?.is_some());
+        assert!(homeserver_store.from_index(&id).await?.is_some());
         Ok(())
     }
 
@@ -398,16 +439,20 @@ mod tests {
         let keys = Keypair::random();
         let id = PubkyId::try_from(&keys.public_key().to_z32())?;
 
+        let homeserver_store = HomeserverStore::process_wide()?;
         // Simulate "graph persisted, Redis wiped": write to graph only.
-        Homeserver::new(id.clone()).put_to_graph().await?;
+        homeserver_store
+            .put_to_graph(&Homeserver::new(id.clone()))
+            .await?;
         assert!(
-            Homeserver::get_from_index(&id).await?.is_none(),
+            homeserver_store.from_index(&id).await?.is_none(),
             "precondition: index should be empty for a fresh keypair"
         );
 
-        Homeserver::persist_if_unknown(id.clone()).await?;
+        homeserver_store.persist_if_unknown(id.clone()).await?;
 
-        let from_index = Homeserver::get_from_index(&id)
+        let from_index = homeserver_store
+            .from_index(&id)
             .await?
             .expect("index should be re-seeded after persist_if_unknown");
         assert_eq!(from_index.id, id);
@@ -422,17 +467,24 @@ mod tests {
         let keys = Keypair::random();
         let id = PubkyId::try_from(&keys.public_key().to_z32())?;
 
+        let homeserver_store = HomeserverStore::process_wide()?;
         // Seed both stores with a non-default cursor to prove the no-op
         // branch doesn't overwrite an existing index entry.
-        Homeserver::new(id.clone()).put_to_graph().await?;
-        Homeserver::try_from_cursor(id.clone(), "1234567890123")
-            .await?
-            .put_to_index()
+        homeserver_store
+            .put_to_graph(&Homeserver::new(id.clone()))
+            .await?;
+        homeserver_store
+            .put_to_index(
+                &homeserver_store
+                    .at_cursor(id.clone(), "1234567890123")
+                    .await?,
+            )
             .await?;
 
-        Homeserver::persist_if_unknown(id.clone()).await?;
+        homeserver_store.persist_if_unknown(id.clone()).await?;
 
-        let from_index = Homeserver::get_from_index(&id)
+        let from_index = homeserver_store
+            .from_index(&id)
             .await?
             .expect("index entry should still be present");
         assert_eq!(

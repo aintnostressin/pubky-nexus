@@ -24,7 +24,7 @@ use crate::service::task_runner::task_results_into_result;
 use crate::NexusWatcherBuilder;
 use nexus_common::db::PubkyConnector;
 use nexus_common::file::ConfigLoader;
-use nexus_common::models::homeserver::Homeserver;
+use nexus_common::models::homeserver::HomeserverStore;
 use nexus_common::types::DynError;
 use nexus_common::WatcherConfig;
 use std::path::{Path, PathBuf};
@@ -80,7 +80,10 @@ impl NexusWatcher {
     pub async fn start(shutdown_rx: Receiver<bool>, config: WatcherConfig) -> Result<(), DynError> {
         debug!(?config, "Running NexusWatcher with ");
 
-        Homeserver::persist_if_unknown(config.homeserver.clone()).await?;
+        let homeserver_store = HomeserverStore::process_wide()?;
+        homeserver_store
+            .persist_if_unknown(config.homeserver.clone())
+            .await?;
 
         let primary_hs_monitoring_interval_ms = config.primary_hs_monitoring_interval_ms;
         let external_hs_monitoring_interval_ms = config.external_hs_monitoring_interval_ms;

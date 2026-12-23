@@ -14,7 +14,7 @@ mod stream;
 mod view;
 
 pub use counts::UserCounts;
-pub use cursor::{user_hs_cursor_key, UserHsCursor, UserHsCursorKey};
+pub use cursor::{user_hs_cursor_key, UserHsCursorKey};
 pub use details::{UserDetails, UserLink};
 pub use epoch::Epoch;
 pub use homeserver_resolver::{

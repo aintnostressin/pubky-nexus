@@ -13,7 +13,7 @@ use nexus_common::config::EventRetryConfig;
 use nexus_common::db::PubkyConnector;
 use nexus_common::media::file_folder;
 use nexus_common::models::follow::FollowStore;
-use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
+use nexus_common::models::homeserver::{HomeserverStore, HsBlacklist};
 use nexus_common::models::notification::NotificationStore;
 use nexus_common::models::post::{PostStore, PostStreamStore, PostView};
 use nexus_common::models::tag::TagDetails;
@@ -79,7 +79,9 @@ impl SpecMigrationTest {
         testnet.create_http_relay().await?;
         let primary = PubkyId::from(testnet.create_random_homeserver().await?.public_key());
         let external = PubkyId::from(testnet.create_random_homeserver().await?.public_key());
-        Homeserver::persist_if_unknown(primary.clone())
+        let homeserver_store = HomeserverStore::process_wide()?;
+        homeserver_store
+            .persist_if_unknown(primary.clone())
             .await
             .map_err(|e| anyhow!("persisting the primary: {e}"))?;
 

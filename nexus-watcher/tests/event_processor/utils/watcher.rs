@@ -5,7 +5,7 @@ use chrono::Utc;
 use nexus_common::db::get_neo4j_graph;
 use nexus_common::db::PubkyConnector;
 use nexus_common::models::file::{FileDetails, FileStore};
-use nexus_common::models::homeserver::Homeserver;
+use nexus_common::models::homeserver::HomeserverStore;
 use nexus_common::models::user::USER_SOCIAL_GRAPH_KEY_PARTS;
 use nexus_common::utils::test_utils::{
     default_ingestor_tests, put_in_sorted_set, remove_from_sorted_set,
@@ -177,7 +177,9 @@ impl WatcherTest {
             .admin_server()
             .map(|admin| admin.listen_socket())
             .ok_or_else(|| anyhow!("the test homeserver runs no admin server"))?;
-        Homeserver::persist_if_unknown(homeserver_id.clone())
+        let homeserver_store = HomeserverStore::process_wide()?;
+        homeserver_store
+            .persist_if_unknown(homeserver_id.clone())
             .await
             .unwrap();
 

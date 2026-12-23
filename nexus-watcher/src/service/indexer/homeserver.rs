@@ -6,7 +6,7 @@ use crate::homeserver::HomeserverClient;
 use nexus_common::db::kv::RedisError;
 use nexus_common::db::{fetch_row_from_graph, queries, GraphResult};
 use nexus_common::models::error::ModelError;
-use nexus_common::models::homeserver::Homeserver;
+use nexus_common::models::homeserver::{Homeserver, HomeserverStore};
 use opentelemetry::metrics::Counter;
 use opentelemetry::{global, KeyValue};
 use pubky_social_specs::PubkyId;
@@ -389,7 +389,9 @@ impl HsEventProcessor {
         }
 
         if let Some(homeserver) = next_cursor {
-            homeserver.put_to_index().await?;
+            HomeserverStore::process_wide()?
+                .put_to_index(&homeserver)
+                .await?;
         }
 
         Ok(())
@@ -412,7 +414,9 @@ impl HsEventProcessor {
     ) -> Result<Option<Homeserver>, EventProcessorError> {
         info!("Received cursor for the next request: {raw_cursor}");
 
-        let homeserver = match Homeserver::try_from_cursor(self.homeserver.id.clone(), raw_cursor)
+        let homeserver_store = HomeserverStore::process_wide()?;
+        let homeserver = match homeserver_store
+            .at_cursor(self.homeserver.id.clone(), raw_cursor)
             .await
         {
             Ok(homeserver) => homeserver,

@@ -6,7 +6,7 @@ use crate::service::indexer::{KeyBasedEventProcessor, TEventProcessor};
 use crate::service::stats::{ProcessedStats, ProcessorRunStatus, RunAllProcessorsStats};
 use crate::service::KEY_BASED_RUN_BUDGET;
 use crate::METER_NAME;
-use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
+use nexus_common::models::homeserver::{HomeserverStore, HsBlacklist};
 use nexus_common::types::DynError;
 use nexus_common::WatcherConfig;
 use opentelemetry::global;
@@ -125,7 +125,8 @@ impl KeyBasedEventProcessorRunner {
 
     /// Returns the HS IDs relevant for this run, ordered by their priority.
     async fn hs_by_priority(&self) -> Result<Vec<String>, DynError> {
-        let active_hs_ids = Homeserver::get_all_active_from_graph().await?;
+        let homeserver_store = HomeserverStore::process_wide()?;
+        let active_hs_ids = homeserver_store.active().await?;
 
         let result_hs_ids: Vec<String> = active_hs_ids
             .into_iter()

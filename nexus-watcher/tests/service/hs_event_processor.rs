@@ -4,7 +4,7 @@ use anyhow::Result;
 use chrono::Utc;
 use nexus_common::db::{exec_single_row, queries, PubkyClientError};
 use nexus_common::models::event::{EventLine, EventStore};
-use nexus_common::models::homeserver::Homeserver;
+use nexus_common::models::homeserver::{Homeserver, HomeserverStore};
 use nexus_common::models::user::{Epoch, UserDetails, UserStore};
 use nexus_common::utils::test_utils::{default_ingestor_tests, random_pk, random_pubky_id};
 use nexus_common::WatcherConfig;
@@ -152,7 +152,8 @@ async fn build_processor_at_cursor_with_client(
 ) -> Result<Arc<HsEventProcessor>> {
     let hs_id = random_pubky_id();
     let homeserver = Homeserver { id: hs_id, cursor };
-    homeserver.put_to_index().await?;
+    let homeserver_store = HomeserverStore::process_wide()?;
+    homeserver_store.put_to_index(&homeserver).await?;
 
     let retry_scheduler = Arc::new(RetryScheduler::new(
         store,
@@ -201,7 +202,9 @@ fn processor_with_client(
 
 /// Reads a homeserver's currently stored cursor.
 async fn stored_cursor(hs_id: &str) -> Result<u64> {
-    Ok(Homeserver::get_from_index(hs_id)
+    let homeserver_store = HomeserverStore::process_wide()?;
+    Ok(homeserver_store
+        .from_index(hs_id)
         .await?
         .expect("Homeserver must be present in the index")
         .cursor)
@@ -1068,7 +1071,8 @@ async fn test_run_polls_and_fetches_through_the_client() -> Result<()> {
         id: random_pubky_id(),
         cursor: 0,
     };
-    homeserver.put_to_index().await?;
+    let homeserver_store = HomeserverStore::process_wide()?;
+    homeserver_store.put_to_index(&homeserver).await?;
     let hs_id = homeserver.id.clone();
     let processor = processor_with_client(homeserver, event_handler, client.clone(), store.clone());
 
@@ -1168,7 +1172,8 @@ async fn test_run_polls_its_homeserver_from_the_stored_cursor() -> Result<()> {
         id: random_pubky_id(),
         cursor: 42,
     };
-    homeserver.put_to_index().await?;
+    let homeserver_store = HomeserverStore::process_wide()?;
+    homeserver_store.put_to_index(&homeserver).await?;
     let hs_id = homeserver.id.to_string();
     let processor = processor_with_client(
         homeserver,
@@ -1198,7 +1203,8 @@ async fn test_failed_poll_keeps_the_cursor() -> Result<()> {
         id: random_pubky_id(),
         cursor: 42,
     };
-    homeserver.put_to_index().await?;
+    let homeserver_store = HomeserverStore::process_wide()?;
+    homeserver_store.put_to_index(&homeserver).await?;
     let hs_id = homeserver.id.to_string();
     let processor = processor_with_client(
         homeserver,

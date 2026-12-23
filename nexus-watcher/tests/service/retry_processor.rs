@@ -22,7 +22,7 @@ use nexus_common::db::kv::RedisOps;
 use nexus_common::db::{exec_single_row, queries};
 use nexus_common::models::event::{EventLine, EventStore};
 use nexus_common::models::file::FileStore;
-use nexus_common::models::homeserver::Homeserver;
+use nexus_common::models::homeserver::{Homeserver, HomeserverStore};
 use nexus_common::models::post::PostStore;
 use nexus_common::models::user::{Epoch, UserDetails, UserIngestor, UserStore};
 use nexus_common::utils::test_utils::{default_ingestor_tests, random_pubky_id};
@@ -3003,7 +3003,8 @@ async fn primary_runner(
         id: random_pubky_id(),
         cursor: 0,
     };
-    homeserver.put_to_index().await?;
+    let homeserver_store = HomeserverStore::process_wide()?;
+    homeserver_store.put_to_index(&homeserver).await?;
     Ok(Arc::new(HsEventProcessor {
         homeserver,
         limit: 100,

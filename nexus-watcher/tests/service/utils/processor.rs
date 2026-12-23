@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::service::utils::common::create_mock_handler;
 use crate::service::utils::{MockEventProcessorResult, HS_IDS};
 use chrono::Utc;
-use nexus_common::models::homeserver::Homeserver;
+use nexus_common::models::homeserver::HomeserverStore;
 use nexus_common::models::user::{Epoch, UserDetails, UserStore};
 use nexus_watcher::errors::EventProcessorError;
 use nexus_watcher::events::retry::RetryScheduler;
@@ -85,7 +85,9 @@ pub async fn create_random_homeservers_and_persist(
     let homeserver_public_key = homeserver_keypair.public_key().to_z32();
 
     let homeserver_id = PubkyId::try_from(homeserver_public_key.as_str()).unwrap();
-    Homeserver::persist_if_unknown(homeserver_id.clone())
+    let homeserver_store = HomeserverStore::process_wide().unwrap();
+    homeserver_store
+        .persist_if_unknown(homeserver_id.clone())
         .await
         .unwrap();
 
