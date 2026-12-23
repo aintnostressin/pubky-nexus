@@ -3,7 +3,7 @@ use crate::db::graph::{keyset_scan, keyset_scan_composite, Query};
 use crate::models::follow::FollowStore;
 use crate::models::post::PostStore;
 use crate::models::tag::{TagStore, Tagged};
-use crate::models::user::{SocialGraphStatus, UserStore, UserStreamStore};
+use crate::models::user::{UserStore, UserStreamStore};
 use crate::types::DynError;
 use tokio::task::JoinSet;
 use tracing::{info, Instrument};
@@ -41,7 +41,8 @@ pub async fn sync() {
         .await
         .expect("Failed to store the most followed users");
 
-    SocialGraphStatus::publish()
+    users
+        .publish_social_graph()
         .await
         .expect("Failed to reindex the social graph ranking");
 

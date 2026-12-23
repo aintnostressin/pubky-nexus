@@ -1,9 +1,9 @@
 use anyhow::Result;
 use nexus_common::db::graph::Query;
 use nexus_common::{
-    db::{fetch_key_from_graph, RedisOps},
+    db::fetch_key_from_graph,
     models::{
-        post::search::{PostsByTagSearch, TAG_GLOBAL_POST_ENGAGEMENT, TAG_GLOBAL_POST_TIMELINE},
+        post::search::{TAG_GLOBAL_POST_ENGAGEMENT, TAG_GLOBAL_POST_TIMELINE},
         tag::TagDetails,
         user::TAG_GLOBAL_USER_TAGGERS,
     },
@@ -47,10 +47,9 @@ pub async fn check_member_total_engagement_post_tag(
     post_key: &[&str],
     label: &str,
 ) -> Result<Option<isize>> {
-    let total_engagement = PostsByTagSearch::check_sorted_set_member(
-        None,
+    let total_engagement = sorted_set_score(
         &[&TAG_GLOBAL_POST_ENGAGEMENT[..], &[label]].concat(),
-        post_key,
+        &post_key.join(":"),
     )
     .await
     .unwrap();
@@ -69,10 +68,9 @@ pub async fn check_member_post_tag_global_timeline(
     post_key: &[&str],
     label: &str,
 ) -> Result<Option<isize>> {
-    let exist_in_timeline = PostsByTagSearch::check_sorted_set_member(
-        None,
+    let exist_in_timeline = sorted_set_score(
         &[&TAG_GLOBAL_POST_TIMELINE[..], &[label]].concat(),
-        post_key,
+        &post_key.join(":"),
     )
     .await
     .unwrap();

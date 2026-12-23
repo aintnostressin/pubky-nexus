@@ -38,7 +38,7 @@ pub trait Graph: Send + Sync {
     }
 }
 
-impl dyn Graph {
+impl dyn Graph + '_ {
     /// The value of type T under `key` in the first row of a query's result.
     pub async fn fetch_key<T>(&self, query: Query, key: &str) -> GraphResult<Option<T>>
     where

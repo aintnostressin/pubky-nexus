@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use nexus_common::models::user::SocialGraphStatus;
+use nexus_common::models::user::UserStore;
 use nexus_common::types::DynError;
 use nexus_common::TrustRankConfig;
 use opentelemetry::global;
@@ -32,7 +32,10 @@ pub(crate) struct SocialGraphProjection;
 #[async_trait]
 impl TrustProjection for SocialGraphProjection {
     async fn publish(&self) -> Result<(), DynError> {
-        SocialGraphStatus::publish().await.map_err(Into::into)
+        UserStore::process_wide()?
+            .publish_social_graph()
+            .await
+            .map_err(Into::into)
     }
 }
 

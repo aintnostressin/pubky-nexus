@@ -2,7 +2,7 @@ use crate::run_setup;
 use crate::streams_benches::LIMIT_20;
 use criterion::Criterion;
 use nexus_common::db::kv::SortOrder;
-use nexus_common::models::post::{PostStream, StreamSource};
+use nexus_common::models::post::{PostStreamInput, PostStreamStore, StreamSource};
 use nexus_common::types::{DomainTrust, StreamSorting, WotDepth};
 use tokio::runtime::Runtime;
 
@@ -19,6 +19,7 @@ fn run_wot_depth(depth: u8, label: &str, c: &mut Criterion) {
 
     let rt = Runtime::new().unwrap();
 
+    let post_stream_store = PostStreamStore::process_wide().unwrap();
     c.bench_function(label, |b| {
         b.to_async(&rt).iter(|| async {
             let source = StreamSource::Wot {
@@ -26,17 +27,16 @@ fn run_wot_depth(depth: u8, label: &str, c: &mut Criterion) {
                 depth: WotDepth::new(depth).expect("bench depth must be in range"),
             };
 
-            let post_stream = PostStream::get_posts(
-                source,
-                LIMIT_20,
-                SortOrder::Descending,
-                StreamSorting::Timeline,
-                None,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
+            let post_stream = post_stream_store
+                .stream(PostStreamInput {
+                    source,
+                    pagination: LIMIT_20,
+                    order: SortOrder::Descending,
+                    sorting: StreamSorting::Timeline,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
             std::hint::black_box(post_stream);
         });
     });
@@ -63,6 +63,7 @@ pub fn bench_stream_wot_domain_depth2(c: &mut Criterion) {
 
     let rt = Runtime::new().unwrap();
 
+    let post_stream_store = PostStreamStore::process_wide().unwrap();
     c.bench_function("stream_posts_wot_domain_depth2", |b| {
         b.to_async(&rt).iter(|| async {
             let source = StreamSource::WotDomain {
@@ -71,17 +72,16 @@ pub fn bench_stream_wot_domain_depth2(c: &mut Criterion) {
                 domain_tags: vec!["bitcoin".to_string(), "dev".to_string()],
             };
 
-            let post_stream = PostStream::get_posts(
-                source,
-                LIMIT_20,
-                SortOrder::Descending,
-                StreamSorting::Timeline,
-                None,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
+            let post_stream = post_stream_store
+                .stream(PostStreamInput {
+                    source,
+                    pagination: LIMIT_20,
+                    order: SortOrder::Descending,
+                    sorting: StreamSorting::Timeline,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
             std::hint::black_box(post_stream);
         });
     });

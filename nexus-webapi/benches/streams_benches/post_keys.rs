@@ -1,7 +1,7 @@
 use crate::{run_setup, streams_benches::LIMIT_20};
 use criterion::Criterion;
 use nexus_common::db::kv::SortOrder;
-use nexus_common::models::post::{PostStream, StreamSource};
+use nexus_common::models::post::{PostStreamInput, PostStreamStore, StreamSource};
 use nexus_common::types::StreamSorting;
 use tokio::runtime::Runtime;
 
@@ -15,22 +15,22 @@ pub fn bench_stream_post_keys_all_timeline(c: &mut Criterion) {
 
     let rt = Runtime::new().unwrap();
 
+    let post_stream_store = PostStreamStore::process_wide().unwrap();
     c.bench_function("stream_post_keys_all_timeline", |b| {
         b.to_async(&rt).iter(|| async {
             let source = StreamSource::All;
 
-            let post_key_stream = PostStream::get_post_keys(
-                source,
-                LIMIT_20,
-                SortOrder::Descending,
-                StreamSorting::Timeline,
-                None,
-                None,
-                None,
-            )
-            .await
-            .unwrap()
-            .expect("expected post keys in benchmark");
+            let post_key_stream = post_stream_store
+                .keys(PostStreamInput {
+                    source,
+                    pagination: LIMIT_20,
+                    order: SortOrder::Descending,
+                    sorting: StreamSorting::Timeline,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .expect("expected post keys in benchmark");
 
             std::hint::black_box((&post_key_stream.post_keys, post_key_stream.last_post_score));
         });

@@ -17,7 +17,7 @@ use nexus_common::db::kv::SortOrder;
 use nexus_common::models::file::FileStore;
 use nexus_common::types::StreamSorting;
 use nexus_common::{
-    models::post::{KindFilter, PostKeyStream, PostStream, StreamSource},
+    models::post::{KindFilter, PostKeyStream, PostStreamInput, PostStreamStore, StreamSource},
     types::{DomainTrust, WotDepth},
 };
 use serde::Deserialize;
@@ -320,6 +320,7 @@ impl<V: ApiVersion> PostStreamQuery<V> {
 /// the version's shape, filtered by the kinds in the version's names.
 pub async fn stream_posts<V: ApiVersion>(
     State(file_store): State<FileStore>,
+    State(post_stream_store): State<PostStreamStore>,
     Query(mut query): Query<PostStreamQuery<V>>,
 ) -> AppResult<Json<V::PostStream>> {
     debug!("GET {STREAM_POSTS_ROUTE}");
@@ -331,16 +332,17 @@ pub async fn stream_posts<V: ApiVersion>(
     let include_attachment_metadata = query.include_attachment_metadata.into();
     let tags = query.tags.as_ref().map(TagLabels::to_string_vec);
 
-    let stream = match PostStream::get_posts(
-        source,
-        pagination,
-        order,
-        sorting,
-        query.viewer_id.as_deref(),
-        tags,
-        query.kind_filter(),
-    )
-    .await?
+    let stream = match post_stream_store
+        .stream(PostStreamInput {
+            source,
+            pagination,
+            order,
+            sorting,
+            viewer_id: query.viewer_id.as_deref(),
+            tags,
+            kind: query.kind_filter(),
+        })
+        .await?
     {
         Some(stream) => {
             PostStreamDetailed::from_post_views(stream.0, include_attachment_metadata, &file_store)
@@ -352,7 +354,7 @@ pub async fn stream_posts<V: ApiVersion>(
 }
 
 versioned_handlers! {
-    stream_posts_handler_v0 / stream_posts_handler_v1 => stream_posts(file_store: State<FileStore>, query: Query<shapes::PostStreamQuery>) -> shapes::PostStream;
+    stream_posts_handler_v0 / stream_posts_handler_v1 => stream_posts(file_store: State<FileStore>, post_stream_store: State<PostStreamStore>, query: Query<shapes::PostStreamQuery>) -> shapes::PostStream;
     #[utoipa::path(
         get,
         path = STREAM_POSTS_ROUTE,
@@ -405,6 +407,7 @@ Ensure that you provide the necessary parameters based on the selected `source`.
 /// The one body behind `stream_post_keys_handler_v0` and `stream_post_keys_handler_v1`: the
 /// keys of the page, filtered by the kinds in the version's names.
 pub async fn stream_post_keys<V: ApiVersion>(
+    State(post_stream_store): State<PostStreamStore>,
     Query(mut query): Query<PostStreamQuery<V>>,
 ) -> AppResult<Json<PostKeyStream>> {
     debug!("GET {STREAM_POST_KEYS_ROUTE}");
@@ -415,16 +418,17 @@ pub async fn stream_post_keys<V: ApiVersion>(
     let (source, sorting, order) = query.extract_stream_params()?;
     let tags = query.tags.as_ref().map(TagLabels::to_string_vec);
 
-    match PostStream::get_post_keys(
-        source,
-        pagination,
-        order,
-        sorting,
-        query.viewer_id.as_deref(),
-        tags,
-        query.kind_filter(),
-    )
-    .await?
+    match post_stream_store
+        .keys(PostStreamInput {
+            source,
+            pagination,
+            order,
+            sorting,
+            viewer_id: query.viewer_id.as_deref(),
+            tags,
+            kind: query.kind_filter(),
+        })
+        .await?
     {
         Some(stream) => Ok(Json(stream)),
         None => Ok(Json(PostKeyStream::default())),
@@ -432,7 +436,7 @@ pub async fn stream_post_keys<V: ApiVersion>(
 }
 
 versioned_handlers! {
-    stream_post_keys_handler_v0 / stream_post_keys_handler_v1 => stream_post_keys(query: Query<shapes::PostStreamQuery>) -> PostKeyStream;
+    stream_post_keys_handler_v0 / stream_post_keys_handler_v1 => stream_post_keys(post_stream_store: State<PostStreamStore>, query: Query<shapes::PostStreamQuery>) -> PostKeyStream;
     #[utoipa::path(
     get,
     path = STREAM_POST_KEYS_ROUTE,
@@ -496,6 +500,7 @@ pub struct PostStreamByIdsRequest {
 /// the listed posts in the version's shape, from the body in the version's shape.
 pub async fn stream_posts_by_ids<V: ApiVersion>(
     State(file_store): State<FileStore>,
+    State(post_stream_store): State<PostStreamStore>,
     RequestJson(request): RequestJson<V::PostStreamByIdsRequest>,
 ) -> AppResult<Json<V::PostStream>> {
     let request: PostStreamByIdsRequest = request.into();
@@ -507,23 +512,20 @@ pub async fn stream_posts_by_ids<V: ApiVersion>(
 
     let post_ids = request.post_ids.into_string_vec();
 
-    let stream =
-        match PostStream::from_listed_post_ids(request.viewer_id.as_deref(), &post_ids).await? {
-            Some(stream) => {
-                PostStreamDetailed::from_post_views(
-                    stream.0,
-                    request.include_attachment_metadata,
-                    &file_store,
-                )
-                .await?
-            }
-            None => PostStreamDetailed::default(),
-        };
+    let stream = post_stream_store
+        .by_keys(request.viewer_id.as_deref(), &post_ids)
+        .await?;
+    let stream = PostStreamDetailed::from_post_views(
+        stream.0,
+        request.include_attachment_metadata,
+        &file_store,
+    )
+    .await?;
     Ok(Json(V::PostStream::from(stream)))
 }
 
 versioned_handlers! {
-    stream_posts_by_ids_handler_v0 / stream_posts_by_ids_handler_v1 => stream_posts_by_ids(file_store: State<FileStore>, request: RequestJson<shapes::PostStreamByIdsRequest>) -> shapes::PostStream;
+    stream_posts_by_ids_handler_v0 / stream_posts_by_ids_handler_v1 => stream_posts_by_ids(file_store: State<FileStore>, post_stream_store: State<PostStreamStore>, request: RequestJson<shapes::PostStreamByIdsRequest>) -> shapes::PostStream;
     #[utoipa::path(
         post,
         path = STREAM_POSTS_BY_IDS_ROUTE,

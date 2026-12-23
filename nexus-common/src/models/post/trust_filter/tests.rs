@@ -77,15 +77,17 @@ mod live {
         engagement_key, ranking_key, tag_engagement_key, tag_timeline_key, timeline_key,
         TAG_GLOBAL_POST_ENGAGEMENT, TAG_GLOBAL_POST_TIMELINE,
     };
-    use crate::db::get_redis_cache;
-    use crate::db::kv::SortOrder;
-    use crate::db::{fetch_all_rows_from_graph, get_neo4j_graph, queries};
+    use crate::db::kv::{RedisResult, SortOrder};
+    use crate::db::{
+        fetch_all_rows_from_graph, get_neo4j_graph, get_redis_cache, get_redis_conn, queries,
+    };
     use crate::models::bootstrap::{AttachmentFiles, ViewType};
+    use crate::models::error::ModelResult;
     use crate::models::file::FileStore;
     use crate::models::post::PostKind;
-    use crate::models::post::{KindFilter, PostStream, StreamSource};
+    use crate::models::post::{KindFilter, PostStreamInput, PostStreamStore, StreamSource};
     use crate::models::tag::TagStore;
-    use crate::models::user::{SocialGraphStatus, UserStore, UserStreamStore};
+    use crate::models::user::{UserStore, UserStreamStore};
     use crate::services::BootstrapService;
     use crate::types::{DynError, Pagination, StreamSorting};
     use crate::{FeaturesConfig, StackConfig, StackManager};
@@ -143,6 +145,20 @@ mod live {
             scores.push(conn.zscore(key, member).await?);
         }
         Ok(scores)
+    }
+
+    /// The three below as every caller outside a test makes them, over the process-wide
+    /// connections.
+    async fn switch(on: bool) -> RedisResult<()> {
+        super::super::switch(&*get_redis_cache()?, on).await
+    }
+
+    async fn reconcile() -> ModelResult<()> {
+        super::super::reconcile(&*get_neo4j_graph()?, &*get_redis_cache()?).await
+    }
+
+    async fn is_ranking_applied() -> RedisResult<bool> {
+        super::super::is_ranking_applied(&*get_redis_cache()?).await
     }
 
     /// Every entry `author`'s posts have in the shared sets, as `(key, member,
@@ -401,11 +417,12 @@ mod live {
     async fn switching_on_after_an_unfinished_switch_off_hides_again() -> TestResult {
         setup(&[]).await?;
         let mut conn = get_redis_conn().await?;
+        let graph = get_neo4j_graph()?;
         // A switch-off cut short: it marked itself and showed the spammer, but
         // never dropped the copy.
         let _: () = conn.set(SHOWING_KEY, 1).await?;
         switch(false).await?;
-        let shown = write_pages(&mut conn, SPAMMER, Write::Show, 1_000).await;
+        let shown = write_pages(&*graph, &mut conn, SPAMMER, Write::Show, 1_000).await;
         switch(true).await?;
 
         let hidden = reconcile().await;
@@ -511,15 +528,16 @@ mod live {
     async fn hide_spares_everyone_while_the_switch_is_off() -> TestResult {
         setup(&[]).await?;
         let mut conn = get_redis_conn().await?;
+        let graph = get_neo4j_graph()?;
         switch(false).await?;
 
-        let shown = write_pages(&mut conn, SPAMMER, Write::Show, 1_000).await;
-        let hidden = write_pages(&mut conn, SPAMMER, Write::Hide, 1_000).await;
+        let shown = write_pages(&*graph, &mut conn, SPAMMER, Write::Show, 1_000).await;
+        let hidden = write_pages(&*graph, &mut conn, SPAMMER, Write::Hide, 1_000).await;
         let scores = spammer_scores().await;
         // The copy still matches the ranking, so the reconcile in cleanup
         // wouldn't hide the spammer again.
         switch(true).await?;
-        write_pages(&mut conn, SPAMMER, Write::Hide, 1_000).await?;
+        write_pages(&*graph, &mut conn, SPAMMER, Write::Hide, 1_000).await?;
         cleanup(&[]).await?;
 
         shown?;
@@ -660,6 +678,7 @@ mod live {
         let rank = rank.ok_or("the fixture ranks the newest post's author")?;
         let bootstrap = BootstrapService::new(
             FileStore::new(get_neo4j_graph()?),
+            PostStreamStore::process_wide()?,
             TagStore::process_wide()?,
             UserStore::process_wide()?,
             UserStreamStore::process_wide()?,
@@ -690,12 +709,13 @@ mod live {
     async fn writes_walk_every_page_of_posts() -> TestResult {
         setup(&[]).await?;
         let mut conn = get_redis_conn().await?;
+        let graph = get_neo4j_graph()?;
 
         rank(SPAMMER).await?;
-        let shown = write_pages(&mut conn, SPAMMER, Write::Show, 1).await;
+        let shown = write_pages(&*graph, &mut conn, SPAMMER, Write::Show, 1).await;
         let shown_scores = spammer_scores().await;
         unrank(SPAMMER).await?;
-        let hidden = write_pages(&mut conn, SPAMMER, Write::Hide, 1).await;
+        let hidden = write_pages(&*graph, &mut conn, SPAMMER, Write::Hide, 1).await;
         let hidden_scores = spammer_scores().await;
 
         cleanup(&[]).await?;
@@ -744,12 +764,13 @@ mod live {
         // posts before failing.
         unrank(D2).await?;
         let mut conn = get_redis_conn().await?;
+        let graph = get_neo4j_graph()?;
         let _: () = conn.del(applied_key()).await?;
-        let failed_run = write_pages(&mut conn, D2, Write::Hide, 1_000).await;
+        let failed_run = write_pages(&*graph, &mut conn, D2, Write::Hide, 1_000).await;
         let hidden = scores(&entries).await;
 
         // The fixture graph ranks D2, so the published ranking admits them.
-        let published = SocialGraphStatus::publish().await;
+        let published = UserStore::process_wide()?.publish_social_graph().await;
         let after = scores(&entries).await;
 
         // Puts D2 back whatever happened above. Its rank only moves when the
@@ -758,7 +779,7 @@ mod live {
         if ranked.is_none() {
             rank(D2).await?;
         }
-        write_pages(&mut conn, D2, Write::Show, 1_000).await?;
+        write_pages(&*graph, &mut conn, D2, Write::Show, 1_000).await?;
         cleanup(&[]).await?;
 
         failed_run?;
@@ -796,11 +817,12 @@ mod live {
         setup(&[]).await?;
         let entries = author_entries(D2).await?;
         let mut conn = get_redis_conn().await?;
+        let graph = get_neo4j_graph()?;
 
-        let hidden = write_pages(&mut conn, D2, Write::Hide, 1_000).await;
+        let hidden = write_pages(&*graph, &mut conn, D2, Write::Hide, 1_000).await;
         let after = scores(&entries).await;
         // Puts back whatever a hide that ignored the ranking took out.
-        write_pages(&mut conn, D2, Write::Show, 1_000).await?;
+        write_pages(&*graph, &mut conn, D2, Write::Show, 1_000).await?;
         cleanup(&[]).await?;
 
         hidden?;
@@ -818,16 +840,17 @@ mod live {
             ..Default::default()
         };
         let kind = Some(KindFilter::Kind(PostKind::Short));
-        let stream = PostStream::get_post_keys(
-            StreamSource::All,
-            pagination,
-            SortOrder::Descending,
-            StreamSorting::Timeline,
-            None,
-            None,
-            kind,
-        )
-        .await?;
+        let post_stream_store = PostStreamStore::process_wide()?;
+        let stream = post_stream_store
+            .keys(PostStreamInput {
+                source: StreamSource::All,
+                pagination,
+                order: SortOrder::Descending,
+                sorting: StreamSorting::Timeline,
+                kind,
+                ..Default::default()
+            })
+            .await?;
         Ok(stream.map(|stream| stream.post_keys).unwrap_or_default())
     }
 

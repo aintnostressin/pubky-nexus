@@ -4,7 +4,8 @@ use crate::event_processor::{
     users::utils::find_user_counts, utils::watcher::HomeserverHashIdPath,
 };
 use anyhow::Result;
-use nexus_common::models::post::{PostStore, PostStream};
+use nexus_common::models::post::{PostStore, PostStreamStore};
+use nexus_common::types::Pagination;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{
     post_uri_builder, PubkyAppBookmark, PubkyAppPost, PubkyAppUser,
@@ -66,17 +67,16 @@ async fn test_homeserver_unbookmark() -> Result<()> {
         anyhow::bail!("The bookmark with {:} id still exist", bookmark.id);
     }
 
+    let post_stream_store = PostStreamStore::process_wide()?;
     // CACHE_OP: Assert the index is clear of the bookmark
-    let bookmarks = PostStream::get_bookmarked_posts(
-        &bookmarker_id,
-        nexus_common::db::kv::SortOrder::Descending,
-        None,
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    let bookmarks = post_stream_store
+        .bookmarked_posts(
+            &bookmarker_id,
+            nexus_common::db::kv::SortOrder::Descending,
+            Pagination::default(),
+        )
+        .await
+        .unwrap();
     assert!(
         bookmarks.post_keys.is_empty(),
         "The bookmark list should be empty"

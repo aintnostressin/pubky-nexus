@@ -1,10 +1,11 @@
 use crate::db::graph::Query;
-use crate::db::kv::{search, AuthorFilter, RedisResult, ScoreAction, SortOrder};
+use crate::db::kv::{search, AuthorFilter, ScoreAction, SortOrder};
 use crate::db::queries::get::{global_tags_by_post, global_tags_by_post_engagement};
-use crate::db::{get_redis_cache, RedisOps};
 use crate::models::error::ModelResult;
 use crate::models::post::trust_filter::{self, AuthorPost};
-use crate::models::post::{PostStore, PostStream, StreamSource, POST_DETAILS_PREFIX};
+use crate::models::post::{
+    PostStore, PostStreamInput, PostStreamStore, StreamSource, POST_DETAILS_PREFIX,
+};
 use crate::models::tag::Tagged;
 use crate::types::{Pagination, StreamReach, StreamSorting};
 use serde::{Deserialize, Serialize};
@@ -40,84 +41,7 @@ impl From<(String, f64)> for PostsByTagSearch {
     }
 }
 
-impl RedisOps for PostsByTagSearch {}
-
 impl PostsByTagSearch {
-    pub async fn get_by_label(
-        label: &str,
-        sort_by: Option<StreamSorting>,
-        pagination: Pagination,
-    ) -> RedisResult<Option<Vec<PostsByTagSearch>>> {
-        let post_score_list = match sort_by {
-            Some(StreamSorting::TotalEngagement) => {
-                Self::try_from_index_sorted_set(
-                    &[&TAG_GLOBAL_POST_ENGAGEMENT[..], &[label]].concat(),
-                    pagination.start,
-                    pagination.end,
-                    pagination.skip,
-                    pagination.limit,
-                    SortOrder::Descending,
-                    None,
-                )
-                .await?
-            }
-            // Default case always: SortBy::Timeline
-            _ => {
-                Self::try_from_index_sorted_set(
-                    &[&TAG_GLOBAL_POST_TIMELINE[..], &[label]].concat(),
-                    pagination.start,
-                    pagination.end,
-                    pagination.skip,
-                    pagination.limit,
-                    SortOrder::Descending,
-                    None,
-                )
-                .await?
-            }
-        };
-
-        match post_score_list {
-            Some(list) => Ok(Some(list.into_iter().map(|t| t.into()).collect())),
-            None => Ok(None),
-        }
-    }
-
-    /// Posts tagged with `label` whose author is in `observer_id`'s `reach`,
-    /// served from the graph because the per-label sorted sets cannot be joined
-    /// against a reach. The observer's own posts are excluded, and an unknown
-    /// observer yields an empty list.
-    ///
-    /// Scores differ from [`Self::get_by_label`] in two ways: only parent posts
-    /// are returned (the index also carries tagged replies), and the engagement
-    /// score counts taggers, replies and reposts but not mentions. `start`/`end`
-    /// cursors are therefore not interchangeable between the two.
-    ///
-    /// The query walks the reach first and then every post its users authored,
-    /// so its cost grows with the reach's post count, not with the tag's
-    /// popularity, and grows fastest for `wot_2` and `wot_3`. Starting from the
-    /// tag instead was slower for every WoT depth.
-    ///
-    /// # Errors
-    /// Returns [`crate::models::error::ModelError::GraphOperationFailed`] on
-    /// graph failures, including `GraphError::QueryTimeout`.
-    pub async fn get_by_label_with_reach(
-        label: &str,
-        sort_by: Option<StreamSorting>,
-        observer_id: &str,
-        reach: StreamReach,
-        pagination: Pagination,
-    ) -> ModelResult<Vec<PostsByTagSearch>> {
-        let entries = PostStream::get_scored_post_keys(
-            StreamSource::from_reach(observer_id.to_string(), reach),
-            pagination,
-            SortOrder::Descending,
-            sort_by.unwrap_or_default(),
-            Some(vec![label.to_string()]),
-        )
-        .await?;
-        Ok(entries.into_iter().map(Into::into).collect())
-    }
-
     /// The label sets `post` belongs in, as joined key parts and score, as
     /// [`PostStore::reindex_posts_by_label`] places it.
     pub(crate) fn shared_set_entries(post: &AuthorPost) -> Vec<(String, f64)> {
@@ -222,25 +146,82 @@ impl PostStore {
     }
 }
 
-// Results come from FT.SEARCH, not key-value lookups — no RedisOps impl.
 #[derive(Serialize, Deserialize, ToSchema, Default)]
 pub struct PostsByContentSearch {
     pub post_key: String,
     pub score: f64,
 }
 
-impl PostsByContentSearch {
-    pub async fn search(
+impl PostStreamStore {
+    /// The posts tagged with `label`, best score first; `None` when no post is.
+    pub async fn search_by_label(
+        &self,
+        label: &str,
+        sort_by: Option<StreamSorting>,
+        pagination: Pagination,
+    ) -> ModelResult<Option<Vec<PostsByTagSearch>>> {
+        let family = match sort_by.unwrap_or_default() {
+            StreamSorting::TotalEngagement => TAG_GLOBAL_POST_ENGAGEMENT,
+            StreamSorting::Timeline => TAG_GLOBAL_POST_TIMELINE,
+        };
+        let key_parts = [&family[..], &[label]].concat();
+        let posts = self
+            .find_list(&key_parts, SortOrder::Descending, pagination)
+            .await?;
+        Ok(posts.map(|posts| posts.into_iter().map(Into::into).collect()))
+    }
+
+    /// Posts tagged with `label` whose author is in `observer_id`'s `reach`,
+    /// served from the graph because the per-label sorted sets cannot be joined
+    /// against a reach. The observer's own posts are excluded, and an unknown
+    /// observer yields an empty list.
+    ///
+    /// Scores differ from [`Self::search_by_label`] in two ways: only parent posts
+    /// are returned (the index also carries tagged replies), and the engagement
+    /// score counts taggers, replies and reposts but not mentions. `start`/`end`
+    /// cursors are therefore not interchangeable between the two.
+    ///
+    /// The query walks the reach first and then every post its users authored,
+    /// so its cost grows with the reach's post count, not with the tag's
+    /// popularity, and grows fastest for `wot_2` and `wot_3`. Starting from the
+    /// tag instead was slower for every WoT depth.
+    ///
+    /// # Errors
+    /// Returns [`crate::models::error::ModelError::GraphOperationFailed`] on
+    /// graph failures, including `GraphError::QueryTimeout`.
+    pub async fn search_by_label_with_reach(
+        &self,
+        label: &str,
+        sort_by: Option<StreamSorting>,
+        observer_id: &str,
+        reach: StreamReach,
+        pagination: Pagination,
+    ) -> ModelResult<Vec<PostsByTagSearch>> {
+        let entries = self
+            .scored_keys(PostStreamInput {
+                source: StreamSource::from_reach(observer_id.to_string(), reach),
+                pagination,
+                order: SortOrder::Descending,
+                sorting: sort_by.unwrap_or_default(),
+                tags: Some(vec![label.to_string()]),
+                ..Default::default()
+            })
+            .await?;
+        Ok(entries.into_iter().map(Into::into).collect())
+    }
+
+    /// The posts whose content matches `query`, best match first.
+    pub async fn search_by_content(
+        &self,
         query: &str,
         author: Option<AuthorFilter<'_>>,
         kind: Option<&str>,
         skip: usize,
         limit: usize,
-    ) -> RedisResult<Vec<PostsByContentSearch>> {
+    ) -> ModelResult<Vec<PostsByContentSearch>> {
         let prefix = format!("{POST_DETAILS_PREFIX}:");
         let pairs =
-            search::ft_search_scored(&*get_redis_cache()?, query, author, kind, skip, limit)
-                .await?;
+            search::ft_search_scored(&*self.cache, query, author, kind, skip, limit).await?;
         Ok(pairs
             .into_iter()
             .filter_map(|(key, score)| {

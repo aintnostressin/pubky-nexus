@@ -1,7 +1,8 @@
 use super::utils::find_post_bookmark;
 use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
-use nexus_common::models::post::PostStream;
+use nexus_common::models::post::PostStreamStore;
+use nexus_common::types::Pagination;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{
     post_uri_builder, traits::HashId, PubkyAppBookmark, PubkyAppPost, PubkyAppUser,
@@ -64,17 +65,16 @@ async fn test_homeserver_viewer_bookmark() -> Result<()> {
         .unwrap();
     assert_eq!(viewer_bookmark.id, bookmark_id);
 
+    let post_stream_store = PostStreamStore::process_wide()?;
     // INDEX_OP: Assert if the event writes the indexes
-    let result_bookmarks = PostStream::get_bookmarked_posts(
-        &viewer_id,
-        nexus_common::db::kv::SortOrder::Descending,
-        None,
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    let result_bookmarks = post_stream_store
+        .bookmarked_posts(
+            &viewer_id,
+            nexus_common::db::kv::SortOrder::Descending,
+            Pagination::default(),
+        )
+        .await
+        .unwrap();
 
     assert_eq!(result_bookmarks.post_keys.len(), 1);
     assert_eq!(

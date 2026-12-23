@@ -10,9 +10,10 @@ use crate::event_processor::posts::utils::{
 };
 use anyhow::Result;
 use nexus_common::db::graph::Query;
+use nexus_common::db::kv::ScoreAction;
 use nexus_common::db::{exec_single_row, RedisOps};
 use nexus_common::models::notification::Notification;
-use nexus_common::models::post::{PostStore, PostStream};
+use nexus_common::models::post::PostStore;
 
 mod del;
 mod put;
@@ -124,11 +125,9 @@ pub(super) async fn simulate_partial_del_cleanup_child(
     };
 
     // Parent engagement score decremented (parent is a root post).
-    PostStream::decrement_score_index_sorted_set(
-        &nexus_common::models::post::POST_TOTAL_ENGAGEMENT_KEY_PARTS,
-        parent_key,
-    )
-    .await?;
+    posts
+        .update_engagement_score(parent_key[0], parent_key[1], ScoreAction::Decrement(1.0))
+        .await?;
     // PostCounts / PostDetails removed for the child.
     posts
         .del_counts_from_index(author_id, post_id, remove_from_feeds)

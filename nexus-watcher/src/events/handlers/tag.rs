@@ -4,8 +4,7 @@ use nexus_common::db::kv::ScoreAction;
 use nexus_common::db::OperationOutcome;
 use nexus_common::models::event::resource_changes::{ResourceChange, ResourceChangeOp};
 use nexus_common::models::notification::Notification;
-use nexus_common::models::post::search::PostsByTagSearch;
-use nexus_common::models::post::PostStore;
+use nexus_common::models::post::{PostStore, PostStreamStore};
 use nexus_common::models::resource::tag::{TagResource, RESOURCE_TAG_TARGET_MAX_LENGTH};
 use nexus_common::models::tag::{TagStore, Tagged};
 use nexus_common::models::user::{UserIngestor, UserStore};
@@ -635,8 +634,10 @@ async fn del_sync_post(
     posts
         .remove_from_label(author_id, post_id, tag_label)
         .await?;
-    let posts_by_tag =
-        PostsByTagSearch::get_by_label(tag_label, None, Pagination::default()).await?;
+    let post_stream_store = PostStreamStore::process_wide()?;
+    let posts_by_tag = post_stream_store
+        .search_by_label(tag_label, None, Pagination::default())
+        .await?;
     let posts_by_tag_found = posts_by_tag.is_some_and(|x| !x.is_empty());
     if !posts_by_tag_found {
         // Removed the last post using this tag: drop it from autocomplete suggestions.

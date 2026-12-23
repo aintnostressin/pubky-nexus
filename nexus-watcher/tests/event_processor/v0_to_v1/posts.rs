@@ -17,8 +17,7 @@ use nexus_common::db::kv::AuthorFilter;
 use nexus_common::db::{exec_single_row, fetch_key_from_graph};
 use nexus_common::models::event::EventLine;
 use nexus_common::models::notification::{Notification, NotificationBody, PostChangedSource};
-use nexus_common::models::post::search::PostsByTagSearch;
-use nexus_common::models::post::{PostStore, PostsByContentSearch};
+use nexus_common::models::post::{PostStore, PostStreamStore};
 use nexus_common::models::user::{Epoch, UserStore};
 use nexus_common::types::Pagination;
 use nexus_watcher::events::retry::{IndexKey, RetryEvent};
@@ -275,8 +274,10 @@ async fn test_flip_keeps_an_old_post_searchable() -> Result<()> {
         .await?;
 
     let author = pubky_id(&author_id)?;
-    let hits =
-        PostsByContentSearch::search(&token, Some(AuthorFilter::One(&author)), None, 0, 10).await?;
+    let post_stream_store = PostStreamStore::process_wide()?;
+    let hits = post_stream_store
+        .search_by_content(&token, Some(AuthorFilter::One(&author)), None, 0, 10)
+        .await?;
     assert!(
         hits.iter().any(|hit| hit.post_key == post_key),
         "the old post must stay in content search, got {:?}",
@@ -292,7 +293,8 @@ async fn test_flip_keeps_an_old_post_searchable() -> Result<()> {
     let tag_path = tag.hs_path();
     test.put(&tagger_kp, &tag_path, &tag).await?;
 
-    let tagged = PostsByTagSearch::get_by_label(&label, None, Pagination::default())
+    let tagged = post_stream_store
+        .search_by_label(&label, None, Pagination::default())
         .await?
         .unwrap_or_default();
     assert!(

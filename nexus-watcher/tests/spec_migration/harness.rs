@@ -2,6 +2,7 @@
 //! homeserver, nexus's indexers driven one step at a time, and users acting through their own
 //! SDK sessions, writing `pubky.app` objects before the migration and `social/v1` objects after.
 
+use nexus_common::db::kv::SortOrder;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +15,7 @@ use nexus_common::media::file_folder;
 use nexus_common::models::follow::FollowStore;
 use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
 use nexus_common::models::notification::Notification;
-use nexus_common::models::post::{PostStore, PostStream, PostView};
+use nexus_common::models::post::{PostStore, PostStreamStore, PostView};
 use nexus_common::models::tag::TagDetails;
 use nexus_common::models::user::{Epoch, UserIngestor, UserStore, UserView};
 use nexus_common::types::Pagination;
@@ -507,17 +508,17 @@ pub async fn served_post(author: &User, post_id: &str) -> Result<PostView> {
 
 /// The ids of the author's root posts, newest first.
 pub async fn author_posts(author: &User) -> Result<Vec<String>> {
-    let stream = PostStream::get_author_posts(
-        &author.id(),
-        Default::default(),
-        None,
-        None,
-        None,
-        Some(100),
-        false,
-    )
-    .await
-    .map_err(|e| anyhow!("{e}"))?;
+    let stream = PostStreamStore::process_wide()?
+        .author_posts(
+            &author.id(),
+            SortOrder::default(),
+            Pagination {
+                limit: Some(100),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|e| anyhow!("{e}"))?;
     Ok(stream
         .post_keys
         .into_iter()

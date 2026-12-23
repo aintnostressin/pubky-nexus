@@ -8,9 +8,7 @@ use axum::http::StatusCode;
 use deadpool_redis::redis::AsyncCommands;
 use nexus_common::db::get_redis_conn;
 use nexus_common::db::{fetch_all_rows_from_graph, queries};
-use nexus_common::models::user::{
-    SocialGraphStatus, UserCounts, UserStore, USER_SOCIAL_GRAPH_KEY_PARTS,
-};
+use nexus_common::models::user::{UserCounts, UserStore, USER_SOCIAL_GRAPH_KEY_PARTS};
 use nexus_common::utils::test_utils::replace_sorted_set;
 
 /// From `docker/test-graph/skunk.cypher`: a `User` node with no edges at all.
@@ -387,7 +385,7 @@ async fn test_social_graph_status() -> Result<()> {
     // Published from the fixture first: the watcher tests rank the users they
     // create, which grows the population the `established` cut is sized from.
     TestServiceServer::get_test_server().await;
-    SocialGraphStatus::publish().await?;
+    UserStore::process_wide()?.publish_social_graph().await?;
     assert_eq!(social_graph_status(WOT_D1).await?, "established");
     assert_eq!(social_graph_status(WOT_D2).await?, "networked");
     assert_eq!(social_graph_status(WOT_D1B).await?, "networked");

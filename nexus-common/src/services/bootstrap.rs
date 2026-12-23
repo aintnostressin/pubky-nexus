@@ -5,7 +5,7 @@ use crate::models::bootstrap::{AttachmentFiles, Bootstrap, ViewType};
 use crate::models::error::ModelResult;
 use crate::models::file::{FileDetails, FileStore};
 use crate::models::notification::Notification;
-use crate::models::post::{PostStream, StreamSource};
+use crate::models::post::{PostStream, PostStreamInput, PostStreamStore, StreamSource};
 use crate::models::tag::{TagStore, TaggedType};
 use crate::models::user::{UserStore, UserStreamStore};
 use crate::types::routes::HotTagsInputDTO;
@@ -22,6 +22,7 @@ pub const BOOTSTRAP_HOT_TAGS_LIMIT: usize = 5;
 #[derive(Clone)]
 pub struct BootstrapService {
     file_store: FileStore,
+    post_stream_store: PostStreamStore,
     tag_store: TagStore,
     user_store: UserStore,
     user_stream_store: UserStreamStore,
@@ -30,12 +31,14 @@ pub struct BootstrapService {
 impl BootstrapService {
     pub fn new(
         file_store: FileStore,
+        post_stream_store: PostStreamStore,
         tag_store: TagStore,
         user_store: UserStore,
         user_stream_store: UserStreamStore,
     ) -> Self {
         Self {
             file_store,
+            post_stream_store,
             tag_store,
             user_store,
             user_stream_store,
@@ -73,8 +76,9 @@ impl BootstrapService {
 
         let is_full_view_type = view_type == ViewType::Full;
 
-        let post_stream_by_timeline =
-            Self::get_post_stream_timeline(maybe_viewer_id, StreamSource::All, 20).await?;
+        let post_stream_by_timeline = self
+            .get_post_stream_timeline(maybe_viewer_id, StreamSource::All, 20)
+            .await?;
 
         let post_replies = bootstrap.handle_post_stream(
             post_stream_by_timeline,
@@ -97,7 +101,7 @@ impl BootstrapService {
 
         // Start fetching the replies of the posts
         if is_full_view_type {
-            Self::get_and_handle_replies(
+            self.get_and_handle_replies(
                 &mut bootstrap,
                 post_replies,
                 &mut user_ids,
@@ -165,6 +169,7 @@ impl BootstrapService {
     /// - `maybe_viewer_id: Option<&str>`
     ///   The ID of the current viewer
     async fn get_and_handle_replies(
+        &self,
         bootstrap: &mut Bootstrap,
         post_replies: Vec<(String, String)>,
         user_ids: &mut HashSet<String>,
@@ -176,7 +181,7 @@ impl BootstrapService {
         let mut stream = stream::iter(post_replies.into_iter().map(|(author_id, post_id)| {
             let viewer_id_clone = viewer_id.clone();
             async move {
-                Self::get_post_stream_timeline(
+                self.get_post_stream_timeline(
                     viewer_id_clone.as_deref(),
                     StreamSource::PostReplies { author_id, post_id },
                     3,
@@ -208,6 +213,7 @@ impl BootstrapService {
     /// - `limit: usize`
     ///   The limit of the post stream
     async fn get_post_stream_timeline(
+        &self,
         maybe_viewer_id: Option<&str>,
         source: StreamSource,
         limit: usize,
@@ -218,17 +224,18 @@ impl BootstrapService {
             start: None,
             end: None,
         };
-        Ok(PostStream::get_posts(
-            source,
-            pagination,
-            SortOrder::default(),
-            StreamSorting::Timeline,
-            maybe_viewer_id,
-            None,
-            None,
-        )
-        .await?
-        .unwrap_or_default())
+        Ok(self
+            .post_stream_store
+            .stream(PostStreamInput {
+                source,
+                pagination,
+                order: SortOrder::default(),
+                sorting: StreamSorting::Timeline,
+                viewer_id: maybe_viewer_id,
+                ..Default::default()
+            })
+            .await?
+            .unwrap_or_default())
     }
 
     /// Fetches today’s active influencers and appends their IDs to both the internal `influencers` list

@@ -13,6 +13,7 @@ use nexus_common::models::follow::{reach::ReachAuthors, FollowStore};
 use nexus_common::models::post::search::{
     PostsByContentSearch, PostsByTagSearch, MAX_REACH_AUTHORS_FT,
 };
+use nexus_common::models::post::PostStreamStore;
 use nexus_common::types::{StreamReach, StreamSorting};
 use opentelemetry::metrics::{Histogram, Meter};
 use opentelemetry::{global, KeyValue};
@@ -35,6 +36,7 @@ pub struct SearchPostsQuery {
 /// The one body behind `search_posts_by_tag_handler_v0` and `search_posts_by_tag_handler_v1`:
 /// the search, with the tag folded as the version folds a label.
 pub async fn search_posts_by_tag<V: ApiVersion>(
+    State(post_stream_store): State<PostStreamStore>,
     Path(tag): Path<V::TagLabel>,
     Query(query): Query<SearchPostsQuery>,
 ) -> Result<Json<Vec<PostsByTagSearch>>> {
@@ -55,20 +57,23 @@ pub async fn search_posts_by_tag<V: ApiVersion>(
     let pagination = query.pagination.to_pagination(query.start, query.end);
 
     if let (Some(user_id), Some(reach)) = (query.user_id, query.reach) {
-        let posts =
-            PostsByTagSearch::get_by_label_with_reach(&tag, sorting, &user_id, reach, pagination)
-                .await?;
+        let posts = post_stream_store
+            .search_by_label_with_reach(&tag, sorting, &user_id, reach, pagination)
+            .await?;
         return Ok(Json(posts));
     }
 
-    match PostsByTagSearch::get_by_label(&tag, sorting, pagination).await? {
+    match post_stream_store
+        .search_by_label(&tag, sorting, pagination)
+        .await?
+    {
         Some(posts_list) => Ok(Json(posts_list)),
         None => Ok(Json(vec![])),
     }
 }
 
 versioned_handlers! {
-    search_posts_by_tag_handler_v0 / search_posts_by_tag_handler_v1 => search_posts_by_tag(path: Path<shapes::TagLabel>, query: Query<SearchPostsQuery>) -> Vec<PostsByTagSearch>;
+    search_posts_by_tag_handler_v0 / search_posts_by_tag_handler_v1 => search_posts_by_tag(post_stream_store: State<PostStreamStore>, path: Path<shapes::TagLabel>, query: Query<SearchPostsQuery>) -> Vec<PostsByTagSearch>;
     #[utoipa::path(
         get,
         path = SEARCH_POSTS_BY_TAG_ROUTE,
@@ -217,6 +222,7 @@ pub struct SearchPostsByContentQuery<V: ApiVersion> {
 /// mapped to the stored name the index holds.
 pub async fn search_posts_by_content<V: ApiVersion>(
     State(follow_store): State<FollowStore>,
+    State(post_stream_store): State<PostStreamStore>,
     Query(query): Query<SearchPostsByContentQuery<V>>,
 ) -> Result<Json<Vec<PostsByContentSearch>>> {
     let skip = query.pagination.skip_value();
@@ -262,13 +268,14 @@ pub async fn search_posts_by_content<V: ApiVersion>(
         }
     };
 
-    let results =
-        PostsByContentSearch::search(query.q.as_str(), author, kind_str, skip, limit).await?;
+    let results = post_stream_store
+        .search_by_content(query.q.as_str(), author, kind_str, skip, limit)
+        .await?;
     Ok(Json(results))
 }
 
 versioned_handlers! {
-    search_posts_by_content_handler_v0 / search_posts_by_content_handler_v1 => search_posts_by_content(follow_store: State<FollowStore>, query: Query<shapes::ContentSearchQuery>) -> Vec<PostsByContentSearch>;
+    search_posts_by_content_handler_v0 / search_posts_by_content_handler_v1 => search_posts_by_content(follow_store: State<FollowStore>, post_stream_store: State<PostStreamStore>, query: Query<shapes::ContentSearchQuery>) -> Vec<PostsByContentSearch>;
     #[utoipa::path(
         get,
         path = SEARCH_POSTS_BY_CONTENT_ROUTE,

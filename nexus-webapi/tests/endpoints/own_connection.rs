@@ -244,3 +244,49 @@ async fn posts_need_no_process_wide_connection() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn post_streams_and_searches_need_no_process_wide_connection() -> Result<()> {
+    let files_dir = TempDir::new()?;
+    let app = app(&files_dir).await?;
+    let (author, post) = TAGGED_POST.split_once('/').expect("an author and a post");
+    for path in [
+        "/stream/posts?source=all".to_string(),
+        format!("/stream/posts?source=all&viewer_id={OBSERVER}"),
+        "/stream/posts?source=all&tags=free,pubky".to_string(),
+        "/stream/posts?source=all&sorting=total_engagement".to_string(),
+        format!("/stream/posts?source=following&observer_id={OBSERVER}"),
+        format!("/stream/posts?source=wot&observer_id={OBSERVER}"),
+        format!("/stream/posts?source=bookmarks&viewer_id={BOOKMARKER}&observer_id={BOOKMARKER}"),
+        format!("/stream/posts?source=author&author_id={author}"),
+        format!("/stream/posts?source=author_replies&author_id={author}"),
+        format!("/stream/posts?source=post_replies&author_id={author}&post_id={post}"),
+        "/stream/posts/keys?source=all".to_string(),
+        "/search/posts/by_tag/free".to_string(),
+        format!("/search/posts/by_tag/free?user_id={OBSERVER}&reach=following"),
+        "/search/posts/by_content?q=api".to_string(),
+        format!("/search/posts/by_content?q=api&user_id={OBSERVER}&reach=following"),
+    ] {
+        let request = Request::get(format!("/v0{path}")).body(Body::empty())?;
+
+        let (status, body) = json_response(app.clone(), request).await?;
+
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn posts_by_ids_need_no_process_wide_connection() -> Result<()> {
+    let files_dir = TempDir::new()?;
+    let post_key = TAGGED_POST.replace('/', ":");
+    let request = Request::post("/v0/stream/posts/by_ids")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "post_ids": [post_key] }).to_string()))?;
+
+    let (status, body) = json_response(app(&files_dir).await?, request).await?;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().map(Vec::len), Some(1), "{body}");
+    Ok(())
+}

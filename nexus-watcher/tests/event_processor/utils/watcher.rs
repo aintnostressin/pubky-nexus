@@ -3,12 +3,13 @@ use anyhow::{anyhow, Error, Result};
 use base32::{encode, Alphabet};
 use chrono::Utc;
 use nexus_common::db::get_neo4j_graph;
-use nexus_common::db::{PubkyConnector, RedisOps};
+use nexus_common::db::PubkyConnector;
 use nexus_common::models::file::{FileDetails, FileStore};
 use nexus_common::models::homeserver::Homeserver;
-use nexus_common::models::post::PostStream;
 use nexus_common::models::user::USER_SOCIAL_GRAPH_KEY_PARTS;
-use nexus_common::utils::test_utils::default_ingestor_tests;
+use nexus_common::utils::test_utils::{
+    default_ingestor_tests, put_in_sorted_set, remove_from_sorted_set,
+};
 use nexus_common::WatcherConfig;
 use nexus_common::{StackConfig, StackManager};
 use nexus_watcher::errors::EventProcessorError;
@@ -661,15 +662,13 @@ impl HomeserverPathForPubkyId for PubkyAppFollow {
 /// Puts `user_id` in the trust ranking, below every fixture user, so the
 /// fixture's positions are untouched.
 pub async fn rank_user(user_id: &str) -> Result<()> {
-    PostStream::put_index_sorted_set(&USER_SOCIAL_GRAPH_KEY_PARTS, &[(1e9, user_id)], None, None)
-        .await?;
+    put_in_sorted_set(&USER_SOCIAL_GRAPH_KEY_PARTS, &[(1e9, user_id)]).await?;
     Ok(())
 }
 
 /// Takes `user_id` out of the trust ranking: their posts no longer reach the
 /// sorted sets every viewer shares.
 pub async fn unrank_user(user_id: &str) -> Result<()> {
-    PostStream::remove_from_index_sorted_set(None, &USER_SOCIAL_GRAPH_KEY_PARTS, &[user_id])
-        .await?;
+    remove_from_sorted_set(&USER_SOCIAL_GRAPH_KEY_PARTS, user_id).await?;
     Ok(())
 }

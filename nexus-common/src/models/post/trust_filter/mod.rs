@@ -14,7 +14,6 @@ pub(crate) use reconcile::{reconcile, AuthorPost};
 
 use redis::AsyncCommands;
 
-use crate::db::get_redis_conn;
 use crate::db::kv::{sorted_key, Cache, RedisResult, ScoreAction};
 use scripts::{add_call, gate_call, INCR};
 
@@ -39,8 +38,8 @@ const BATCH: usize = 500;
 /// same step, before the gate hides anything. Switching off opens the gate at
 /// once, so nothing written while [`reconcile()`] shows the hidden authors
 /// again is held back.
-pub(crate) async fn switch(on: bool) -> RedisResult<()> {
-    let mut conn = get_redis_conn().await?;
+pub(crate) async fn switch(cache: &dyn Cache, on: bool) -> RedisResult<()> {
+    let mut conn = cache.connection().await?;
     let _: () = match on {
         true => conn.mset(&[(FILTERED_KEY, 1), (ON_KEY, 1)]).await?,
         false => conn.del(ON_KEY).await?,
@@ -50,8 +49,8 @@ pub(crate) async fn switch(on: bool) -> RedisResult<()> {
 
 /// Whether the shared sets may hide posts: the filter is on, or switching it
 /// off hasn't finished.
-pub(crate) async fn may_hide_posts() -> RedisResult<bool> {
-    let mut conn = get_redis_conn().await?;
+pub(crate) async fn may_hide_posts(cache: &dyn Cache) -> RedisResult<bool> {
+    let mut conn = cache.connection().await?;
     Ok(conn.exists(FILTERED_KEY).await?)
 }
 
@@ -61,8 +60,8 @@ fn applied_key() -> String {
 
 /// Whether the filter is on and a ranking has been applied to the shared sets,
 /// which is when Cypher-served streams hide the same authors.
-pub(crate) async fn is_ranking_applied() -> RedisResult<bool> {
-    let mut conn = get_redis_conn().await?;
+pub(crate) async fn is_ranking_applied(cache: &dyn Cache) -> RedisResult<bool> {
+    let mut conn = cache.connection().await?;
     let present: usize = conn.exists(&[ON_KEY.to_string(), applied_key()]).await?;
     Ok(present == 2)
 }

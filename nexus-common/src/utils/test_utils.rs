@@ -53,6 +53,12 @@ pub async fn sorted_set_score(key_parts: &[&str], member: &str) -> RedisResult<O
     sorted_sets::check_member(&*get_redis_cache()?, SORTED_PREFIX, &key, member).await
 }
 
+/// Adds `items` to the sorted set at `key_parts`, through the process-wide connection.
+pub async fn put_in_sorted_set(key_parts: &[&str], items: &[(f64, &str)]) -> RedisResult<()> {
+    let key = key_parts.join(":");
+    sorted_sets::put(&*get_redis_cache()?, SORTED_PREFIX, &key, items, None).await
+}
+
 /// Makes the sorted set at `key_parts` hold `items` and nothing else, through the process-wide
 /// connection. No items delete it.
 pub async fn replace_sorted_set(key_parts: &[&str], items: &[(f64, &str)]) -> RedisResult<()> {

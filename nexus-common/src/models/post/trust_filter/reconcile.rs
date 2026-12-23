@@ -8,10 +8,9 @@ use redis::{AsyncCommands, Script, ScriptInvocation};
 
 use super::scripts::{add_call, remove_call, ADD, REMOVE};
 use super::{applied_key, sorted_key, APPLIED_KEY_PARTS, BATCH, FILTERED_KEY, ON_KEY, SHOWING_KEY};
+use crate::db::kv::sorted_sets::{self, SORTED_PREFIX};
 use crate::db::kv::{RedisError, RedisResult};
-use crate::db::{
-    fetch_all_rows_from_graph, fetch_key_from_graph, get_redis_conn, queries, GraphResult, RedisOps,
-};
+use crate::db::{queries, Cache, Graph, GraphResult};
 use crate::models::error::ModelResult;
 use crate::models::post::search::PostsByTagSearch;
 use crate::models::post::PostStream;
@@ -26,18 +25,22 @@ const POSTS_PAGE: usize = 1_000;
 /// overlapping runs converge. A post shown back is written at the score read
 /// from the graph, so an engagement landing between that read and the write is
 /// lost until the post's next full reindex.
-pub(crate) async fn reconcile() -> ModelResult<()> {
-    let mut conn = get_redis_conn().await?;
+pub(crate) async fn reconcile(graph: &dyn Graph, cache: &dyn Cache) -> ModelResult<()> {
+    let mut conn = cache.connection().await?;
     let on: bool = conn.exists(ON_KEY).await.map_err(RedisError::from)?;
     match on {
-        true => apply_ranking(&mut conn).await,
-        false => show_all(&mut conn).await,
+        true => apply_ranking(graph, cache, &mut conn).await,
+        false => show_all(graph, cache, &mut conn).await,
     }
 }
 
 /// Moves the posts of the authors whose rank changed out or back, then records
 /// the ranking as applied.
-async fn apply_ranking(conn: &mut Connection) -> ModelResult<()> {
+async fn apply_ranking(
+    graph: &dyn Graph,
+    cache: &dyn Cache,
+    conn: &mut Connection,
+) -> ModelResult<()> {
     // Set first, so a run cut short still records that posts may be hidden.
     let _: () = conn.set(FILTERED_KEY, 1).await.map_err(RedisError::from)?;
     let ranking = members(conn, &SocialGraphStatus::ranking_key()).await?;
@@ -48,12 +51,12 @@ async fn apply_ranking(conn: &mut Connection) -> ModelResult<()> {
         return Ok(());
     }
     let (hide, show) = match (showing, &ranking) {
-        (true, Some(ranking)) => changes_after_showing(applied.as_ref(), ranking).await?,
-        _ => rank_changes(applied.as_ref(), ranking.as_ref()).await?,
+        (true, Some(ranking)) => changes_after_showing(graph, applied.as_ref(), ranking).await?,
+        _ => rank_changes(graph, applied.as_ref(), ranking.as_ref()).await?,
     };
-    write_authors(conn, &hide, &show).await?;
+    write_authors(graph, conn, &hide, &show).await?;
     // Last, so a run that fails keeps the old copy and the next one redoes the diff.
-    record_applied(ranking.as_ref()).await?;
+    record_applied(cache, ranking.as_ref()).await?;
     let _: () = conn.del(SHOWING_KEY).await.map_err(RedisError::from)?;
     tracing::info!("Rank change applied to the shared post sets");
     Ok(())
@@ -63,13 +66,14 @@ async fn apply_ranking(conn: &mut Connection) -> ModelResult<()> {
 /// short. It may have shown anyone, so every author outside `ranking` goes, and
 /// those it admits beyond the `applied` copy come back.
 async fn changes_after_showing(
+    graph: &dyn Graph,
     applied: Option<&BTreeSet<String>>,
     ranking: &BTreeSet<String>,
 ) -> ModelResult<(Vec<String>, Vec<String>)> {
     let show = applied.map_or_else(Vec::new, |applied| {
         ranking.difference(applied).cloned().collect()
     });
-    Ok((authors_outside(ranking).await?, show))
+    Ok((authors_outside(graph, ranking).await?, show))
 }
 
 /// With the filter off, writes back every author the shared sets may still
@@ -78,7 +82,7 @@ async fn changes_after_showing(
 /// as a first application cut short leaves none. Nothing is done when neither
 /// a copy nor the filtered record exists: the sets were never filtered. Then
 /// drops the copy and the record, so later runs return at once.
-async fn show_all(conn: &mut Connection) -> ModelResult<()> {
+async fn show_all(graph: &dyn Graph, cache: &dyn Cache, conn: &mut Connection) -> ModelResult<()> {
     let filtered: bool = conn.exists(FILTERED_KEY).await.map_err(RedisError::from)?;
     let applied = members(conn, &applied_key()).await?;
     if !filtered && applied.is_none() {
@@ -94,11 +98,11 @@ async fn show_all(conn: &mut Connection) -> ModelResult<()> {
         (applied, ranking) => applied.or(ranking),
     };
     let show = match admitted {
-        Some(admitted) => authors_outside(&admitted).await?,
+        Some(admitted) => authors_outside(graph, &admitted).await?,
         None => Vec::new(),
     };
-    write_authors(conn, &[], &show).await?;
-    record_applied(None).await?;
+    write_authors(graph, conn, &[], &show).await?;
+    record_applied(cache, None).await?;
     // Last, so a run that fails is redone by the next one.
     let _: () = conn
         .del(&[FILTERED_KEY, SHOWING_KEY])
@@ -110,7 +114,12 @@ async fn show_all(conn: &mut Connection) -> ModelResult<()> {
 
 /// Takes the `hide` authors' entries out of the shared sets, then writes the
 /// `show` authors' entries back.
-async fn write_authors(conn: &mut Connection, hide: &[String], show: &[String]) -> ModelResult<()> {
+async fn write_authors(
+    graph: &dyn Graph,
+    conn: &mut Connection,
+    hide: &[String],
+    show: &[String],
+) -> ModelResult<()> {
     tracing::info!(
         hide = hide.len(),
         show = show.len(),
@@ -119,7 +128,7 @@ async fn write_authors(conn: &mut Connection, hide: &[String], show: &[String]) 
     let hides = hide.iter().map(|author| (author, Write::Hide));
     let shows = show.iter().map(|author| (author, Write::Show));
     for (author, write) in hides.chain(shows) {
-        write_pages(conn, author, write, POSTS_PAGE)
+        write_pages(graph, conn, author, write, POSTS_PAGE)
             .await
             .inspect_err(|error| {
                 tracing::error!(author, ?write, %error, "Failed to update an author's shared post entries")
@@ -131,31 +140,39 @@ async fn write_authors(conn: &mut Connection, hide: &[String], show: &[String]) 
 /// The authors to hide and to show when the shared sets go from the `applied`
 /// ranking to `ranking`. No ranking takes every author.
 async fn rank_changes(
+    graph: &dyn Graph,
     applied: Option<&BTreeSet<String>>,
     ranking: Option<&BTreeSet<String>>,
 ) -> ModelResult<(Vec<String>, Vec<String>)> {
     Ok(match (applied, ranking) {
         (None, None) => (Vec::new(), Vec::new()),
         // The first ranking: until now the sets took everyone.
-        (None, Some(ranking)) => (authors_outside(ranking).await?, Vec::new()),
+        (None, Some(ranking)) => (authors_outside(graph, ranking).await?, Vec::new()),
         (Some(applied), Some(ranking)) => (
             applied.difference(ranking).cloned().collect(),
             ranking.difference(applied).cloned().collect(),
         ),
         // The ranking is gone: the sets take everyone again.
-        (Some(applied), None) => (Vec::new(), authors_outside(applied).await?),
+        (Some(applied), None) => (Vec::new(), authors_outside(graph, applied).await?),
     })
 }
 
 /// Records `ranking` as the one the shared sets reflect. `None` deletes the
 /// copy, so nothing reads as filtered.
-async fn record_applied(ranking: Option<&BTreeSet<String>>) -> RedisResult<()> {
+async fn record_applied(cache: &dyn Cache, ranking: Option<&BTreeSet<String>>) -> RedisResult<()> {
     let applied: Vec<(f64, &str)> = ranking
         .into_iter()
         .flatten()
         .map(|id| (0.0, id.as_str()))
         .collect();
-    PostStream::replace_index_sorted_set(&APPLIED_KEY_PARTS, &applied, None, None).await
+    sorted_sets::replace(
+        cache,
+        SORTED_PREFIX,
+        &APPLIED_KEY_PARTS.join(":"),
+        &applied,
+        None,
+    )
+    .await
 }
 
 /// The members of the sorted set `key`, or `None` when it doesn't exist.
@@ -165,9 +182,10 @@ async fn members(conn: &mut Connection, key: &str) -> RedisResult<Option<BTreeSe
 }
 
 /// Every user who wrote a post, ids in `set` aside.
-async fn authors_outside(set: &BTreeSet<String>) -> ModelResult<Vec<String>> {
+async fn authors_outside(graph: &dyn Graph, set: &BTreeSet<String>) -> ModelResult<Vec<String>> {
     let query = queries::get::post_author_ids();
-    let mut authors: Vec<String> = fetch_key_from_graph(query, "user_ids")
+    let mut authors: Vec<String> = graph
+        .fetch_key(query, "user_ids")
         .await?
         .unwrap_or_default();
     authors.retain(|author| !set.contains(author));
@@ -206,6 +224,7 @@ impl Write {
 /// Applies `write` to `author`'s entries `page_size` posts at a time, oldest
 /// first, so a prolific author needs no single huge query or pipeline.
 pub(super) async fn write_pages(
+    graph: &dyn Graph,
     conn: &mut Connection,
     author: &str,
     write: Write,
@@ -213,7 +232,7 @@ pub(super) async fn write_pages(
 ) -> ModelResult<()> {
     let mut after = Some((i64::MIN, String::new()));
     while let Some(cursor) = after {
-        let page = read_page(author, &cursor, page_size).await?;
+        let page = read_page(graph, author, &cursor, page_size).await?;
         write_entries(conn, write, &shared_entries(&page)).await?;
         after = next_page(&page, page_size);
     }
@@ -222,12 +241,13 @@ pub(super) async fn write_pages(
 
 /// Up to `page_size` of `author`'s posts after the `after` cursor.
 async fn read_page(
+    graph: &dyn Graph,
     author: &str,
     after: &(i64, String),
     page_size: usize,
 ) -> ModelResult<Vec<AuthorPost>> {
     let query = queries::get::author_post_entries(author, (after.0, &after.1), page_size);
-    let rows = fetch_all_rows_from_graph(query).await?;
+    let rows = graph.fetch_all_rows(query).await?;
     Ok(rows
         .iter()
         .map(AuthorPost::from_row)

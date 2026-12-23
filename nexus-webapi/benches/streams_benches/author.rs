@@ -1,10 +1,7 @@
 use crate::{run_setup, streams_benches::LIMIT_20};
 use criterion::Criterion;
-use nexus_common::{
-    db::kv::SortOrder,
-    models::post::{PostStream, StreamSource},
-    types::StreamSorting,
-};
+use nexus_common::models::post::{PostStreamInput, PostStreamStore};
+use nexus_common::{db::kv::SortOrder, models::post::StreamSource, types::StreamSorting};
 use tokio::runtime::Runtime;
 
 const AUTHOR_ID: &str = "pxnu33x7jtpx9ar1ytsi4yxbp6a5o36gwhffs8zoxmbuptici1jy";
@@ -19,6 +16,7 @@ pub fn bench_stream_author_timeline(c: &mut Criterion) {
 
     let rt = Runtime::new().unwrap();
 
+    let post_stream_store = PostStreamStore::process_wide().unwrap();
     c.bench_function("stream_posts_author", |b| {
         b.to_async(&rt).iter(|| async {
             // Define all the arguments of the post stream
@@ -27,17 +25,16 @@ pub fn bench_stream_author_timeline(c: &mut Criterion) {
             };
 
             // Run the benchmark
-            let post_stream = PostStream::get_posts(
-                source,
-                LIMIT_20,
-                SortOrder::Descending,
-                StreamSorting::Timeline,
-                None,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
+            let post_stream = post_stream_store
+                .stream(PostStreamInput {
+                    source,
+                    pagination: LIMIT_20,
+                    order: SortOrder::Descending,
+                    sorting: StreamSorting::Timeline,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
             std::hint::black_box(post_stream);
         });
     });
@@ -52,6 +49,7 @@ pub fn bench_stream_author_total_engagement(c: &mut Criterion) {
 
     let rt = Runtime::new().unwrap();
 
+    let post_stream_store = PostStreamStore::process_wide().unwrap();
     c.bench_function("stream_posts_author_total_engagement", |b| {
         b.to_async(&rt).iter(|| async {
             // Define all the arguments of the post stream
@@ -60,17 +58,16 @@ pub fn bench_stream_author_total_engagement(c: &mut Criterion) {
             };
 
             // Run the benchmark
-            let post_stream = PostStream::get_posts(
-                source,
-                LIMIT_20,
-                SortOrder::Descending,
-                StreamSorting::TotalEngagement,
-                None,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
+            let post_stream = post_stream_store
+                .stream(PostStreamInput {
+                    source,
+                    pagination: LIMIT_20,
+                    order: SortOrder::Descending,
+                    sorting: StreamSorting::TotalEngagement,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
             std::hint::black_box(post_stream);
         });
     });
@@ -85,6 +82,7 @@ pub fn bench_stream_author_replies_timeline(c: &mut Criterion) {
 
     let rt = Runtime::new().unwrap();
 
+    let post_stream_store = PostStreamStore::process_wide().unwrap();
     c.bench_function("stream_posts_author_replies", |b| {
         b.to_async(&rt).iter(|| async {
             // Define all the arguments of the post stream
@@ -93,17 +91,16 @@ pub fn bench_stream_author_replies_timeline(c: &mut Criterion) {
             };
 
             // Run the benchmark
-            let post_stream = PostStream::get_posts(
-                source,
-                LIMIT_20,
-                SortOrder::Descending,
-                StreamSorting::Timeline,
-                None,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
+            let post_stream = post_stream_store
+                .stream(PostStreamInput {
+                    source,
+                    pagination: LIMIT_20,
+                    order: SortOrder::Descending,
+                    sorting: StreamSorting::Timeline,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
             std::hint::black_box(post_stream);
         });
     });

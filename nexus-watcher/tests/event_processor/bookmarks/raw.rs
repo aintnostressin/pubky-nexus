@@ -5,7 +5,8 @@ use crate::event_processor::{
 };
 use anyhow::Result;
 use nexus_common::models::event::EventLine;
-use nexus_common::models::post::{PostStore, PostStream};
+use nexus_common::models::post::{PostStore, PostStreamStore};
+use nexus_common::types::Pagination;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{
     post_uri_builder, traits::HashId, PubkyAppBookmark, PubkyAppPost, PubkyAppUser,
@@ -65,16 +66,15 @@ async fn test_homeserver_bookmark() -> Result<()> {
     let (_, events_in_redis_after) = EventLine::get_from_index(None, usize::MAX).await.unwrap();
     assert!(events_in_redis_after > events_in_redis_before);
 
-    let result_bookmarks = PostStream::get_bookmarked_posts(
-        &user_id,
-        nexus_common::db::kv::SortOrder::Descending,
-        None,
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    let post_stream_store = PostStreamStore::process_wide()?;
+    let result_bookmarks = post_stream_store
+        .bookmarked_posts(
+            &user_id,
+            nexus_common::db::kv::SortOrder::Descending,
+            Pagination::default(),
+        )
+        .await
+        .unwrap();
 
     assert_eq!(result_bookmarks.post_keys.len(), 1);
     assert_eq!(
@@ -173,15 +173,14 @@ async fn test_bookmark_put_again_keeps_indexed_at_and_order() -> Result<()> {
         .expect("The bookmark has to be indexed");
     assert_eq!(bookmark_in_index.indexed_at, first_indexed_at);
 
-    let bookmarks = PostStream::get_bookmarked_posts(
-        &user_id,
-        nexus_common::db::kv::SortOrder::Descending,
-        None,
-        None,
-        None,
-        None,
-    )
-    .await?;
+    let post_stream_store = PostStreamStore::process_wide()?;
+    let bookmarks = post_stream_store
+        .bookmarked_posts(
+            &user_id,
+            nexus_common::db::kv::SortOrder::Descending,
+            Pagination::default(),
+        )
+        .await?;
     assert_eq!(
         bookmarks.post_keys,
         vec![

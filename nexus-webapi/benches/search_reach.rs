@@ -14,12 +14,10 @@
 //! Run with `cargo bench -p nexus-webapi --bench search_reach`.
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
+use nexus_common::models::post::PostStreamStore;
 use nexus_common::{
     db::kv::AuthorFilter,
-    models::{
-        follow::FollowStore,
-        post::search::{PostsByContentSearch, MAX_REACH_AUTHORS_FT},
-    },
+    models::{follow::FollowStore, post::search::MAX_REACH_AUTHORS_FT},
     types::{StreamReach, WotDepth},
 };
 use nexus_webapi::routes::v0::user::reach_set::REACH_SET_MAX_USERS;
@@ -200,12 +198,14 @@ fn bench_ft_author_set(c: &mut Criterion) {
     let largest = AUTHOR_SET_SIZES.into_iter().max().unwrap_or_default();
     let authors = rt.block_on(author_set(&follows, &observer, largest));
 
+    let post_stream_store = PostStreamStore::process_wide().unwrap();
     for term in terms() {
         let term = term.as_str();
         let mut group = c.benchmark_group(format!("search_reach/ft/{term}"));
         group.bench_function("unscoped", |b| {
             b.to_async(&rt).iter(|| async {
-                let r = PostsByContentSearch::search(term, None, None, 0, PAGE)
+                let r = post_stream_store
+                    .search_by_content(term, None, None, 0, PAGE)
                     .await
                     .unwrap();
                 std::hint::black_box(r);
@@ -213,15 +213,10 @@ fn bench_ft_author_set(c: &mut Criterion) {
         });
         group.bench_function("one_author", |b| {
             b.to_async(&rt).iter(|| async {
-                let r = PostsByContentSearch::search(
-                    term,
-                    Some(AuthorFilter::One(&authors[0])),
-                    None,
-                    0,
-                    PAGE,
-                )
-                .await
-                .unwrap();
+                let r = post_stream_store
+                    .search_by_content(term, Some(AuthorFilter::One(&authors[0])), None, 0, PAGE)
+                    .await
+                    .unwrap();
                 std::hint::black_box(r);
             });
         });
@@ -229,15 +224,10 @@ fn bench_ft_author_set(c: &mut Criterion) {
             let ids = &authors[..size];
             group.bench_function(BenchmarkId::new("authors", size), |b| {
                 b.to_async(&rt).iter(|| async {
-                    let r = PostsByContentSearch::search(
-                        term,
-                        Some(AuthorFilter::AnyOf(ids)),
-                        None,
-                        0,
-                        PAGE,
-                    )
-                    .await
-                    .unwrap();
+                    let r = post_stream_store
+                        .search_by_content(term, Some(AuthorFilter::AnyOf(ids)), None, 0, PAGE)
+                        .await
+                        .unwrap();
                     std::hint::black_box(r);
                 });
             });
@@ -253,6 +243,7 @@ fn bench_end_to_end(c: &mut Criterion) {
     let follows = FollowStore::process_wide().unwrap();
     let observers = observers();
 
+    let post_stream_store = PostStreamStore::process_wide().unwrap();
     for term in terms() {
         let term = term.as_str();
         let mut group = c.benchmark_group(format!("search_reach/end_to_end/{term}"));
@@ -265,15 +256,10 @@ fn bench_end_to_end(c: &mut Criterion) {
                             .await
                             .unwrap()
                             .author_ids;
-                        let r = PostsByContentSearch::search(
-                            term,
-                            Some(AuthorFilter::AnyOf(&ids)),
-                            None,
-                            0,
-                            PAGE,
-                        )
-                        .await
-                        .unwrap();
+                        let r = post_stream_store
+                            .search_by_content(term, Some(AuthorFilter::AnyOf(&ids)), None, 0, PAGE)
+                            .await
+                            .unwrap();
                         std::hint::black_box(r);
                     });
                 });

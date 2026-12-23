@@ -2,7 +2,7 @@ use crate::run_setup;
 use crate::streams_benches::LIMIT_20;
 use criterion::Criterion;
 use nexus_common::db::kv::SortOrder;
-use nexus_common::models::post::{PostStream, StreamSource};
+use nexus_common::models::post::{PostStreamInput, PostStreamStore, StreamSource};
 use nexus_common::types::{DomainTrust, StreamSorting, WotDepth};
 use tokio::runtime::Runtime;
 
@@ -48,19 +48,20 @@ fn run_tag_stream(
     let rt = Runtime::new().unwrap();
     let tags: Vec<String> = tags.into_iter().map(String::from).collect();
 
+    let post_stream_store = PostStreamStore::process_wide().unwrap();
     c.bench_function(label, |b| {
         b.to_async(&rt).iter(|| async {
-            let post_stream = PostStream::get_posts(
-                source.clone(),
-                LIMIT_20,
-                SortOrder::Descending,
-                sorting.clone(),
-                None,
-                Some(tags.clone()),
-                None,
-            )
-            .await
-            .unwrap();
+            let post_stream = post_stream_store
+                .stream(PostStreamInput {
+                    source: source.clone(),
+                    pagination: LIMIT_20,
+                    order: SortOrder::Descending,
+                    sorting: sorting.clone(),
+                    tags: Some(tags.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
             std::hint::black_box(post_stream);
         });
     });

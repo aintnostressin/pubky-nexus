@@ -6,7 +6,7 @@ use axum::extract::FromRef;
 use nexus_common::db::{Cache, Graph};
 use nexus_common::models::file::FileStore;
 use nexus_common::models::follow::FollowStore;
-use nexus_common::models::post::PostStore;
+use nexus_common::models::post::{PostStore, PostStreamStore};
 use nexus_common::models::tag::TagStore;
 use nexus_common::models::user::{UserIngestor, UserStore, UserStreamStore};
 use nexus_common::services::BootstrapService;
@@ -24,6 +24,8 @@ pub trait WebApiContext: Send + Sync {
     fn follow_store(&self) -> &FollowStore;
 
     fn post_store(&self) -> &PostStore;
+
+    fn post_stream_store(&self) -> &PostStreamStore;
 
     fn tag_store(&self) -> &TagStore;
 
@@ -54,6 +56,7 @@ struct ApiDependencies {
     file_store: FileStore,
     follow_store: FollowStore,
     post_store: PostStore,
+    post_stream_store: PostStreamStore,
     tag_store: TagStore,
     user_store: UserStore,
     user_stream_store: UserStreamStore,
@@ -75,6 +78,10 @@ impl WebApiContext for ApiDependencies {
 
     fn post_store(&self) -> &PostStore {
         &self.post_store
+    }
+
+    fn post_stream_store(&self) -> &PostStreamStore {
+        &self.post_stream_store
     }
 
     fn tag_store(&self) -> &TagStore {
@@ -127,12 +134,14 @@ impl AppState {
         subprocess: MediaSubprocess,
     ) -> Self {
         let file_store = FileStore::new(graph.clone());
+        let post_stream_store = PostStreamStore::new(graph.clone(), cache.clone());
         let tag_store = TagStore::new(graph.clone(), cache.clone());
         let user_store = UserStore::new(graph.clone(), cache.clone());
         let user_stream_store = UserStreamStore::new(graph.clone(), cache.clone());
         Self::from_context(Arc::new(ApiDependencies {
             bootstrap_service: BootstrapService::new(
                 file_store.clone(),
+                post_stream_store.clone(),
                 tag_store.clone(),
                 user_store.clone(),
                 user_stream_store.clone(),
@@ -140,6 +149,7 @@ impl AppState {
             file_store,
             follow_store: FollowStore::new(graph.clone(), cache.clone()),
             post_store: PostStore::new(graph, cache),
+            post_stream_store,
             tag_store,
             user_store,
             user_stream_store,
@@ -186,6 +196,12 @@ impl FromRef<AppState> for FollowStore {
 impl FromRef<AppState> for PostStore {
     fn from_ref(state: &AppState) -> Self {
         state.post_store().clone()
+    }
+}
+
+impl FromRef<AppState> for PostStreamStore {
+    fn from_ref(state: &AppState) -> Self {
+        state.post_stream_store().clone()
     }
 }
 

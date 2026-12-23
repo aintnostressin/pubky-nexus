@@ -100,6 +100,19 @@ impl UserStore {
 
         Ok(())
     }
+
+    /// Rebuilds the ranking, then brings the sorted sets every viewer shares in
+    /// line with it, so their streams hide the authors outside it.
+    pub async fn publish_social_graph(&self) -> ModelResult<()> {
+        // First apply the ranking the gate has been filtering writes with, so no
+        // rank change is skipped. That includes one never applied at all: a first
+        // reconcile that failed leaves it live with no copy, and diffing the new
+        // ranking against no copy only hides, so authors the old one kept out and
+        // the new one admits would stay hidden. A no-op when the copy matches.
+        trust_filter::reconcile(&*self.graph, &*self.cache).await?;
+        self.reindex_social_graph().await?;
+        trust_filter::reconcile(&*self.graph, &*self.cache).await
+    }
 }
 
 impl SocialGraphStatus {
@@ -130,19 +143,6 @@ impl SocialGraphStatus {
     /// The ranking's full Redis key, for scripts that read it.
     pub(crate) fn ranking_key() -> String {
         sorted_key(&USER_SOCIAL_GRAPH_KEY_PARTS)
-    }
-
-    /// Rebuilds the ranking, then brings the sorted sets every viewer shares in
-    /// line with it, so their streams hide the authors outside it.
-    pub async fn publish() -> ModelResult<()> {
-        // First apply the ranking the gate has been filtering writes with, so no
-        // rank change is skipped. That includes one never applied at all: a first
-        // reconcile that failed leaves it live with no copy, and diffing the new
-        // ranking against no copy only hides, so authors the old one kept out and
-        // the new one admits would stay hidden. A no-op when the copy matches.
-        trust_filter::reconcile().await?;
-        UserStore::process_wide()?.reindex_social_graph().await?;
-        trust_filter::reconcile().await
     }
 
     /// Turns the ordered ids into the sorted-set payload.

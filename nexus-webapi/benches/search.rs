@@ -1,7 +1,7 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
+use nexus_common::models::post::PostStreamStore;
 use nexus_common::{
     models::{
-        post::search::{PostsByContentSearch, PostsByTagSearch},
         tag::{search::PrefixFold, TagStore},
         user::UserStore,
     },
@@ -76,6 +76,7 @@ fn bench_post_tag_search_by_timeline(c: &mut Criterion) {
     let label = "free";
     let rt = Runtime::new().unwrap();
 
+    let post_stream_store = PostStreamStore::process_wide().unwrap();
     c.bench_with_input(
         BenchmarkId::new("post_tag_search_by_timeline", label),
         &label,
@@ -87,7 +88,8 @@ fn bench_post_tag_search_by_timeline(c: &mut Criterion) {
                     start: None,
                     end: None,
                 };
-                let result = PostsByTagSearch::get_by_label(label, None, pagination)
+                let result = post_stream_store
+                    .search_by_label(label, None, pagination)
                     .await
                     .unwrap();
                 std::hint::black_box(result);
@@ -114,13 +116,15 @@ fn bench_post_content_search(c: &mut Criterion) {
         ("free", "free"),                 // no match, empty-result path
     ];
 
+    let post_stream_store = PostStreamStore::process_wide().unwrap();
     for (id, query) in queries {
         c.bench_with_input(
             BenchmarkId::new("post_content_search", id),
             query,
             |b, &query| {
                 b.to_async(&rt).iter(|| async {
-                    let result = PostsByContentSearch::search(query, None, None, 0, 20)
+                    let result = post_stream_store
+                        .search_by_content(query, None, None, 0, 20)
                         .await
                         .unwrap();
                     std::hint::black_box(result);

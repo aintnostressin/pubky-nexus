@@ -4,11 +4,12 @@ use super::trust_filter::{self, AuthorPost};
 use super::{
     collection_item_keys, Bookmark, PostCounts, PostDetails, PostKind, PostStore, PostView,
 };
-use crate::db::kv::{RedisResult, ScoreAction, SortOrder};
+use crate::db::kv::sorted_sets::{self, SORTED_PREFIX};
+use crate::db::kv::{ScoreAction, SortOrder};
 use crate::db::queries::get::TrustRule;
-use crate::db::{get_neo4j_graph, queries, GraphError, GraphResult, RedisOps};
+use crate::db::{get_neo4j_graph, get_redis_cache, queries, Cache, Graph, GraphError, GraphResult};
 use crate::models::error::{ModelError, ModelResult};
-use crate::models::{follow::FollowStore, post::search::PostsByTagSearch};
+use crate::models::follow::FollowStore;
 use crate::types::{DomainTrust, Pagination, StreamReach, StreamSorting, WotDepth};
 use futures::stream::{self, StreamExt};
 use futures::TryStreamExt;
@@ -201,101 +202,120 @@ impl PostKeyStream {
 #[derive(Serialize, Deserialize, ToSchema, Debug, Default)]
 pub struct PostStream(pub Vec<PostView>);
 
-impl RedisOps for PostStream {}
+/// Which posts a stream reads, and which page of them.
+#[derive(Debug, Default)]
+pub struct PostStreamInput<'a> {
+    pub source: StreamSource,
+    pub pagination: Pagination,
+    pub order: SortOrder,
+    pub sorting: StreamSorting,
+    pub viewer_id: Option<&'a str>,
+    pub tags: Option<Vec<String>>,
+    pub kind: Option<KindFilter>,
+}
 
 impl PostStream {
     pub fn extend(&mut self, post_stream: PostStream) {
         self.0.extend(post_stream.0);
     }
-    pub async fn get_posts(
-        source: StreamSource,
-        pagination: Pagination,
-        order: SortOrder,
-        sorting: StreamSorting,
-        viewer_id: Option<&str>,
-        tags: Option<Vec<String>>,
-        kind: Option<KindFilter>,
-    ) -> ModelResult<Option<Self>> {
-        let post_key_stream =
-            Self::collect_post_keys(source, pagination, order, sorting, viewer_id, tags, kind)
-                .await?;
 
-        if post_key_stream.is_empty() {
-            return Ok(None);
+    /// The shared sets `post` belongs in, as joined key parts and score, as a full
+    /// reindex places it. Only a root post has any.
+    pub(crate) fn shared_set_entries(post: &AuthorPost) -> Vec<(String, f64)> {
+        if post.is_reply {
+            return Vec::new();
         }
+        vec![
+            (POST_TIMELINE_KEY_PARTS.join(":"), post.indexed_at as f64),
+            (
+                POST_TOTAL_ENGAGEMENT_KEY_PARTS.join(":"),
+                post.engagement as f64,
+            ),
+        ]
+    }
+}
 
-        Self::from_listed_post_ids(viewer_id, &post_key_stream.post_keys).await
+/// Pages through the lists a [`PostStore`] keeps the posts in, or through a graph query where no
+/// list holds the answer, and searches the posts by label and by content.
+///
+/// It writes nothing. The posts it returns whole come from a [`PostStore`], and who an observer's
+/// reach holds from a [`FollowStore`], both over the same connections.
+#[derive(Clone)]
+pub struct PostStreamStore {
+    pub(super) graph: Arc<dyn Graph>,
+    pub(super) cache: Arc<dyn Cache>,
+    post_store: PostStore,
+    follow_store: FollowStore,
+}
+
+impl PostStreamStore {
+    pub fn new(graph: Arc<dyn Graph>, cache: Arc<dyn Cache>) -> Self {
+        Self {
+            post_store: PostStore::new(graph.clone(), cache.clone()),
+            follow_store: FollowStore::new(graph.clone(), cache.clone()),
+            graph,
+            cache,
+        }
     }
 
-    pub async fn get_post_keys(
-        source: StreamSource,
-        pagination: Pagination,
-        order: SortOrder,
-        sorting: StreamSorting,
-        viewer_id: Option<&str>,
-        tags: Option<Vec<String>>,
-        kind: Option<KindFilter>,
-    ) -> ModelResult<Option<PostKeyStream>> {
-        let post_key_stream =
-            Self::collect_post_keys(source, pagination, order, sorting, viewer_id, tags, kind)
-                .await?;
-
-        if post_key_stream.is_empty() {
-            return Ok(None);
-        }
-
-        Ok(Some(post_key_stream))
+    /// Over the process-wide connections, for the callers that are given no store.
+    pub fn process_wide() -> ModelResult<Self> {
+        Ok(Self::new(get_neo4j_graph()?, get_redis_cache()?))
     }
 
-    async fn collect_post_keys(
-        source: StreamSource,
-        pagination: Pagination,
-        order: SortOrder,
-        sorting: StreamSorting,
-        viewer_id: Option<&str>,
-        tags: Option<Vec<String>>,
-        kind: Option<KindFilter>,
-    ) -> ModelResult<PostKeyStream> {
+    /// The page of posts `input` asks for; `None` when it is empty.
+    pub async fn stream(&self, input: PostStreamInput<'_>) -> ModelResult<Option<PostStream>> {
+        let viewer_id = input.viewer_id;
+        match self.keys(input).await? {
+            Some(stream) => Ok(Some(self.by_keys(viewer_id, &stream.post_keys).await?)),
+            None => Ok(None),
+        }
+    }
+
+    /// As [`Self::stream`], the keys of the posts only.
+    pub async fn keys(&self, input: PostStreamInput<'_>) -> ModelResult<Option<PostKeyStream>> {
+        let stream = self.collect_keys(input).await?;
+        Ok((!stream.is_empty()).then_some(stream))
+    }
+
+    async fn collect_keys(&self, input: PostStreamInput<'_>) -> ModelResult<PostKeyStream> {
         // Collection has its own envelope-driven resolution path (neither
         // sorted-set index nor Cypher).
-        if let StreamSource::Collection { author_id, post_id } = &source {
-            return Self::get_collection_items_post_keys(
-                author_id,
-                post_id,
-                pagination.skip,
-                pagination.limit,
-            )
-            .await;
+        if let StreamSource::Collection { author_id, post_id } = &input.source {
+            let Pagination { skip, limit, .. } = input.pagination;
+            return self.collection_items(author_id, post_id, skip, limit).await;
         }
 
         // WoT sources emit observability metrics (spec v3.1). Capture the source
         // label and depth before `source` is consumed by the query below.
-        let wot = Self::wot_dimensions(&source);
+        let wot = wot_dimensions(&input.source);
         if let Some((source, depth)) = wot {
             super::metrics::record_wot_request(source, depth);
         }
 
         // Decide whether to use index or fallback to graph query
-        let use_index = Self::can_use_index(&sorting, &source, &tags, &kind);
+        let use_index = can_use_index(&input.sorting, &input.source, &input.tags, &input.kind);
         // The trust filter hides an unranked author's posts from everyone, so
         // their own ALL timeline gets them back.
-        let own_posts_viewer = match (&source, &sorting, &tags, viewer_id) {
+        let own_posts_viewer = match (&input.source, &input.sorting, &input.tags, input.viewer_id) {
             (StreamSource::All, StreamSorting::Timeline, None, Some(viewer)) => {
-                trust_filter::may_hide_posts().await?.then_some(viewer)
+                trust_filter::may_hide_posts(&*self.cache)
+                    .await?
+                    .then_some(viewer)
             }
             _ => None,
         };
-        let rule = Self::trust_rule(&source, use_index, own_posts_viewer).await?;
+        let rule = self
+            .trust_rule(&input.source, use_index, own_posts_viewer)
+            .await?;
 
         let started = std::time::Instant::now();
-        let result: ModelResult<PostKeyStream> = match use_index {
-            true => {
-                Self::get_from_index(source, sorting, order, &tags, pagination, own_posts_viewer)
-                    .await
-            }
-            false => Self::get_from_graph(source, sorting, order, &tags, pagination, kind, rule)
+        let result = match use_index {
+            true => self.keys_from_index(input, own_posts_viewer).await,
+            false => self
+                .scored_from_graph(input, rule)
                 .await
-                .map_err(Into::into),
+                .map(PostKeyStream::from_scored_entries),
         };
 
         // Record duration on both success and error paths, so timeouts / DB errors
@@ -312,7 +332,7 @@ impl PostStream {
         result
     }
 
-    /// Serves `source` from the graph for the reach-filtered tag search and
+    /// Serves `input` from the graph for the reach-filtered tag search and
     /// returns every row with its sorting score (timestamp for timeline,
     /// engagement count otherwise), skipping the sorted-set indexes even where
     /// one exists. WoT metrics are recorded under the `search_*` sources, so
@@ -321,24 +341,18 @@ impl PostStream {
     /// # Errors
     /// Returns [`ModelError::GraphOperationFailed`] on graph failures, including
     /// `GraphError::QueryTimeout` when the query exceeds its budget.
-    pub(crate) async fn get_scored_post_keys(
-        source: StreamSource,
-        pagination: Pagination,
-        order: SortOrder,
-        sorting: StreamSorting,
-        tags: Option<Vec<String>>,
+    pub(super) async fn scored_keys(
+        &self,
+        input: PostStreamInput<'_>,
     ) -> ModelResult<Vec<(String, f64)>> {
-        let wot = Self::wot_dimensions(&source)
+        let wot = wot_dimensions(&input.source)
             .map(|(_, depth)| (super::metrics::SEARCH_WOT_SOURCE, depth));
         if let Some((source, depth)) = wot {
             super::metrics::record_wot_request(source, depth);
         }
 
         let started = std::time::Instant::now();
-        let result: ModelResult<Vec<(String, f64)>> =
-            Self::get_scored_from_graph(source, sorting, order, &tags, pagination, None, None)
-                .await
-                .map_err(Into::into);
+        let result = self.scored_from_graph(input, None).await;
 
         if let Some((source, depth)) = wot {
             super::metrics::record_wot_result(
@@ -352,32 +366,17 @@ impl PostStream {
         result
     }
 
-    /// WoT metric label and depth for `source`; `None` for non-WoT sources.
-    fn wot_dimensions(source: &StreamSource) -> Option<(&'static str, u8)> {
-        match source {
-            StreamSource::Wot { depth, .. } => Some(("wot", depth.get())),
-            // depth-0 is the "Me" self trust set; 1..=3 is the follow-network reach.
-            StreamSource::WotDomain { trust, .. } => Some((
-                "wot_domain",
-                match trust {
-                    DomainTrust::Me => 0,
-                    DomainTrust::Network(depth) => depth.get(),
-                },
-            )),
-            _ => None,
-        }
-    }
-
     /// A `source=all` stream served from the graph hides the authors the shared
     /// sorted sets hide, once a ranking has been applied to them.
     async fn trust_rule<'a>(
+        &self,
         source: &StreamSource,
         use_index: bool,
         own_posts_viewer: Option<&'a str>,
-    ) -> RedisResult<Option<TrustRule<'a>>> {
+    ) -> ModelResult<Option<TrustRule<'a>>> {
         if use_index
             || !matches!(source, StreamSource::All)
-            || !trust_filter::is_ranking_applied().await?
+            || !trust_filter::is_ranking_applied(&*self.cache).await?
         {
             return Ok(None);
         }
@@ -387,33 +386,29 @@ impl PostStream {
 
     /// The global timeline with the viewer's own root posts merged in, paged as
     /// one sorted set would page them.
-    async fn get_merged_timeline(
+    async fn merged_timeline(
+        &self,
         viewer_id: &str,
         order: SortOrder,
         pagination: Pagination,
-    ) -> RedisResult<PostKeyStream> {
+    ) -> ModelResult<PostKeyStream> {
         // Each set yields at most the whole window up to the page's end, so the
         // merged list can be skipped and limited like one set.
         let skip = pagination.skip.unwrap_or(0);
-        let window = pagination.limit.map(|limit| skip + limit);
-        let own_key_parts = [&POST_PER_USER_KEY_PARTS[..], &[viewer_id]].concat();
-        let read = |key_parts| {
-            Self::try_from_index_sorted_set(
-                key_parts,
-                pagination.start,
-                pagination.end,
-                Some(0),
-                window,
-                order.clone(),
-                None,
-            )
+        let window = Pagination {
+            skip: Some(0),
+            limit: pagination.limit.map(|limit| skip + limit),
+            ..pagination
         };
-        let (global, own) = tokio::try_join!(read(&POST_TIMELINE_KEY_PARTS), read(&own_key_parts))?;
+        let own_key_parts = [&POST_PER_USER_KEY_PARTS[..], &[viewer_id]].concat();
+        let (global, own) = tokio::try_join!(
+            self.list(&POST_TIMELINE_KEY_PARTS, order.clone(), window),
+            self.list(&own_key_parts, order.clone(), window)
+        )?;
         let own = own
-            .unwrap_or_default()
             .into_iter()
             .map(|(post_id, score)| (format!("{viewer_id}:{post_id}"), score));
-        let entries = global.unwrap_or_default().into_iter().chain(own).collect();
+        let entries = global.into_iter().chain(own).collect();
 
         let page = merge_scored(entries, &order)
             .into_iter()
@@ -423,99 +418,96 @@ impl PostStream {
         Ok(PostKeyStream::from_scored_entries(page))
     }
 
-    // Determine if we have a quick access sorted set for this combination
-    fn can_use_index(
-        sorting: &StreamSorting,
-        source: &StreamSource,
-        tags: &Option<Vec<String>>,
-        kind: &Option<KindFilter>,
-    ) -> bool {
-        if kind.is_some() {
-            return false;
-        }
-        match (sorting, source, tags) {
-            // We have a sorted set for posts by a specific author
-            (StreamSorting::Timeline, StreamSource::Author { .. }, None) => true,
-            // We have a sorted set for global for any sorting
-            (_, StreamSource::All, None) => true,
-            // We have a sorted set for posts by tags for any sorting for a single tag
-            (_, StreamSource::All, Some(tags)) if tags.len() == 1 => true,
-            // We can use sorted set for posts by source only for timeline
-            (StreamSorting::Timeline, StreamSource::Following { .. }, None) => true,
-            (StreamSorting::Timeline, StreamSource::Followers { .. }, None) => true,
-            (StreamSorting::Timeline, StreamSource::Friends { .. }, None) => true,
-            // We have a sorted set for bookmarks only for timeline
-            (StreamSorting::Timeline, StreamSource::Bookmarks { .. }, None) => true,
-            // We can use sorted set of post replies
-            (_, StreamSource::PostReplies { .. }, _) => true,
-            // We can use sorted set of author replies
-            (_, StreamSource::AuthorReplies { .. }, _) => true,
-            // Other combinations require querying the graph
-            _ => false,
-        }
+    /// The page of the sorted set at `key_parts`; empty when there is no such set.
+    async fn list(
+        &self,
+        key_parts: &[&str],
+        order: SortOrder,
+        pagination: Pagination,
+    ) -> ModelResult<Vec<(String, f64)>> {
+        let page = self.find_list(key_parts, order, pagination).await?;
+        Ok(page.unwrap_or_default())
+    }
+
+    /// As [`Self::list`], `None` when there is no such set.
+    pub(super) async fn find_list(
+        &self,
+        key_parts: &[&str],
+        order: SortOrder,
+        pagination: Pagination,
+    ) -> ModelResult<Option<Vec<(String, f64)>>> {
+        let key = key_parts.join(":");
+        let page = sorted_sets::get_range(
+            &*self.cache,
+            SORTED_PREFIX,
+            &key,
+            // A page runs from its highest score, `start`, down to `end`.
+            pagination.end,
+            pagination.start,
+            pagination.skip,
+            pagination.limit,
+            order,
+        )
+        .await?;
+        Ok(page)
     }
 
     // Fetch posts from index
-    async fn get_from_index(
-        source: StreamSource,
-        sorting: StreamSorting,
-        order: SortOrder,
-        tags: &Option<Vec<String>>,
-        pagination: Pagination,
+    async fn keys_from_index(
+        &self,
+        input: PostStreamInput<'_>,
         own_posts_viewer: Option<&str>,
     ) -> ModelResult<PostKeyStream> {
-        let start = pagination.start;
-        let end = pagination.end;
-        let skip = pagination.skip;
-        let limit = pagination.limit;
+        let PostStreamInput {
+            source,
+            pagination,
+            order,
+            sorting,
+            tags,
+            ..
+        } = input;
 
-        let result = match (source, tags) {
+        match (source, tags) {
             // Global post streams
             (StreamSource::All, None) => match own_posts_viewer {
-                Some(viewer) => Self::get_merged_timeline(viewer, order, pagination).await?,
-                None => {
-                    Self::get_global_posts_keys(sorting, order, start, end, skip, limit).await?
-                }
+                Some(viewer) => self.merged_timeline(viewer, order, pagination).await,
+                None => self.global_posts(sorting, order, pagination).await,
             },
             // Streams by tags
             (StreamSource::All, Some(tags)) if tags.len() == 1 => {
-                Self::get_posts_keys_by_tag(&tags[0], sorting, start, end, skip, limit).await?
+                self.posts_by_label(&tags[0], sorting, pagination).await
             }
             // Bookmark streams
             (StreamSource::Bookmarks { observer_id }, None) => {
-                Self::get_bookmarked_posts(&observer_id, order, start, end, skip, limit).await?
+                self.bookmarked_posts(&observer_id, order, pagination).await
             }
             // Stream of replies to specific a post
             (StreamSource::PostReplies { author_id, post_id }, None) => {
-                Self::get_post_replies(&author_id, &post_id, order, start, end, skip, limit).await?
+                self.post_replies(&author_id, &post_id, order, pagination)
+                    .await
             }
             // Stream of parent post from a given author
             (StreamSource::Author { author_id }, None) => {
-                Self::get_author_posts(&author_id, order, start, end, skip, limit, false).await?
+                self.author_posts(&author_id, order, pagination).await
             }
             // Streams of replies from a given author
             (StreamSource::AuthorReplies { author_id }, None) => {
-                Self::get_author_posts(&author_id, order, start, end, skip, limit, true).await?
+                self.author_replies(&author_id, order, pagination).await
             }
             // Streams by simple source/reach: Following, Followers, Friends
-            (source, None) => {
-                Self::get_posts_by_source(source, order, start, end, skip, limit).await?
-            }
-            _ => PostKeyStream::default(),
-        };
-        Ok(result)
+            (source, None) => self.posts_by_reach(source, order, pagination).await,
+            _ => Ok(PostKeyStream::default()),
+        }
     }
 
-    async fn get_collection_items_post_keys(
+    async fn collection_items(
+        &self,
         author_id: &str,
         post_id: &str,
         skip: Option<usize>,
         limit: Option<usize>,
     ) -> ModelResult<PostKeyStream> {
-        let Some(details) = PostStore::process_wide()?
-            .details(author_id, post_id)
-            .await?
-        else {
+        let Some(details) = self.post_store.details(author_id, post_id).await? else {
             return Ok(PostKeyStream::default());
         };
         if !matches!(details.kind, PostKind::Collection) {
@@ -543,40 +535,28 @@ impl PostStream {
         Ok(PostKeyStream::new(post_keys, None))
     }
 
-    // Fetch posts from graph
-    async fn get_from_graph(
-        source: StreamSource,
-        sorting: StreamSorting,
-        order: SortOrder,
-        tags: &Option<Vec<String>>,
-        pagination: Pagination,
-        kind: Option<KindFilter>,
+    /// Fetches the posts and their scores from the graph.
+    async fn scored_from_graph(
+        &self,
+        input: PostStreamInput<'_>,
         trust_rule: Option<TrustRule<'_>>,
-    ) -> GraphResult<PostKeyStream> {
-        Self::get_scored_from_graph(source, sorting, order, tags, pagination, kind, trust_rule)
-            .await
-            .map(PostKeyStream::from_scored_entries)
-    }
-
-    async fn get_scored_from_graph(
-        source: StreamSource,
-        sorting: StreamSorting,
-        order: SortOrder,
-        tags: &Option<Vec<String>>,
-        pagination: Pagination,
-        kind: Option<KindFilter>,
-        trust_rule: Option<TrustRule<'_>>,
-    ) -> GraphResult<Vec<(String, f64)>> {
-        let graph = get_neo4j_graph()?;
-        let query =
-            queries::get::post_stream(source, sorting, order, tags, pagination, kind, trust_rule)?;
+    ) -> ModelResult<Vec<(String, f64)>> {
+        let query = queries::get::post_stream(
+            input.source,
+            input.sorting,
+            input.order,
+            &input.tags,
+            input.pagination,
+            input.kind,
+            trust_rule,
+        )?;
 
         // The 10-second budget covers execution AND row streaming: execute()
         // only submits the query and the heavy work (ORDER BY materializes at
         // the first pull) happens while streaming, so a timeout on execute
         // alone lets a slow query run until the HTTP layer's 408.
-        timeout(Duration::from_secs(10), async {
-            let mut result = graph.execute(query).await?;
+        let entries: GraphResult<Vec<(String, f64)>> = timeout(Duration::from_secs(10), async {
+            let mut result = self.graph.execute(query).await?;
 
             // Each row's sorting score (timestamp for timeline, engagement
             // otherwise); the last one is the pagination cursor.
@@ -590,142 +570,111 @@ impl PostStream {
             Ok(entries)
         })
         .await
-        .map_err(|_| GraphError::QueryTimeout)?
+        .map_err(|_| GraphError::QueryTimeout)?;
+        Ok(entries?)
     }
 
-    pub async fn get_global_posts_keys(
+    async fn global_posts(
+        &self,
         sorting: StreamSorting,
         order: SortOrder,
-        start: Option<f64>,
-        end: Option<f64>,
-        skip: Option<usize>,
-        limit: Option<usize>,
-    ) -> RedisResult<PostKeyStream> {
-        let sorted_set = match sorting {
-            StreamSorting::TotalEngagement => {
-                Self::try_from_index_sorted_set(
-                    &POST_TOTAL_ENGAGEMENT_KEY_PARTS,
-                    start,
-                    end,
-                    skip,
-                    limit,
-                    order,
-                    None,
-                )
-                .await?
-            }
-            StreamSorting::Timeline => {
-                Self::try_from_index_sorted_set(
-                    &POST_TIMELINE_KEY_PARTS,
-                    start,
-                    end,
-                    skip,
-                    limit,
-                    order,
-                    None,
-                )
-                .await?
-            }
+        pagination: Pagination,
+    ) -> ModelResult<PostKeyStream> {
+        let key_parts = match sorting {
+            StreamSorting::TotalEngagement => POST_TOTAL_ENGAGEMENT_KEY_PARTS,
+            StreamSorting::Timeline => POST_TIMELINE_KEY_PARTS,
         };
-        Ok(PostKeyStream::from_scored_entries(
-            sorted_set.unwrap_or_default(),
-        ))
+        let posts = self.list(&key_parts, order, pagination).await?;
+        Ok(PostKeyStream::from_scored_entries(posts))
     }
 
-    pub async fn get_posts_keys_by_tag(
+    async fn posts_by_label(
+        &self,
         label: &str,
         sorting: StreamSorting,
-        start: Option<f64>,
-        end: Option<f64>,
-        skip: Option<usize>,
-        limit: Option<usize>,
-    ) -> RedisResult<PostKeyStream> {
-        let skip = skip.unwrap_or(0);
-        let limit = limit.unwrap_or(10);
-
-        let pag = Pagination {
-            start,
-            end,
-            skip: Some(skip),
-            limit: Some(limit),
+        pagination: Pagination,
+    ) -> ModelResult<PostKeyStream> {
+        let pagination = Pagination {
+            skip: Some(pagination.skip.unwrap_or(0)),
+            limit: Some(pagination.limit.unwrap_or(10)),
+            ..pagination
         };
+        let posts = self
+            .search_by_label(label, Some(sorting), pagination)
+            .await?
+            .unwrap_or_default();
 
-        let post_search_result = PostsByTagSearch::get_by_label(label, Some(sorting), pag).await?;
-
-        let stream = match post_search_result {
-            Some(post_keys) => {
-                // Iterate over PostsByTagSearch structs to extract post keys and capture the last score
-                let last_post_score = post_keys.last().map(|entry| entry.score as u64);
-                let post_keys = post_keys
-                    .into_iter()
-                    .map(|post_score| post_score.post_key)
-                    .collect();
-                PostKeyStream::new(post_keys, last_post_score)
-            }
-            None => PostKeyStream::default(),
-        };
-
-        Ok(stream)
+        let last_post_score = posts.last().map(|entry| entry.score as u64);
+        let post_keys = posts.into_iter().map(|entry| entry.post_key).collect();
+        Ok(PostKeyStream::new(post_keys, last_post_score))
     }
 
-    pub async fn get_author_posts(
-        user_id: &str,
+    /// The root posts of an author, without the replies.
+    pub async fn author_posts(
+        &self,
+        author_id: &str,
         order: SortOrder,
-        start: Option<f64>,
-        end: Option<f64>,
-        skip: Option<usize>,
-        limit: Option<usize>,
-        replies: bool,
-    ) -> RedisResult<PostKeyStream> {
-        // Retrieve only parents or only reply posts written by the author from index
-        let key_parts = match replies {
-            true => POST_REPLIES_PER_USER_KEY_PARTS,
-            false => POST_PER_USER_KEY_PARTS,
-        };
-
-        let key_parts = [&key_parts[..], &[user_id]].concat();
-        let post_ids =
-            Self::try_from_index_sorted_set(&key_parts, start, end, skip, limit, order, None)
-                .await?;
-
-        if let Some(post_ids) = post_ids {
-            let post_keys = post_ids
-                .into_iter()
-                .map(|(post_id, score)| (format!("{user_id}:{post_id}"), score))
-                .collect();
-            Ok(PostKeyStream::from_scored_entries(post_keys))
-        } else {
-            Ok(PostKeyStream::default())
-        }
+        pagination: Pagination,
+    ) -> ModelResult<PostKeyStream> {
+        self.author_list(&POST_PER_USER_KEY_PARTS, author_id, order, pagination)
+            .await
     }
 
-    pub async fn get_posts_by_source(
+    /// The replies an author wrote.
+    async fn author_replies(
+        &self,
+        author_id: &str,
+        order: SortOrder,
+        pagination: Pagination,
+    ) -> ModelResult<PostKeyStream> {
+        let key_parts = &POST_REPLIES_PER_USER_KEY_PARTS;
+        self.author_list(key_parts, author_id, order, pagination)
+            .await
+    }
+
+    /// The page of an author's own list, which holds their post ids.
+    async fn author_list(
+        &self,
+        key_parts: &[&str],
+        author_id: &str,
+        order: SortOrder,
+        pagination: Pagination,
+    ) -> ModelResult<PostKeyStream> {
+        let key_parts = [key_parts, &[author_id]].concat();
+        let posts = self.list(&key_parts, order, pagination).await?;
+        let post_keys = posts
+            .into_iter()
+            .map(|(post_id, score)| (format!("{author_id}:{post_id}"), score))
+            .collect();
+        Ok(PostKeyStream::from_scored_entries(post_keys))
+    }
+
+    /// The posts of the users the observer follows, is followed by, or both.
+    async fn posts_by_reach(
+        &self,
         source: StreamSource,
         order: SortOrder,
-        start: Option<f64>,
-        end: Option<f64>,
-        skip: Option<usize>,
-        limit: Option<usize>,
+        pagination: Pagination,
     ) -> ModelResult<PostKeyStream> {
         let custom_limit = Some(200);
         let observer_id = source.get_observer();
         let user_ids = match &source {
             StreamSource::Following { observer_id } => {
-                FollowStore::process_wide()?
+                self.follow_store
                     .following(observer_id, None, custom_limit)
                     .await?
                     .unwrap_or_default()
                     .0
             }
             StreamSource::Followers { observer_id } => {
-                FollowStore::process_wide()?
+                self.follow_store
                     .followers(observer_id, None, custom_limit)
                     .await?
                     .unwrap_or_default()
                     .0
             }
             StreamSource::Friends { observer_id } => {
-                FollowStore::process_wide()?
+                self.follow_store
                     .friends(observer_id, None, custom_limit)
                     .await?
                     .unwrap_or_default()
@@ -737,98 +686,64 @@ impl PostStream {
         .filter(|user_id| Some(user_id.as_str()) != observer_id)
         .collect::<Vec<_>>();
 
-        if !user_ids.is_empty() {
-            let post_keys = Self::get_posts_for_user_ids(
-                &user_ids.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
-                order,
-                start,
-                end,
-                skip,
-                limit,
-            )
-            .await?;
-            Ok(PostKeyStream::from_scored_entries(post_keys))
-        } else {
-            Ok(PostKeyStream::default())
-        }
+        let post_keys = self.posts_of_users(user_ids, order, pagination).await?;
+        Ok(PostKeyStream::from_scored_entries(post_keys))
     }
 
-    pub async fn get_bookmarked_posts(
+    pub async fn bookmarked_posts(
+        &self,
         user_id: &str,
         order: SortOrder,
-        start: Option<f64>,
-        end: Option<f64>,
-        skip: Option<usize>,
-        limit: Option<usize>,
-    ) -> RedisResult<PostKeyStream> {
+        pagination: Pagination,
+    ) -> ModelResult<PostKeyStream> {
         let key_parts = [&BOOKMARKS_USER_KEY_PARTS[..], &[user_id]].concat();
-        let post_keys =
-            Self::try_from_index_sorted_set(&key_parts, start, end, skip, limit, order, None)
-                .await?;
-
-        Ok(PostKeyStream::from_scored_entries(
-            post_keys.unwrap_or_default(),
-        ))
+        let posts = self.list(&key_parts, order, pagination).await?;
+        Ok(PostKeyStream::from_scored_entries(posts))
     }
 
-    pub async fn get_post_replies(
+    pub async fn post_replies(
+        &self,
         author_id: &str,
         post_id: &str,
         order: SortOrder,
-        start: Option<f64>,
-        end: Option<f64>,
-        skip: Option<usize>,
-        limit: Option<usize>,
-    ) -> RedisResult<PostKeyStream> {
+        pagination: Pagination,
+    ) -> ModelResult<PostKeyStream> {
         let key_parts = [&POST_REPLIES_PER_POST_KEY_PARTS[..], &[author_id, post_id]].concat();
-        let post_replies =
-            Self::try_from_index_sorted_set(&key_parts, start, end, skip, limit, order, None)
-                .await?;
-        Ok(PostKeyStream::from_scored_entries(
-            post_replies.unwrap_or_default(),
-        ))
+        let posts = self.list(&key_parts, order, pagination).await?;
+        Ok(PostKeyStream::from_scored_entries(posts))
     }
 
     // Streams for followers / followings / friends are expensive.
     // We are truncating to the first 200 user_ids. We could also random draw 200.
     // TODO rethink, we could also fallback to graph
-    async fn get_posts_for_user_ids(
-        user_ids: &[&str],
+    async fn posts_of_users(
+        &self,
+        user_ids: Vec<String>,
         order: SortOrder,
-        start: Option<f64>,
-        end: Option<f64>,
-        skip: Option<usize>,
-        limit: Option<usize>,
+        pagination: Pagination,
     ) -> ModelResult<Vec<(String, f64)>> {
         // Limit the number of user IDs to process to the first 200
         let max_user_ids = 200;
-        let truncated_user_ids: Vec<String> = user_ids
-            .iter()
-            .take(max_user_ids)
-            .map(|s| s.to_string())
-            .collect();
+        // We do not apply skip and limit here, as we need the full sorted set
+        let full_set = Pagination {
+            skip: None,
+            limit: None,
+            ..pagination
+        };
 
         // Bounded to protect the pool; `buffered` keeps equal-score ties in input
         // order through the stable re-sort below; items owned so the future stays `Send`.
         let mut post_keys: Vec<(f64, String)> =
-            stream::iter(truncated_user_ids.into_iter().map(|user_id| {
+            stream::iter(user_ids.into_iter().take(max_user_ids).map(|user_id| {
                 let order = order.clone();
                 async move {
                     let key_parts = [&POST_PER_USER_KEY_PARTS[..], &[user_id.as_str()]].concat();
-                    let post_ids = Self::try_from_index_sorted_set(
-                        &key_parts, start, end,
-                        None, // We do not apply skip and limit here, as we need the full sorted set
-                        None, order, None,
-                    )
-                    .await?;
+                    let posts = self.list(&key_parts, order, full_set).await?;
                     Ok::<_, ModelError>(
-                        post_ids
-                            .map(|ids| {
-                                ids.into_iter()
-                                    .map(|(post_id, score)| (score, format!("{user_id}:{post_id}")))
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default(),
+                        posts
+                            .into_iter()
+                            .map(|(post_id, score)| (score, format!("{user_id}:{post_id}")))
+                            .collect::<Vec<_>>(),
                     )
                 }
             }))
@@ -839,38 +754,24 @@ impl PostStream {
             .flatten()
             .collect();
 
-        // The selected user_ids does not have any post
-        if post_keys.is_empty() {
-            return Ok(Vec::new());
-        }
-
         // Sort all the collected posts globally by their score (descending)
         post_keys.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
         // Apply global skip and limit after sorting
-        let start_index = skip.unwrap_or(0).clamp(0, post_keys.len());
-        let end_index = limit
-            .map(|l| (start_index + l).min(post_keys.len()))
-            .unwrap_or(post_keys.len());
-
-        // Ensure valid slice range
-        if start_index >= end_index {
-            return Ok(Vec::new());
-        }
-
-        let selected_post_keys = post_keys[start_index..end_index]
-            .iter()
-            .map(|(score, post_key)| (post_key.clone(), *score))
-            .collect();
-
-        Ok(selected_post_keys)
+        Ok(post_keys
+            .into_iter()
+            .skip(pagination.skip.unwrap_or(0))
+            .take(pagination.limit.unwrap_or(usize::MAX))
+            .map(|(score, post_key)| (post_key, score))
+            .collect())
     }
 
-    pub async fn from_listed_post_ids(
+    /// The posts `post_keys` name, in that order, without the ones that don't exist.
+    pub async fn by_keys(
+        &self,
         viewer_id: Option<&str>,
         post_keys: &[String],
-    ) -> ModelResult<Option<Self>> {
-        let posts = PostStore::process_wide()?;
+    ) -> ModelResult<PostStream> {
         let viewer_id = viewer_id.map(Arc::from);
         let mut handles = Vec::with_capacity(post_keys.len());
 
@@ -882,9 +783,9 @@ impl PostStream {
             let author_id = author_id.to_string();
             let viewer_id = viewer_id.clone();
             let post_id = post_id.to_string();
-            let posts = posts.clone();
+            let post_store = self.post_store.clone();
             let handle = spawn(async move {
-                posts
+                post_store
                     .view(&author_id, &post_id, viewer_id.as_deref(), None, None)
                     .await
             });
@@ -899,22 +800,55 @@ impl PostStream {
             }
         }
 
-        Ok(Some(Self(post_views)))
+        Ok(PostStream(post_views))
     }
+}
 
-    /// The shared sets `post` belongs in, as joined key parts and score, as a full
-    /// reindex places it. Only a root post has any.
-    pub(crate) fn shared_set_entries(post: &AuthorPost) -> Vec<(String, f64)> {
-        if post.is_reply {
-            return Vec::new();
-        }
-        vec![
-            (POST_TIMELINE_KEY_PARTS.join(":"), post.indexed_at as f64),
-            (
-                POST_TOTAL_ENGAGEMENT_KEY_PARTS.join(":"),
-                post.engagement as f64,
-            ),
-        ]
+/// WoT metric label and depth for `source`; `None` for non-WoT sources.
+fn wot_dimensions(source: &StreamSource) -> Option<(&'static str, u8)> {
+    match source {
+        StreamSource::Wot { depth, .. } => Some(("wot", depth.get())),
+        // depth-0 is the "Me" self trust set; 1..=3 is the follow-network reach.
+        StreamSource::WotDomain { trust, .. } => Some((
+            "wot_domain",
+            match trust {
+                DomainTrust::Me => 0,
+                DomainTrust::Network(depth) => depth.get(),
+            },
+        )),
+        _ => None,
+    }
+}
+
+// Determine if we have a quick access sorted set for this combination
+fn can_use_index(
+    sorting: &StreamSorting,
+    source: &StreamSource,
+    tags: &Option<Vec<String>>,
+    kind: &Option<KindFilter>,
+) -> bool {
+    if kind.is_some() {
+        return false;
+    }
+    match (sorting, source, tags) {
+        // We have a sorted set for posts by a specific author
+        (StreamSorting::Timeline, StreamSource::Author { .. }, None) => true,
+        // We have a sorted set for global for any sorting
+        (_, StreamSource::All, None) => true,
+        // We have a sorted set for posts by tags for any sorting for a single tag
+        (_, StreamSource::All, Some(tags)) if tags.len() == 1 => true,
+        // We can use sorted set for posts by source only for timeline
+        (StreamSorting::Timeline, StreamSource::Following { .. }, None) => true,
+        (StreamSorting::Timeline, StreamSource::Followers { .. }, None) => true,
+        (StreamSorting::Timeline, StreamSource::Friends { .. }, None) => true,
+        // We have a sorted set for bookmarks only for timeline
+        (StreamSorting::Timeline, StreamSource::Bookmarks { .. }, None) => true,
+        // We can use sorted set of post replies
+        (_, StreamSource::PostReplies { .. }, _) => true,
+        // We can use sorted set of author replies
+        (_, StreamSource::AuthorReplies { .. }, _) => true,
+        // Other combinations require querying the graph
+        _ => false,
     }
 }
 
@@ -1164,7 +1098,7 @@ mod tests {
             post_id: "post".to_string(),
         };
         for sorting in [StreamSorting::Timeline, StreamSorting::TotalEngagement] {
-            assert!(!PostStream::can_use_index(&sorting, &source, &None, &None));
+            assert!(!can_use_index(&sorting, &source, &None, &None));
         }
     }
 
@@ -1213,7 +1147,7 @@ mod tests {
                     KindFilter::Locked,
                 ] {
                     assert!(
-                        !PostStream::can_use_index(sorting, source, &None, &Some(filter.clone())),
+                        !can_use_index(sorting, source, &None, &Some(filter.clone())),
                         "can_use_index({:?}, {:?}, None, Some({:?})) must return false",
                         sorting,
                         source,
@@ -1229,7 +1163,7 @@ mod tests {
     /// isn't passing because of a different bug elsewhere in the function.
     #[test]
     fn test_can_use_index_returns_true_for_no_kind_filter() {
-        assert!(PostStream::can_use_index(
+        assert!(can_use_index(
             &StreamSorting::Timeline,
             &StreamSource::All,
             &None,
