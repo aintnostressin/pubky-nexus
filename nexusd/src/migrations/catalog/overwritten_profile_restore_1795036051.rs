@@ -5,7 +5,7 @@ use crate::migrations::manager::Migration;
 use nexus_common::db::graph::Query;
 use nexus_common::db::kv::RedisError;
 use nexus_common::db::{fetch_all_rows_from_graph, RedisOps};
-use nexus_common::models::user::UserDetails;
+use nexus_common::models::user::{UserDetails, UserStore};
 use nexus_common::types::DynError;
 
 /// Restores the profiles key discovery overwrote with a stub.
@@ -69,6 +69,7 @@ impl Migration for OverwrittenProfileRestore1795036051 {
     }
 
     async fn backfill(&self) -> Result<(), DynError> {
+        let users = UserStore::process_wide()?;
         let user_ids = overwritten_user_ids().await?;
         let mut restored = 0;
         let mut left = 0;
@@ -85,7 +86,7 @@ impl Migration for OverwrittenProfileRestore1795036051 {
             match cached.filter(|cached| holds_profile(user_id, cached)) {
                 // Writes every profile field and keeps the node's `uri` and epoch
                 Some(profile) => {
-                    profile.put_to_graph().await?;
+                    users.put_details(&profile).await?;
                     restored += 1;
                 }
                 None => {

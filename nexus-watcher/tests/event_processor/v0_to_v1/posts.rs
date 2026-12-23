@@ -19,7 +19,7 @@ use nexus_common::models::event::EventLine;
 use nexus_common::models::notification::{Notification, NotificationBody, PostChangedSource};
 use nexus_common::models::post::search::PostsByTagSearch;
 use nexus_common::models::post::{PostDetails, PostRelationships, PostView, PostsByContentSearch};
-use nexus_common::models::user::Epoch;
+use nexus_common::models::user::{Epoch, UserStore};
 use nexus_common::types::Pagination;
 use nexus_watcher::events::retry::{IndexKey, RetryEvent};
 use nexus_watcher::events::v0_to_v1;
@@ -414,6 +414,7 @@ async fn test_flip_keeps_edit_and_reply_delete_notifications() -> Result<()> {
 #[tokio_shared_rt::test(shared)]
 async fn test_failed_migration_leaves_v0_and_the_retry_finishes_it() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let user_store = UserStore::process_wide()?;
 
     let author_kp = Keypair::random();
     let author_id = test
@@ -438,7 +439,7 @@ async fn test_failed_migration_leaves_v0_and_the_retry_finishes_it() -> Result<(
         )
         .await?;
 
-    assert_eq!(Epoch::get_from_graph(&author_id).await?, Epoch::V0);
+    assert_eq!(user_store.epoch(&author_id).await?, Epoch::V0);
     let profile_uri = v1_profile_uri(&author_id);
     let line = format!("PUT {profile_uri}");
     assert!(

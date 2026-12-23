@@ -3,7 +3,7 @@ use tracing::info;
 
 use crate::migrations::manager::Migration;
 use nexus_common::db::{get_redis_conn, kv::sorted_key};
-use nexus_common::models::user::{UserSearch, USER_ID_KEY_PARTS, USER_NAME_KEY_PARTS};
+use nexus_common::models::user::{UserStore, USER_ID_KEY_PARTS, USER_NAME_KEY_PARTS};
 use nexus_common::types::DynError;
 
 /// Members read per `ZSCAN` page.
@@ -12,7 +12,7 @@ const SCAN_COUNT: usize = 1_000;
 /// Builds the search state `UserSearch` keeps beside the user search indexes,
 /// then drops the index members that state does not vouch for.
 ///
-/// 1. `UserSearch::reindex` walks every `:User`: `User:Search:Names` gets
+/// 1. `UserStore::reindex_search` walks every `:User`: `User:Search:Names` gets
 ///    the name each live user is indexed under, `User:Search:Deleted` gets
 ///    the tombstones, discovery stubs (no `uri`, named after their key) leave
 ///    both indexes, and each tombstone is evicted from the users-by-tag index,
@@ -75,6 +75,7 @@ async fn unrecorded_members<'a>(
     members: &[&'a str],
     is_name_index: bool,
 ) -> Result<Vec<&'a str>, DynError> {
+    let users = UserStore::process_wide()?;
     let owners: Vec<(&str, Option<&str>)> = members
         .iter()
         .map(|member| match is_name_index {
@@ -86,7 +87,7 @@ async fn unrecorded_members<'a>(
         })
         .collect();
     let ids: Vec<&str> = owners.iter().map(|(id, _)| *id).collect();
-    let recorded = UserSearch::indexed_names(&ids).await?;
+    let recorded = users.indexed_names(&ids).await?;
 
     Ok(members
         .iter()
@@ -115,7 +116,8 @@ impl Migration for UserSearchStateBackfill1792157548 {
     }
 
     async fn backfill(&self) -> Result<(), DynError> {
-        UserSearch::reindex().await?;
+        let users = UserStore::process_wide()?;
+        users.reindex_search().await?;
         info!("UserSearchStateBackfill migration: search state rebuilt from the graph");
 
         let names = drop_unrecorded_members(&USER_NAME_KEY_PARTS, true).await?;

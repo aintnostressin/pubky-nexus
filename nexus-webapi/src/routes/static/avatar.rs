@@ -9,7 +9,6 @@ use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue};
 use axum::response::Response;
 use nexus_common::media::{FileVariant, MediaKind};
-use nexus_common::models::user::UserDetails;
 use tower_http::services::fs::ServeFileSystemResponseBody;
 use tracing::{debug, warn};
 use utoipa::OpenApi;
@@ -82,7 +81,7 @@ async fn serve_avatar(
 ) -> Result<Response<ServeFileSystemResponseBody>> {
     let file_path = app_state.files_path();
 
-    let details = match UserDetails::get_by_id(&user_id).await? {
+    let details = match app_state.user_store().details(&user_id).await? {
         None => return Err(Error::user_not_found(user_id)),
         Some(d) => d,
     };

@@ -3,7 +3,7 @@ use anyhow::Result;
 use nexus_common::db::fetch_row_from_graph;
 use nexus_common::db::graph::Query;
 use nexus_common::db::kv::RedisOps;
-use nexus_common::models::user::{user_hs_cursor_key, UserDetails, UserHsCursor};
+use nexus_common::models::user::{user_hs_cursor_key, UserHsCursor, UserStore};
 use pubky::PublicKey;
 
 pub async fn create_external_test_homeserver(test: &mut WatcherTest) -> Result<PublicKey> {
@@ -16,11 +16,10 @@ pub async fn create_external_test_homeserver(test: &mut WatcherTest) -> Result<P
 /// - `USER_HS_CURSOR` Redis key path points to the HS
 /// - `HOSTED_BY` graph edge (with `resolved_at` stamped) binds user to HS
 pub async fn assert_user_ingested(user_id: &str, hs_pk: &PublicKey) {
+    let users = UserStore::process_wide().unwrap();
     let hs_id = hs_pk.to_z32();
 
-    let user = UserDetails::get_by_id(user_id)
-        .await
-        .expect("UserDetails::get_by_id failed");
+    let user = users.details(user_id).await.expect("the details are read");
     assert!(user.is_some(), "User {user_id} should be ingested");
 
     let key = user_hs_cursor_key(user_id);

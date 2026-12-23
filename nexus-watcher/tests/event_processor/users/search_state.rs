@@ -4,7 +4,7 @@ use crate::event_processor::tags::utils::check_member_user_tag_taggers;
 use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::models::user::{UserDetails, UserSearch};
+use nexus_common::models::user::{UserDetails, UserStore};
 use nexus_watcher::events::handlers::user;
 use nexus_watcher::events::inputs::UserInput;
 use pubky::Keypair;
@@ -12,13 +12,17 @@ use pubky_social_specs::legacy_v0::{user_uri_builder, PubkyAppTag, PubkyAppUser}
 use pubky_social_specs::PubkyId;
 
 async fn found_by_name(name: &str, user_id: &str) -> Result<bool> {
-    Ok(UserSearch::get_by_name(name, None, None)
+    let users = UserStore::process_wide()?;
+    Ok(users
+        .search_by_name(name, None, None)
         .await?
         .is_some_and(|found| found.0.iter().any(|id| id == user_id)))
 }
 
 async fn found_by_id(user_id: &str) -> Result<bool> {
-    Ok(UserSearch::get_by_id(user_id, None, None)
+    let users = UserStore::process_wide()?;
+    Ok(users
+        .search_by_id(user_id, None, None)
         .await?
         .is_some_and(|found| !found.0.is_empty()))
 }
@@ -28,9 +32,9 @@ async fn found_by_id(user_id: &str) -> Result<bool> {
 async fn put_profile_to_graph_only(user_id: &str, user: &PubkyAppUser) -> Result<()> {
     let pubky_id = PubkyId::try_from(user_id).map_err(anyhow::Error::msg)?;
     let uri = user_uri_builder(user_id.to_string());
-    UserInput::from_v0(user.clone(), uri.clone())
-        .into_details(&pubky_id)
-        .put_profile_to_graph(&uri)
+    let mut details = UserInput::from_v0(user.clone(), uri.clone()).into_details(&pubky_id);
+    UserStore::process_wide()?
+        .put_profile(&mut details, &uri)
         .await?;
     Ok(())
 }
@@ -40,6 +44,7 @@ async fn put_profile_to_graph_only(user_id: &str, user: &PubkyAppUser) -> Result
 #[tokio_shared_rt::test(shared)]
 async fn test_rename_chain_keeps_only_the_last_name() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let users = UserStore::process_wide()?;
     let user_kp = Keypair::random();
     let names = [
         "Watcher:SearchState:ChainA",
@@ -66,7 +71,7 @@ async fn test_rename_chain_keeps_only_the_last_name() -> Result<()> {
         );
     }
     assert_eq!(
-        UserSearch::indexed_names(&[&user_id]).await?,
+        users.indexed_names(&[&user_id]).await?,
         vec![Some(names[2].to_lowercase())]
     );
 
@@ -74,7 +79,7 @@ async fn test_rename_chain_keeps_only_the_last_name() -> Result<()> {
     test.cleanup_user(&user_kp).await?;
     assert!(!found_by_name(names[2], &user_id).await?);
     assert!(!found_by_id(&user_id).await?);
-    assert_eq!(UserSearch::indexed_names(&[&user_id]).await?, vec![None]);
+    assert_eq!(users.indexed_names(&[&user_id]).await?, vec![None]);
     Ok(())
 }
 
@@ -127,6 +132,7 @@ async fn test_search_recovers_after_a_failed_sync_following_the_graph_write() ->
 #[tokio_shared_rt::test(shared)]
 async fn test_tag_event_racing_a_tombstone_is_evicted_by_the_retry() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let users = UserStore::process_wide()?;
     let tagged_kp = Keypair::random();
     let tagged_id = test
         .create_user(&tagged_kp, &test_user("Watcher:SearchState:Tagged", "race"))
@@ -153,8 +159,8 @@ async fn test_tag_event_racing_a_tombstone_is_evicted_by_the_retry() -> Result<(
 
     // The delete fails right after the graph tombstone
     let tagged_pubky_id = PubkyId::try_from(tagged_id.as_str()).map_err(anyhow::Error::msg)?;
-    UserDetails::tombstone(&tagged_pubky_id)
-        .put_to_graph()
+    users
+        .put_details(&UserDetails::tombstone(&tagged_pubky_id))
         .await?;
 
     // A tag event with a new label races it: the deleted set does not know yet

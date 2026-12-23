@@ -2,13 +2,14 @@ use super::utils::find_follow_relationship;
 use crate::event_processor::users::utils::{check_member_most_followed, find_user_counts};
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
-use nexus_common::models::{follow::FollowStore, user::Relationship};
+use nexus_common::models::{follow::FollowStore, user::UserStore};
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::PubkyAppUser;
 
 #[tokio_shared_rt::test(shared)]
 async fn test_homeserver_put_follow() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let user_store = UserStore::process_wide()?;
     let follows = FollowStore::process_wide()?;
 
     // Create first user (follower)
@@ -65,7 +66,8 @@ async fn test_homeserver_put_follow() -> Result<()> {
         .unwrap();
     assert!(member);
 
-    let relationship = Relationship::get_by_id(&followee_id, Some(&follower_id))
+    let relationship = user_store
+        .relationship(&followee_id, Some(&follower_id))
         .await
         .unwrap()
         .expect("User relationship not found");

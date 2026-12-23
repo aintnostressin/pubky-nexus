@@ -2,8 +2,9 @@ use crate::models::PubkyId;
 use crate::routes::v0::endpoints::RELATIONSHIP_ROUTE;
 use crate::routes::Path;
 use crate::{Error, Result};
+use axum::extract::State;
 use axum::Json;
-use nexus_common::models::user::Relationship;
+use nexus_common::models::user::{Relationship, UserStore};
 use serde::Deserialize;
 use tracing::debug;
 use utoipa::OpenApi;
@@ -32,11 +33,12 @@ pub struct RelationshipPath {
     )
 )]
 pub async fn user_relationship_handler(
+    State(user_store): State<UserStore>,
     Path(RelationshipPath { user_id, viewer_id }): Path<RelationshipPath>,
 ) -> Result<Json<Relationship>> {
     debug!("GET {RELATIONSHIP_ROUTE} user_id:{user_id}, viewer_id:{viewer_id}");
 
-    match Relationship::get_by_id(&user_id, Some(&viewer_id)).await? {
+    match user_store.relationship(&user_id, Some(&viewer_id)).await? {
         Some(relationship) => Ok(Json(relationship)),
         None => Err(Error::user_not_found(user_id)),
     }

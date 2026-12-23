@@ -4,7 +4,7 @@ use crate::service::utils::common::create_mock_handler;
 use crate::service::utils::{MockEventProcessorResult, HS_IDS};
 use chrono::Utc;
 use nexus_common::models::homeserver::Homeserver;
-use nexus_common::models::user::{set_user_homeserver, Epoch, UserDetails};
+use nexus_common::models::user::{Epoch, UserDetails, UserStore};
 use nexus_watcher::errors::EventProcessorError;
 use nexus_watcher::events::retry::RetryScheduler;
 use nexus_watcher::events::EventHandler;
@@ -80,6 +80,7 @@ pub async fn create_random_homeservers_and_persist(
     shutdown_rx: Receiver<bool>,
     create_active_users: Option<u64>,
 ) {
+    let users = UserStore::process_wide().unwrap();
     let homeserver_keypair = Keypair::random();
     let homeserver_public_key = homeserver_keypair.public_key().to_z32();
 
@@ -104,8 +105,11 @@ pub async fn create_random_homeservers_and_persist(
                 deleted: false,
                 epoch: Epoch::V0,
             };
-            user.put_to_graph().await.unwrap();
-            set_user_homeserver(&user_id, &homeserver_id).await.unwrap();
+            users.put_details(&user).await.unwrap();
+            users
+                .set_homeserver(&user_id, &homeserver_id)
+                .await
+                .unwrap();
         }
     }
 

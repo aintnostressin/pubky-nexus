@@ -24,9 +24,7 @@ use nexus_common::models::event::EventLine;
 use nexus_common::models::file::FileStore;
 use nexus_common::models::homeserver::Homeserver;
 use nexus_common::models::post::{PostCounts, PostDetails};
-use nexus_common::models::user::{
-    set_user_homeserver, set_user_homeserver_stale, Epoch, UserCounts, UserDetails, UserIngestor,
-};
+use nexus_common::models::user::{Epoch, UserDetails, UserIngestor, UserStore};
 use nexus_common::utils::test_utils::{default_ingestor_tests, random_pubky_id};
 use nexus_watcher::errors::EventProcessorError;
 use nexus_watcher::events::retry::{
@@ -466,11 +464,14 @@ struct MappedUsersPost {
 impl MappedUsersPost {
     async fn of_a_user_mapped_to(homeserver_id: &PubkyId) -> Result<Self> {
         setup().await?;
+        let user_store = UserStore::process_wide()?;
 
         let user = random_pubky_id();
         let user_id = user.to_string();
-        UserDetails::from_pubky(user).put_to_graph().await?;
-        set_user_homeserver(&user_id, homeserver_id).await?;
+        user_store
+            .put_details(&UserDetails::from_pubky(user))
+            .await?;
+        user_store.set_homeserver(&user_id, homeserver_id).await?;
 
         let post = PubkyAppPost {
             content: "Retry:Mapping:Post".to_string(),
@@ -587,9 +588,10 @@ async fn test_retry_of_a_del_of_a_user_mapped_to_another_homeserver_is_removed_a
 ) -> Result<()> {
     let (origin, elsewhere) = (random_pubky_id(), random_pubky_id());
     let post = MappedUsersPost::of_a_user_mapped_to(&origin).await?;
+    let user_store = UserStore::process_wide()?;
     post.retry(EventType::Put, &origin).await?;
 
-    set_user_homeserver(&post.user_id, &elsewhere).await?;
+    user_store.set_homeserver(&post.user_id, &elsewhere).await?;
     post.retry_del_once_gone(&origin).await?;
 
     assert_eq!(
@@ -623,7 +625,10 @@ async fn test_retry_of_a_user_with_a_stale_mapping_to_the_origin_homeserver_is_h
 ) -> Result<()> {
     let origin = random_pubky_id();
     let post = MappedUsersPost::of_a_user_mapped_to(&origin).await?;
-    set_user_homeserver_stale(&post.user_id, true, None).await?;
+    let user_store = UserStore::process_wide()?;
+    user_store
+        .set_homeserver_stale(&post.user_id, true, None)
+        .await?;
 
     post.retry(EventType::Put, &origin).await?;
 
@@ -644,13 +649,16 @@ async fn retried_follow(
     followee_homeserver: &PubkyId,
 ) -> Result<(bool, bool)> {
     setup().await?;
+    let user_store = UserStore::process_wide()?;
 
     let mut user_ids = Vec::new();
     for homeserver_id in [follower_homeserver, followee_homeserver] {
         let user = random_pubky_id();
         let user_id = user.to_string();
-        UserDetails::from_pubky(user).put_to_graph().await?;
-        set_user_homeserver(&user_id, homeserver_id).await?;
+        user_store
+            .put_details(&UserDetails::from_pubky(user))
+            .await?;
+        user_store.set_homeserver(&user_id, homeserver_id).await?;
         user_ids.push(user_id);
     }
     let (follower_id, followee_id) = (&user_ids[0], &user_ids[1]);
@@ -1785,10 +1793,13 @@ async fn test_skipped_entry_is_removed_without_handler_call() -> Result<()> {
 #[tokio_shared_rt::test(shared)]
 async fn test_gated_entry_is_removed_and_nothing_indexed() -> Result<()> {
     setup().await?;
+    let user_store = UserStore::process_wide()?;
 
     let user = random_pubky_id();
     let user_id = user.to_string();
-    UserDetails::from_pubky(user).put_to_graph().await?;
+    user_store
+        .put_details(&UserDetails::from_pubky(user))
+        .await?;
     set_user_epoch(&user_id, "v1").await?;
 
     // The homeserver still serves the post: only the gate keeps it out
@@ -1863,11 +1874,14 @@ async fn test_gated_entry_is_removed_and_nothing_indexed() -> Result<()> {
 #[tokio_shared_rt::test(shared)]
 async fn test_social_v1_entry_of_a_v0_user_is_removed_and_nothing_indexed() -> Result<()> {
     setup().await?;
+    let user_store = UserStore::process_wide()?;
 
     let user = random_pubky_id();
     let user_id = user.to_string();
     // No epoch on the node: the user reads as `v0`
-    UserDetails::from_pubky(user).put_to_graph().await?;
+    user_store
+        .put_details(&UserDetails::from_pubky(user))
+        .await?;
 
     // The homeserver still serves the post version: only the gate keeps it out
     let post = PubkySocialPost::new(
@@ -1942,11 +1956,14 @@ async fn test_social_v1_entry_of_a_v0_user_is_removed_and_nothing_indexed() -> R
 #[tokio_shared_rt::test(shared)]
 async fn test_social_v1_profile_entry_flips_a_v0_user() -> Result<()> {
     setup().await?;
+    let user_store = UserStore::process_wide()?;
 
     let user = random_pubky_id();
     let user_id = user.to_string();
     // No epoch on the node: the user reads as `v0`
-    UserDetails::from_pubky(user.clone()).put_to_graph().await?;
+    user_store
+        .put_details(&UserDetails::from_pubky(user.clone()))
+        .await?;
 
     let profile = PubkySocialUser::new("Retry:EpochGate:Flip".to_string(), None, None, None, None);
     let event_uri = format!("pubky://{user_id}{}", PubkySocialUser::create_path());
@@ -2316,11 +2333,14 @@ async fn test_a_5xx_at_the_fetch_flips_the_user_and_queues_the_profile_put_as_a_
 async fn test_a_v0_users_entry_at_max_retries_with_a_5xx_at_the_fetch_flips_and_is_dead_lettered(
 ) -> Result<()> {
     setup().await?;
+    let user_store = UserStore::process_wide()?;
 
     let user = random_pubky_id();
     let user_id = user.to_string();
     // No epoch on the node: the user reads as `v0`
-    UserDetails::from_pubky(user).put_to_graph().await?;
+    user_store
+        .put_details(&UserDetails::from_pubky(user))
+        .await?;
 
     let flip_uri = social_v1_profile_uri(&user_id);
     let store = new_in_memory_store();
@@ -2367,6 +2387,7 @@ async fn test_a_v0_users_entry_at_max_retries_with_a_5xx_at_the_fetch_flips_and_
 async fn test_a_profile_the_fetch_cannot_index_leaves_a_v1_user_with_the_previous_profile(
 ) -> Result<()> {
     setup().await?;
+    let user_store = UserStore::process_wide()?;
 
     for (case, body) in [
         ("a 404", None),
@@ -2375,12 +2396,12 @@ async fn test_a_profile_the_fetch_cannot_index_leaves_a_v1_user_with_the_previou
         let user = random_pubky_id();
         let user_id = user.to_string();
         // No epoch on the node: the user reads as `v0`
-        UserDetails {
-            name: "Retry:Flip:Previous".to_string(),
-            ..UserDetails::from_pubky(user)
-        }
-        .put_to_graph()
-        .await?;
+        user_store
+            .put_details(&UserDetails {
+                name: "Retry:Flip:Previous".to_string(),
+                ..UserDetails::from_pubky(user)
+            })
+            .await?;
         let profile_uri = social_v1_profile_uri(&user_id);
         let (post, post_id, post_uri) = pubky_app_post(&user_id, "Retry:Flip:Previous:Post");
 
@@ -2450,11 +2471,14 @@ async fn test_a_profile_the_fetch_cannot_index_leaves_a_v1_user_with_the_previou
 #[tokio_shared_rt::test(shared)]
 async fn test_a_failed_migration_step_comes_out_of_the_handler_as_flip_failed() -> Result<()> {
     setup().await?;
+    let user_store = UserStore::process_wide()?;
 
     let user = random_pubky_id();
     let user_id = user.to_string();
     // No epoch on the node: the user reads as `v0`
-    UserDetails::from_pubky(user).put_to_graph().await?;
+    user_store
+        .put_details(&UserDetails::from_pubky(user))
+        .await?;
     let (post, post_id, post_uri) = pubky_app_post(&user_id, "Retry:FlipFailed:Post");
     let flip_uri = social_v1_profile_uri(&user_id);
     let profile = PubkySocialUser::new("Retry:FlipFailed".to_string(), None, None, None, None);
@@ -2547,7 +2571,9 @@ async fn content_snapshot(
     resource_id: &str,
     tag_ids: &[&str],
 ) -> Result<serde_json::Value> {
-    let user_counts = UserCounts::get_by_id(user_id)
+    let user_store = UserStore::process_wide()?;
+    let user_counts = user_store
+        .counts(user_id)
         .await?
         .expect("the user has counts");
     let (post_counts, _) = PostCounts::get_from_graph(user_id, post_id)
@@ -2732,10 +2758,13 @@ async fn test_a_flip_replayed_by_the_feed_and_retried_from_the_queue_converge() 
 #[tokio_shared_rt::test(shared)]
 async fn test_v1_user_profile_put_at_max_retries_with_5xx_is_dead_lettered() -> Result<()> {
     setup().await?;
+    let user_store = UserStore::process_wide()?;
 
     let user = random_pubky_id();
     let user_id = user.to_string();
-    UserDetails::from_pubky(user).put_to_graph().await?;
+    user_store
+        .put_details(&UserDetails::from_pubky(user))
+        .await?;
     set_user_epoch(&user_id, "v1").await?;
 
     let event_uri = social_v1_profile_uri(&user_id);
@@ -2780,10 +2809,13 @@ async fn test_v1_user_profile_put_at_max_retries_with_5xx_is_dead_lettered() -> 
 #[tokio_shared_rt::test(shared)]
 async fn test_flip_at_max_retries_with_a_generic_error_is_dead_lettered() -> Result<()> {
     setup().await?;
+    let user_store = UserStore::process_wide()?;
 
     let user = random_pubky_id();
     let user_id = user.to_string();
-    UserDetails::from_pubky(user).put_to_graph().await?;
+    user_store
+        .put_details(&UserDetails::from_pubky(user))
+        .await?;
 
     let event_uri = social_v1_profile_uri(&user_id);
     let store = new_in_memory_store();
@@ -2824,10 +2856,13 @@ async fn test_flip_at_max_retries_with_a_generic_error_is_dead_lettered() -> Res
 #[tokio_shared_rt::test(shared)]
 async fn test_pubky_app_post_put_at_max_retries_with_5xx_is_dead_lettered() -> Result<()> {
     setup().await?;
+    let user_store = UserStore::process_wide()?;
 
     let user = random_pubky_id();
     let user_id = user.to_string();
-    UserDetails::from_pubky(user).put_to_graph().await?;
+    user_store
+        .put_details(&UserDetails::from_pubky(user))
+        .await?;
 
     let event_uri = post_uri_builder(user_id.clone(), "0032SSN7Q4EVG".to_string());
     let store = new_in_memory_store();
@@ -2873,10 +2908,13 @@ async fn test_pubky_app_post_put_at_max_retries_with_5xx_is_dead_lettered() -> R
 async fn test_graph_error_on_the_flip_is_rescheduled_without_counting_and_stops_the_batch(
 ) -> Result<()> {
     setup().await?;
+    let user_store = UserStore::process_wide()?;
 
     let user = random_pubky_id();
     let user_id = user.to_string();
-    UserDetails::from_pubky(user).put_to_graph().await?;
+    user_store
+        .put_details(&UserDetails::from_pubky(user))
+        .await?;
 
     let profile_uri = social_v1_profile_uri(&user_id);
     let post_uri = post_uri_builder(user_id.clone(), "0032SSN7Q4EVH".to_string());
@@ -3026,11 +3064,14 @@ fn del_entry(event_uri: &str, next_retry_at: i64) -> RetryEvent {
 #[tokio_shared_rt::test(shared)]
 async fn test_pubky_app_dels_of_a_v0_user_are_deferred_while_their_flip_is_queued() -> Result<()> {
     setup().await?;
+    let user_store = UserStore::process_wide()?;
 
     let user = random_pubky_id();
     let user_id = user.to_string();
     // No epoch on the node: the user reads as `v0`
-    UserDetails::from_pubky(user.clone()).put_to_graph().await?;
+    user_store
+        .put_details(&UserDetails::from_pubky(user.clone()))
+        .await?;
 
     let (post, post_id, post_uri) = pubky_app_post(&user_id, "Retry:Defer:Post");
     let flip_uri = social_v1_profile_uri(&user_id);
@@ -3106,7 +3147,7 @@ async fn test_pubky_app_dels_of_a_v0_user_are_deferred_while_their_flip_is_queue
         "the deferred DEL must leave the post node"
     );
     assert!(
-        UserDetails::get_by_id(&user_id).await?.is_some(),
+        user_store.details(&user_id).await?.is_some(),
         "the deferred DEL must leave the user node"
     );
     assert_eq!(
@@ -3128,11 +3169,14 @@ async fn test_pubky_app_dels_of_a_v0_user_are_deferred_while_their_flip_is_queue
 async fn test_a_social_v1_write_behind_a_failed_flip_is_held_and_indexed_once_the_flip_lands(
 ) -> Result<()> {
     setup().await?;
+    let user_store = UserStore::process_wide()?;
 
     let user = random_pubky_id();
     let user_id = user.to_string();
     // No epoch on the node: the user reads as `v0`
-    UserDetails::from_pubky(user.clone()).put_to_graph().await?;
+    user_store
+        .put_details(&UserDetails::from_pubky(user.clone()))
+        .await?;
 
     let (post, post_id, post_uri) = pubky_app_post(&user_id, "Retry:Defer:Write:Old");
     let flip_uri = social_v1_profile_uri(&user_id);
@@ -3252,10 +3296,13 @@ async fn test_a_social_v1_write_behind_a_failed_flip_is_held_and_indexed_once_th
 #[tokio_shared_rt::test(shared)]
 async fn test_deferred_dels_are_ignored_and_leave_the_queue_once_the_flip_lands() -> Result<()> {
     setup().await?;
+    let user_store = UserStore::process_wide()?;
 
     let user = random_pubky_id();
     let user_id = user.to_string();
-    UserDetails::from_pubky(user.clone()).put_to_graph().await?;
+    user_store
+        .put_details(&UserDetails::from_pubky(user.clone()))
+        .await?;
 
     let (post, post_id, post_uri) = pubky_app_post(&user_id, "Retry:Defer:Flipped");
     let flip_uri = social_v1_profile_uri(&user_id);
@@ -3342,9 +3389,12 @@ async fn held_del_queue(
     String,
     String,
 )> {
+    let user_store = UserStore::process_wide()?;
     let user = random_pubky_id();
     let user_id = user.to_string();
-    UserDetails::from_pubky(user).put_to_graph().await?;
+    user_store
+        .put_details(&UserDetails::from_pubky(user))
+        .await?;
     let (post, post_id, post_uri) = pubky_app_post(&user_id, content);
     let store = new_in_memory_store();
     let handler = default_handler(
@@ -3487,10 +3537,13 @@ async fn test_deferred_del_at_the_dependency_limit_is_dead_lettered_with_the_pos
 #[tokio_shared_rt::test(shared)]
 async fn test_pubky_app_del_of_a_v0_user_without_a_queued_flip_is_handled() -> Result<()> {
     setup().await?;
+    let user_store = UserStore::process_wide()?;
 
     let user = random_pubky_id();
     let user_id = user.to_string();
-    UserDetails::from_pubky(user.clone()).put_to_graph().await?;
+    user_store
+        .put_details(&UserDetails::from_pubky(user.clone()))
+        .await?;
 
     let (post, post_id, post_uri) = pubky_app_post(&user_id, "Retry:Defer:NoFlip");
     let store = new_in_memory_store();
@@ -3548,6 +3601,7 @@ async fn test_pubky_app_del_of_a_v0_user_without_a_queued_flip_is_handled() -> R
 #[tokio_shared_rt::test(shared)]
 async fn test_del_is_applied_unless_a_put_indexes_what_its_path_holds() -> Result<()> {
     setup().await?;
+    let user_store = UserStore::process_wide()?;
     // What the homeserver answers for the path: a body, a failure, or nothing there
     type Answer = Option<Result<Vec<u8>, HsErrorKind>>;
     const CONTENT: &str = "Retry:DelOfHeldPath";
@@ -3578,7 +3632,9 @@ async fn test_del_is_applied_unless_a_put_indexes_what_its_path_holds() -> Resul
     for (held, answer, is_handled, is_kept) in cases {
         let user = random_pubky_id();
         let user_id = user.to_string();
-        UserDetails::from_pubky(user.clone()).put_to_graph().await?;
+        user_store
+            .put_details(&UserDetails::from_pubky(user.clone()))
+            .await?;
         let (post, post_id, post_uri) = pubky_app_post(&user_id, CONTENT);
         let store = new_in_memory_store();
         let files = tempfile::TempDir::new()?;
@@ -3634,9 +3690,12 @@ async fn test_del_is_applied_unless_a_put_indexes_what_its_path_holds() -> Resul
 #[tokio_shared_rt::test(shared)]
 async fn test_del_fails_while_the_put_of_what_its_path_holds_is_tried_again() -> Result<()> {
     setup().await?;
+    let user_store = UserStore::process_wide()?;
     let user = random_pubky_id();
     let user_id = user.to_string();
-    UserDetails::from_pubky(user).put_to_graph().await?;
+    user_store
+        .put_details(&UserDetails::from_pubky(user))
+        .await?;
     let blob = PubkyAppBlob::new(format!("Retry:DelOfHeldFile:{user_id}").into_bytes());
     let blob_uri = blob_uri_builder(user_id.clone(), blob.create_id());
     let file = PubkyAppFile {
@@ -3717,6 +3776,7 @@ async fn test_del_fails_while_the_put_of_what_its_path_holds_is_tried_again() ->
 #[tokio_shared_rt::test(shared)]
 async fn test_del_whose_homeserver_cannot_say_is_applied_at_its_retry_limit() -> Result<()> {
     setup().await?;
+    let user_store = UserStore::process_wide()?;
     const CONTENT: &str = "Retry:DelAtLimit";
     let (kept, deleted) = (true, false);
     // The entry's attempts before the run, the post after it, the entry's attempts after it
@@ -3728,7 +3788,9 @@ async fn test_del_whose_homeserver_cannot_say_is_applied_at_its_retry_limit() ->
     for (retry_count, is_kept, queued_at) in cases {
         let user = random_pubky_id();
         let user_id = user.to_string();
-        UserDetails::from_pubky(user.clone()).put_to_graph().await?;
+        user_store
+            .put_details(&UserDetails::from_pubky(user.clone()))
+            .await?;
         let (post, post_id, post_uri) = pubky_app_post(&user_id, CONTENT);
         let store = new_in_memory_store();
         let files = tempfile::TempDir::new()?;
@@ -3919,11 +3981,14 @@ async fn test_a_failed_flip_step_is_queued_and_rescheduled_with_the_transient_cl
 async fn test_a_failed_flip_step_at_max_retries_is_rescheduled_while_the_user_is_v0() -> Result<()>
 {
     setup().await?;
+    let user_store = UserStore::process_wide()?;
 
     let user = random_pubky_id();
     let user_id = user.to_string();
     // No epoch on the node: the user reads as `v0`
-    UserDetails::from_pubky(user).put_to_graph().await?;
+    user_store
+        .put_details(&UserDetails::from_pubky(user))
+        .await?;
     let flip_uri = social_v1_profile_uri(&user_id);
     let store = new_in_memory_store();
     let now = Utc::now().timestamp_millis();

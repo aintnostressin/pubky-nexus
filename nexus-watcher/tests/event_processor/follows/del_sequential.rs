@@ -2,7 +2,7 @@ use crate::event_processor::users::utils::find_user_counts;
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
 use nexus_common::models::notification::{Notification, NotificationBody};
-use nexus_common::models::user::Relationship;
+use nexus_common::models::user::UserStore;
 use nexus_common::types::Pagination;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::PubkyAppUser;
@@ -10,6 +10,7 @@ use pubky_social_specs::legacy_v0::PubkyAppUser;
 #[tokio_shared_rt::test(shared)]
 async fn test_homeserver_sequential_unfollow() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let user_store = UserStore::process_wide()?;
 
     // Create followee
     let followee_kp = Keypair::random();
@@ -110,7 +111,8 @@ async fn test_homeserver_sequential_unfollow() -> Result<()> {
         .await?;
 
     // Assert folowee relationships and notifications
-    let relationship = Relationship::get_by_id(&danonino_id, Some(&followee_id))
+    let relationship = user_store
+        .relationship(&danonino_id, Some(&followee_id))
         .await
         .unwrap()
         .expect("User relationship not found");
@@ -162,7 +164,8 @@ async fn test_homeserver_sequential_unfollow() -> Result<()> {
     assert_eq!(follower_count.following, 0);
     assert_eq!(follower_count.friends, 0);
 
-    let relationship = Relationship::get_by_id(&followee_id, Some(&enzo_id))
+    let relationship = user_store
+        .relationship(&followee_id, Some(&enzo_id))
         .await
         .unwrap()
         .expect("User relationship not found");

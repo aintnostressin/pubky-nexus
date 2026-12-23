@@ -169,7 +169,7 @@ impl FollowStore {
 mod tests {
     use super::*;
     use crate::db::{exec_single_row, queries};
-    use crate::models::user::UserDetails;
+    use crate::models::user::{UserDetails, UserStore};
     use crate::types::WotDepth;
     use crate::utils::test_utils::random_pubky_id;
     use crate::{types::DynError, StackConfig, StackManager};
@@ -418,15 +418,20 @@ mod tests {
     where
         F: std::future::Future<Output = Result<(), DynError>>,
     {
+        let user_store = UserStore::process_wide()?;
         let written = async {
             for id in profiles {
                 let mut user = UserDetails::from_pubky(PubkyId::try_from(id)?);
                 user.name = "reach set user".to_string();
-                user.put_profile_to_graph(&format!("pubky://{id}/pub/pubky.app/profile.json"))
+                user_store
+                    .put_profile(
+                        &mut user,
+                        &format!("pubky://{id}/pub/pubky.app/profile.json"),
+                    )
                     .await?;
             }
             for id in stubs {
-                UserDetails::create_stub_in_graph(&PubkyId::try_from(id)?).await?;
+                user_store.create_stub(&PubkyId::try_from(id)?).await?;
             }
             for (follower, followee) in follows {
                 exec_single_row(queries::put::create_follow(follower, followee, 1)).await?;

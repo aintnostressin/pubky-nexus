@@ -1,7 +1,7 @@
 use crate::event_processor::users::utils::find_user_details;
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
-use nexus_common::models::user::UserSearch;
+use nexus_common::models::user::UserStore;
 use nexus_watcher::errors::EventProcessorError;
 use nexus_watcher::events::handlers::user;
 use pubky::Keypair;
@@ -60,6 +60,7 @@ async fn test_user_del_idempotent() -> Result<()> {
 #[tokio_shared_rt::test(shared)]
 async fn test_user_del_graph_last_recovery() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let user_store = UserStore::process_wide()?;
 
     // Create a user with no relationships
     let user_kp = Keypair::random();
@@ -79,7 +80,7 @@ async fn test_user_del_graph_last_recovery() -> Result<()> {
 
     // Simulate partial failure of a previous del() attempt:
     // Step 1 succeeded: UserSearch cleaned
-    UserSearch::delete(&user_id).await?;
+    user_store.del_from_search(&user_id).await?;
     // Step 2 never ran: graph node still present (graph-last)
 
     // Verify the partial state: graph exists

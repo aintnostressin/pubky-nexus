@@ -5,10 +5,10 @@ use crate::event_processor::{
 };
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::db::RedisOps;
 use nexus_common::models::event::EventLine;
 use nexus_common::models::tag::{TagPage, TagStore, Tagged};
-use nexus_common::models::user::{UsersByTagSearch, TAG_GLOBAL_USER_TAGGERS};
+use nexus_common::models::user::TAG_GLOBAL_USER_TAGGERS;
+use nexus_common::utils::test_utils::remove_from_sorted_set;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{PubkyAppTag, PubkyAppUser};
 
@@ -216,10 +216,9 @@ async fn test_homeserver_user_tag_retry_heals_search_index() -> Result<()> {
 
     // Simulate the partial failure the Updated branch retries over: the graph
     // edge exists but the search index write was lost
-    UsersByTagSearch::remove_from_index_sorted_set(
-        None,
+    remove_from_sorted_set(
         &[&TAG_GLOBAL_USER_TAGGERS[..], &[label]].concat(),
-        &[tagged_user_id.as_str()],
+        &tagged_user_id,
     )
     .await
     .unwrap();

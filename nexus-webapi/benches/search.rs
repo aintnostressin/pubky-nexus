@@ -3,7 +3,7 @@ use nexus_common::{
     models::{
         post::search::{PostsByContentSearch, PostsByTagSearch},
         tag::{search::PrefixFold, TagStore},
-        user::UserSearch,
+        user::UserStore,
     },
     types::Pagination,
 };
@@ -19,6 +19,7 @@ fn bench_user_search(c: &mut Criterion) {
     println!("******************************************************************************");
 
     run_setup();
+    let users = UserStore::process_wide().unwrap();
 
     let username = "a"; // Will match the anonymous users
     let rt = Runtime::new().unwrap();
@@ -28,7 +29,8 @@ fn bench_user_search(c: &mut Criterion) {
         &username,
         |b, &username| {
             b.to_async(&rt).iter(|| async {
-                let result = UserSearch::get_by_name(username, None, Some(40))
+                let result = users
+                    .search_by_name(username, None, Some(40))
                     .await
                     .unwrap();
                 std::hint::black_box(result);

@@ -2,7 +2,7 @@
 
 use crate::event_processor::utils::watcher::{HomeserverHashIdPath, HomeserverIdPath, WatcherTest};
 use anyhow::{anyhow, Result};
-use nexus_common::models::user::UserCounts;
+use nexus_common::models::user::UserStore;
 use nexus_watcher::service::TEventProcessorRunner;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{
@@ -24,6 +24,7 @@ const NUM_USERS: usize = 10;
 #[tokio_shared_rt::test(shared)]
 async fn test_large_network_scenario_counts() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let users = UserStore::process_wide()?;
 
     if !PROCESS_EVENTS_ONE_BY_ONE {
         test = test.remove_event_processing().await;
@@ -223,7 +224,8 @@ async fn test_large_network_scenario_counts() -> Result<()> {
     let mut total_followers_counted = 0;
 
     for (_user_kp, user_id) in user_kps_and_ids.iter() {
-        let counts = UserCounts::get_by_id(user_id)
+        let counts = users
+            .counts(user_id)
             .await
             .unwrap()
             .expect("Counts not found in graph");

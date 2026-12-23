@@ -10,10 +10,11 @@ use crate::routes::v0::version::{versioned_handlers, ApiVersion};
 use crate::routes::Json as RequestJson;
 use crate::routes::Query;
 use crate::{Error, Result};
+use axum::extract::State;
 use axum::Json;
 use nexus_common::config::watcher::MODERATED_TAGS;
 use nexus_common::models::user::{
-    UserDetails, UserIdStream, UserStream, UserStreamInput, UserStreamSource,
+    UserDetails, UserIdStream, UserStore, UserStream, UserStreamInput, UserStreamSource,
     GLOBAL_INFLUENCERS_CACHE_SIZE, STARTER_PACK_MAX_SKIP,
 };
 use nexus_common::types::{StreamReach, Timeframe};
@@ -279,6 +280,7 @@ pub struct UserDetailsByIdsRequest {
     )
 )]
 pub async fn stream_users_details_by_ids_handler(
+    State(user_store): State<UserStore>,
     RequestJson(request): RequestJson<UserDetailsByIdsRequest>,
 ) -> Result<Json<Vec<UserDetails>>> {
     debug!(
@@ -287,7 +289,7 @@ pub async fn stream_users_details_by_ids_handler(
     );
 
     let user_ids = request.user_ids.to_string_vec();
-    let details = UserDetails::get_by_ids(&user_ids).await?;
+    let details = user_store.details_by_ids(&user_ids).await?;
 
     Ok(Json(details.into_iter().flatten().collect()))
 }

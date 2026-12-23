@@ -12,8 +12,11 @@ use pubky::pkarr::{SignedPacket, Timestamp};
 use pubky::{Keypair, PublicKey};
 use pubky_social_specs::PubkyId;
 
+use crate::db::kv::sorted_sets::{self, SORTED_PREFIX};
 use crate::db::kv::{RedisError, RedisResult};
-use crate::db::{Cache, DatabaseConfig, Graph, Neo4JConfig, Neo4jConnector, RedisConnector};
+use crate::db::{
+    get_redis_cache, Cache, DatabaseConfig, Graph, Neo4JConfig, Neo4jConnector, RedisConnector,
+};
 use crate::models::error::{ModelError, ModelResult};
 use crate::models::user::{PubkyConnectorResolver, UserIngestor};
 
@@ -41,6 +44,19 @@ pub(crate) fn feed_del_fault(author: &str) -> RedisResult<()> {
         ));
     }
     Ok(())
+}
+
+/// The score of `member` in the sorted set at `key_parts`, read through the process-wide
+/// connection: `None` when the set does not hold it.
+pub async fn sorted_set_score(key_parts: &[&str], member: &str) -> RedisResult<Option<isize>> {
+    let key = key_parts.join(":");
+    sorted_sets::check_member(&*get_redis_cache()?, SORTED_PREFIX, &key, member).await
+}
+
+/// Takes `member` out of the sorted set at `key_parts`, through the process-wide connection.
+pub async fn remove_from_sorted_set(key_parts: &[&str], member: &str) -> RedisResult<()> {
+    let key = key_parts.join(":");
+    sorted_sets::del(&*get_redis_cache()?, SORTED_PREFIX, &key, &[member]).await
 }
 
 /// A point in the external reference work of a post where a test can hold its handler: see

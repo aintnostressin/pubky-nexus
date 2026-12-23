@@ -11,7 +11,7 @@ use nexus_common::models::post::{
     KindFilter, PostCounts, PostDetails, PostKind, PostRelationships, StreamSource,
 };
 use nexus_common::models::resource::{references, view::ResourceView};
-use nexus_common::models::user::UserCounts;
+use nexus_common::models::user::UserStore;
 use nexus_common::types::{Pagination, StreamSorting};
 use nexus_common::universal_tag::normalize::{normalize_uri, resource_id};
 use nexus_common::utils::test_utils::{
@@ -1328,6 +1328,7 @@ async fn newer_version_waits_for_the_post_lock_before_its_post_write() -> Result
 #[tokio_shared_rt::test(shared)]
 async fn tombstones_keep_external_edges_and_retract_them_once() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let users = UserStore::process_wide()?;
     let key = Keypair::random();
     test.register_user(&key).await?;
     let author = key.public_key().to_z32();
@@ -1400,7 +1401,7 @@ async fn tombstones_keep_external_edges_and_retract_them_once() -> Result<()> {
             .is_some()
     );
     assert_eq!(
-        UserCounts::get_by_id(&author).await?.unwrap().replies,
+        users.counts(&author).await?.unwrap().replies,
         2,
         "the tombstone and the child are both replies"
     );
@@ -1512,6 +1513,7 @@ async fn hard_delete_of_a_tombstoned_external_reply_leaves_author_replies() -> R
 #[tokio_shared_rt::test(shared)]
 async fn tombstoned_external_reply_stays_out_of_root_graph_reads() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let users = UserStore::process_wide()?;
     let key = Keypair::random();
     test.register_user(&key).await?;
     let author = key.public_key().to_z32();
@@ -1568,7 +1570,7 @@ async fn tombstoned_external_reply_stays_out_of_root_graph_reads() -> Result<()>
     );
     assert!(PostCounts::get_from_graph(&author, &id).await?.unwrap().1);
     assert_eq!(
-        UserCounts::get_by_id(&author).await?.unwrap().replies,
+        users.counts(&author).await?.unwrap().replies,
         2,
         "the tombstone and the child are both replies"
     );

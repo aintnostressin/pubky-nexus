@@ -9,8 +9,9 @@ use crate::routes::v0::version::{versioned_handlers, ApiVersion};
 use crate::routes::Path;
 use crate::routes::Query;
 use crate::{Error, Result};
+use axum::extract::State;
 use axum::Json;
-use nexus_common::models::user::{UserSearch, UsersByTagSearch};
+use nexus_common::models::user::{UserSearch, UserStore, UsersByTagSearch};
 use nexus_common::types::StreamReach;
 use serde::Deserialize;
 use tracing::debug;
@@ -40,6 +41,7 @@ pub struct SearchQuery {
     )
 )]
 pub async fn search_users_by_name_handler(
+    State(user_store): State<UserStore>,
     Path(prefix): Path<UsernamePrefix>,
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<UserSearch>> {
@@ -47,7 +49,10 @@ pub async fn search_users_by_name_handler(
 
     let pagination = query.pagination.to_pagination(None, None);
 
-    match UserSearch::get_by_name(&prefix, pagination.skip, pagination.limit).await? {
+    match user_store
+        .search_by_name(&prefix, pagination.skip, pagination.limit)
+        .await?
+    {
         Some(user_search) => Ok(Json(user_search)),
         None => Ok(Json(UserSearch::default())),
     }
@@ -71,6 +76,7 @@ pub async fn search_users_by_name_handler(
     )
 )]
 pub async fn search_users_by_id_handler(
+    State(user_store): State<UserStore>,
     Path(prefix): Path<UserIdPrefix>,
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<UserSearch>> {
@@ -78,7 +84,10 @@ pub async fn search_users_by_id_handler(
 
     let pagination = query.pagination.to_pagination(None, None);
 
-    match UserSearch::get_by_id(&prefix, pagination.skip, pagination.limit).await? {
+    match user_store
+        .search_by_id(&prefix, pagination.skip, pagination.limit)
+        .await?
+    {
         Some(user_search) => Ok(Json(user_search)),
         None => Ok(Json(UserSearch::default())),
     }
@@ -99,6 +108,7 @@ pub struct SearchUsersByTagsQuery<V: ApiVersion> {
 /// The one body behind `search_users_by_tags_handler_v0` and `search_users_by_tags_handler_v1`:
 /// the users tagged with any of the labels, as the version folds them.
 pub async fn search_users_by_tags<V: ApiVersion>(
+    State(user_store): State<UserStore>,
     Query(query): Query<SearchUsersByTagsQuery<V>>,
 ) -> Result<Json<Vec<UsersByTagSearch>>> {
     debug!(
@@ -121,15 +131,17 @@ pub async fn search_users_by_tags<V: ApiVersion>(
 
     let users = match (query.user_id, query.reach) {
         (Some(user_id), Some(reach)) => {
-            UsersByTagSearch::get_by_labels_with_reach(&labels, &user_id, reach, pagination).await?
+            user_store
+                .search_by_tags_with_reach(&labels, &user_id, reach, pagination)
+                .await?
         }
-        _ => UsersByTagSearch::get_by_labels(&labels, pagination).await?,
+        _ => user_store.search_by_tags(&labels, pagination).await?,
     };
     Ok(Json(users))
 }
 
 versioned_handlers! {
-    search_users_by_tags_handler_v0 / search_users_by_tags_handler_v1 => search_users_by_tags(query: Query<shapes::SearchUsersByTagsQuery>) -> Vec<UsersByTagSearch>;
+    search_users_by_tags_handler_v0 / search_users_by_tags_handler_v1 => search_users_by_tags(user_store: State<UserStore>, query: Query<shapes::SearchUsersByTagsQuery>) -> Vec<UsersByTagSearch>;
     #[utoipa::path(
         get,
         path = SEARCH_USERS_BY_TAGS_ROUTE,

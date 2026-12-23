@@ -504,7 +504,7 @@ mod tests {
     use crate::events::retry::store::InMemoryRetryStore;
     use crate::events::EventType;
     use nexus_common::db::{exec_single_row, queries};
-    use nexus_common::models::user::{Epoch, UserDetails};
+    use nexus_common::models::user::{Epoch, UserDetails, UserStore};
     use nexus_common::types::DynError;
     use nexus_common::utils::test_utils::random_pubky_id;
     use nexus_common::{StackConfig, StackManager};
@@ -821,9 +821,12 @@ mod tests {
     async fn a_failed_flip_step_of_a_v1_user_at_the_limit_is_dead_lettered_at_warn(
     ) -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let users = UserStore::process_wide()?;
         let user = random_pubky_id();
-        UserDetails::from_pubky(user.clone()).put_to_graph().await?;
-        Epoch::set_v1_in_graph(&user).await?;
+        users
+            .put_details(&UserDetails::from_pubky(user.clone()))
+            .await?;
+        users.set_epoch_v1(&user).await?;
 
         let flip_uri = flip_profile_uri(&user);
         let index_key = IndexKey::for_uri(&flip_uri);
@@ -863,7 +866,7 @@ mod tests {
             store.get(&index_key).await?.is_none(),
             "a v1 user's entry is dead-lettered at the limit"
         );
-        assert_eq!(Epoch::get_from_graph(&user).await?, Epoch::V1);
+        assert_eq!(users.epoch(&user).await?, Epoch::V1);
         let text = error.to_string();
         logs_assert(|lines| {
             let dead_letter: Vec<_> = lines

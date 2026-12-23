@@ -1,10 +1,8 @@
-use super::UserDetails;
+use super::{UserDetails, UserStore};
 use crate::db::graph::Query;
-use crate::db::kv::{sorted_key, RedisResult, SortOrder};
-use crate::db::{
-    fetch_all_rows_from_graph, get_neo4j_graph, get_redis_conn, queries, GraphError, GraphResult,
-    RedisOps,
-};
+use crate::db::kv::sorted_sets::{self, SORTED_PREFIX};
+use crate::db::kv::{sorted_key, SortOrder};
+use crate::db::{queries, GraphError, GraphResult, RedisError};
 use crate::models::error::ModelResult;
 use crate::models::tag::store::{USER_TAGGERS_PREFIX, USER_TAGS_KEY_PARTS};
 use crate::types::{Pagination, StreamReach};
@@ -19,14 +17,14 @@ use utoipa::ToSchema;
 pub const USER_NAME_KEY_PARTS: [&str; 2] = ["Users", "Name"];
 pub const USER_ID_KEY_PARTS: [&str; 2] = ["Users", "ID"];
 pub const TAG_GLOBAL_USER_TAGGERS: [&str; 4] = ["Tags", "Global", "User", "Taggers"];
-/// `User:Search:Names`, a hash of user id to the lowercase name the user is
-/// indexed under in `Sorted:Users:Name`. It is the only record of which
-/// `name:id` member belongs to a user, so a rename, a delete and a retry can
-/// remove it without reading the profile.
-const SEARCH_NAMES_KEY_PARTS: [&str; 1] = ["Names"];
-/// `User:Search:Deleted`, the set of tombstoned user ids: the Redis mirror of
-/// the graph's `deleted` flag, read atomically by the users-by-tag sync.
-const SEARCH_DELETED_KEY_PARTS: [&str; 1] = ["Deleted"];
+/// A hash of user id to the lowercase name the user is indexed under in
+/// `Sorted:Users:Name`. It is the only record of which `name:id` member
+/// belongs to a user, so a rename, a delete and a retry can remove it without
+/// reading the profile.
+const SEARCH_NAMES_KEY: &str = "User:Search:Names";
+/// The set of tombstoned user ids: the Redis mirror of the graph's `deleted`
+/// flag, read atomically by the users-by-tag sync.
+const SEARCH_DELETED_KEY: &str = "User:Search:Deleted";
 const EVICT_PAGE_SIZE: usize = 500;
 const REINDEX_PAGE_SIZE: usize = 1_000;
 
@@ -140,9 +138,7 @@ impl From<(String, f64)> for UsersByTagSearch {
     }
 }
 
-impl RedisOps for UsersByTagSearch {}
-
-impl UsersByTagSearch {
+impl UserStore {
     /// Indexes user profile tags into per-label global sorted sets from a
     /// graph snapshot, streaming one label row at a time. Only for full
     /// rebuilds over quiescent or empty Redis (`db mock`, full reindex); live
@@ -152,9 +148,9 @@ impl UsersByTagSearch {
     ///
     /// # Errors
     /// Returns an error when the graph read or a Redis write fails.
-    pub async fn reindex() -> ModelResult<()> {
-        let graph = get_neo4j_graph()?;
-        let mut rows = graph
+    pub async fn reindex_users_by_tag(&self) -> ModelResult<()> {
+        let mut rows = self
+            .graph
             .execute(queries::get::global_tags_by_user())
             .await
             .map_err(GraphError::from)?;
@@ -163,8 +159,8 @@ impl UsersByTagSearch {
             let label: &str = row.get("label").unwrap_or("");
             let sorted_set: Vec<(f64, &str)> = row.get("sorted_set").unwrap_or(Vec::new());
             if !label.is_empty() && !sorted_set.is_empty() {
-                let key_parts = [&TAG_GLOBAL_USER_TAGGERS[..], &[label]].concat();
-                Self::put_index_sorted_set(&key_parts, &sorted_set, None, None).await?;
+                let key = users_by_tag_key(label);
+                sorted_sets::put(&*self.cache, SORTED_PREFIX, &key, &sorted_set, None).await?;
             }
         }
         Ok(())
@@ -184,21 +180,23 @@ impl UsersByTagSearch {
     /// [`crate::models::error::ModelError::GraphOperationFailed`] on graph
     /// failures, including `GraphError::QueryTimeout` when the graph path
     /// exceeds its budget.
-    pub async fn get_by_labels(
+    pub async fn search_by_tags(
+        &self,
         labels: &[String],
         pagination: Pagination,
     ) -> ModelResult<Vec<UsersByTagSearch>> {
         match labels {
             // Single label: served straight from the per-label sorted set
             [label] => {
-                let users = Self::try_from_index_sorted_set(
-                    &[&TAG_GLOBAL_USER_TAGGERS[..], &[label.as_str()]].concat(),
+                let users = sorted_sets::get_range(
+                    &*self.cache,
+                    SORTED_PREFIX,
+                    &users_by_tag_key(label),
                     None,
                     None,
                     pagination.skip,
                     pagination.limit,
                     SortOrder::Descending,
-                    None,
                 )
                 .await?;
                 Ok(users
@@ -207,17 +205,15 @@ impl UsersByTagSearch {
             }
             // Union across labels needs an aggregation over multiple sorted sets,
             // so it goes to the graph instead
-            _ => Self::get_from_graph(queries::get::search_users_by_tags(
-                labels,
-                pagination.skip,
-                pagination.limit,
-            ))
-            .await
-            .map_err(Into::into),
+            _ => {
+                let query =
+                    queries::get::search_users_by_tags(labels, pagination.skip, pagination.limit);
+                Ok(self.search_by_tags_in_graph(query).await?)
+            }
         }
     }
 
-    /// [`Self::get_by_labels`] restricted to the users in `user_id`'s
+    /// [`Self::search_by_tags`] restricted to the users in `user_id`'s
     /// `reach`, excluding `user_id`. Scores are the same as unfiltered, and an
     /// unknown user yields an empty list. Always served from the graph, which
     /// pages the result itself, under the same 10-second budget.
@@ -225,32 +221,30 @@ impl UsersByTagSearch {
     /// # Errors
     /// Returns [`crate::models::error::ModelError::GraphOperationFailed`] on
     /// graph failures, including `GraphError::QueryTimeout`.
-    pub async fn get_by_labels_with_reach(
+    pub async fn search_by_tags_with_reach(
+        &self,
         labels: &[String],
         user_id: &str,
         reach: StreamReach,
         pagination: Pagination,
     ) -> ModelResult<Vec<UsersByTagSearch>> {
-        Self::get_from_graph(queries::get::search_users_by_tags_with_reach(
+        let query = queries::get::search_users_by_tags_with_reach(
             labels,
             user_id,
             &reach,
             pagination.skip,
             pagination.limit,
-        ))
-        .await
-        .map_err(Into::into)
+        );
+        Ok(self.search_by_tags_in_graph(query).await?)
     }
 
-    async fn get_from_graph(query: Query) -> GraphResult<Vec<UsersByTagSearch>> {
-        let graph = get_neo4j_graph()?;
-
+    async fn search_by_tags_in_graph(&self, query: Query) -> GraphResult<Vec<UsersByTagSearch>> {
         // The 10-second budget covers execution AND row streaming: execute()
         // only submits the query and the heavy work (ORDER BY materializes at
         // the first pull) happens while streaming, so a timeout on execute
         // alone lets a slow query run until the HTTP layer's 408.
         timeout(Duration::from_secs(10), async {
-            let mut result = graph.execute(query).await?;
+            let mut result = self.graph.execute(query).await?;
 
             let mut users = Vec::new();
             while let Some(row) = result.try_next().await? {
@@ -270,7 +264,7 @@ impl UsersByTagSearch {
     /// Syncs the per-label score for a user from the taggers set the tag
     /// handlers already maintain idempotently: the score becomes the set
     /// cardinality, and the member is removed when the set empties or when
-    /// the user is in the deleted set [`UserSearch`] maintains. Everything
+    /// the user is in the deleted set the search writes maintain. Everything
     /// runs as one Lua script, so concurrent events for the same (user, label)
     /// cannot commit a stale score and a concurrent tombstone cannot be
     /// raced; the callers need no gating and retries converge on their own.
@@ -278,40 +272,42 @@ impl UsersByTagSearch {
     ///
     /// # Errors
     /// Returns an error if the Redis script execution fails.
-    pub async fn sync_index_score(user_id: &str, label: &str) -> RedisResult<()> {
-        let deleted_key = UserSearch::deleted_set_key().await;
-        Self::put_cardinality_index_sorted_set(
+    pub async fn sync_tag_score(&self, user_id: &str, label: &str) -> ModelResult<()> {
+        Ok(sorted_sets::sync_score_from_set_cardinality(
+            &*self.cache,
             USER_TAGGERS_PREFIX,
-            &[user_id, label],
-            &[&TAG_GLOBAL_USER_TAGGERS[..], &[label]].concat(),
+            &format!("{user_id}:{label}"),
+            SORTED_PREFIX,
+            &users_by_tag_key(label),
             user_id,
-            Some((&deleted_key, user_id)),
+            Some((SEARCH_DELETED_KEY, user_id)),
         )
-        .await
+        .await?)
     }
 
     /// Re-derives the user's entry in every per-label sorted set their
     /// profile tags placed them in: evicts them while they are in the deleted
     /// set, restores them once a recreated profile removed them from it. Each
     /// per-label sync checks the set atomically, so concurrent tag events
-    /// cannot race the outcome. Must run after the [`UserSearch`] write that
+    /// cannot race the outcome. Must run after the search write that
     /// changed the set settled.
     ///
     /// # Errors
     /// Returns an error when reading the user's tag labels or syncing a
     /// label fails.
-    pub async fn sync_user_labels(user_id: &str) -> RedisResult<()> {
-        let key_parts = [&USER_TAGS_KEY_PARTS[..], &[user_id]].concat();
+    pub async fn sync_tag_scores(&self, user_id: &str) -> ModelResult<()> {
+        let key = [&USER_TAGS_KEY_PARTS[..], &[user_id]].concat().join(":");
         let mut skip = 0;
         loop {
-            let page = Self::try_from_index_sorted_set(
-                &key_parts,
+            let page = sorted_sets::get_range(
+                &*self.cache,
+                SORTED_PREFIX,
+                &key,
                 None,
                 None,
                 Some(skip),
                 Some(EVICT_PAGE_SIZE),
                 SortOrder::Descending,
-                None,
             )
             .await?;
             let Some(page) = page else { break };
@@ -320,7 +316,7 @@ impl UsersByTagSearch {
             }
             let page_len = page.len();
             for (label, _) in page {
-                Self::sync_index_score(user_id, &label).await?;
+                self.sync_tag_score(user_id, &label).await?;
             }
             if page_len < EVICT_PAGE_SIZE {
                 break;
@@ -335,16 +331,18 @@ impl UsersByTagSearch {
 #[derive(Serialize, Deserialize, ToSchema, Default)]
 pub struct UserSearch(pub Vec<String>);
 
-impl RedisOps for UserSearch {}
-
-impl UserSearch {
-    pub async fn get_by_name(
+impl UserStore {
+    /// The users whose lowercase name starts with `name_prefix`, `None` if there are none.
+    pub async fn search_by_name(
+        &self,
         name_prefix: &str,
         skip: Option<usize>,
         limit: Option<usize>,
-    ) -> RedisResult<Option<Self>> {
+    ) -> ModelResult<Option<UserSearch>> {
         // Perform the lexicographical range search
-        let elements = Self::get_from_index_name(name_prefix, skip, limit).await?;
+        let elements = self
+            .search_lex(&USER_NAME_KEY_PARTS, name_prefix, skip, limit)
+            .await?;
 
         // If elements exist, process them to extract user_ids
         if let Some(elements) = elements {
@@ -362,50 +360,47 @@ impl UserSearch {
         Ok(None)
     }
 
-    pub async fn get_by_id(
+    /// The users whose id starts with `id_prefix`, `None` if there are none.
+    pub async fn search_by_id(
+        &self,
         id_prefix: &str,
         skip: Option<usize>,
         limit: Option<usize>,
-    ) -> RedisResult<Option<Self>> {
+    ) -> ModelResult<Option<UserSearch>> {
         // Perform the lexicographical range search
-        let elements = Self::get_from_index_id(id_prefix, skip, limit).await?;
+        let elements = self
+            .search_lex(&USER_ID_KEY_PARTS, id_prefix, skip, limit)
+            .await?;
 
         Ok(elements.map(UserSearch))
     }
 
-    pub async fn get_from_index_name(
-        name_prefix: &str,
+    /// The members of the index at `key_parts` that start with `prefix`, in any case.
+    async fn search_lex(
+        &self,
+        key_parts: &[&str],
+        prefix: &str,
         skip: Option<usize>,
         limit: Option<usize>,
-    ) -> RedisResult<Option<Vec<String>>> {
-        // Convert the username to lowercase to ensure case-insensitive search
-        let name_prefix = name_prefix.to_lowercase();
+    ) -> ModelResult<Option<Vec<String>>> {
+        // The indexes hold lowercase names and ids
+        let prefix = prefix.to_lowercase();
 
-        let min = format!("[{name_prefix}"); // Inclusive range starting with "name_prefix"
-        let max = format!("({name_prefix}~"); // Exclusive range ending just after "name_prefix"
+        let min = format!("[{prefix}"); // Inclusive range starting with "prefix"
+        let max = format!("({prefix}~"); // Exclusive range ending just after "prefix"
 
-        // Perform the lexicographical range search
-        Self::try_from_index_sorted_set_lex(&USER_NAME_KEY_PARTS, &min, &max, skip, limit).await
-    }
-
-    pub async fn get_from_index_id(
-        id_prefix: &str,
-        skip: Option<usize>,
-        limit: Option<usize>,
-    ) -> RedisResult<Option<Vec<String>>> {
-        let id_prefix = id_prefix.to_lowercase();
-
-        let min = format!("[{id_prefix}"); // Inclusive range starting with "id_prefix"
-        let max = format!("({id_prefix}~"); // Exclusive range ending just after "id_prefix"
-
-        Self::try_from_index_sorted_set_lex(&USER_ID_KEY_PARTS, &min, &max, skip, limit).await
+        let key = key_parts.join(":");
+        Ok(
+            sorted_sets::get_lex_range(&*self.cache, SORTED_PREFIX, &key, &min, &max, skip, limit)
+                .await?,
+        )
     }
 
     /// Indexes a profile under its lowercase name and by id, and takes the user
     /// out of the deleted set. The member a rename has to drop comes from the
     /// names hash, so the call is safe to retry after any partial failure.
-    pub async fn index_profile(details: &UserDetails) -> RedisResult<()> {
-        Self::apply_writes(&[SearchWrite::Index {
+    pub async fn index_profile(&self, details: &UserDetails) -> ModelResult<()> {
+        self.apply_search_writes(&[SearchWrite::Index {
             id: details.id.as_ref(),
             name: details.name.to_lowercase(),
         }])
@@ -414,13 +409,15 @@ impl UserSearch {
 
     /// Takes a tombstoned user out of both indexes and into the deleted set,
     /// where the users-by-tag sync reads it.
-    pub async fn mark_tombstoned(user_id: &str) -> RedisResult<()> {
-        Self::apply_writes(&[SearchWrite::Tombstone { id: user_id }]).await
+    pub async fn mark_tombstoned(&self, user_id: &str) -> ModelResult<()> {
+        self.apply_search_writes(&[SearchWrite::Tombstone { id: user_id }])
+            .await
     }
 
     /// Drops a hard-deleted user from both indexes and from the deleted set.
-    pub async fn delete(user_id: &str) -> RedisResult<()> {
-        Self::apply_writes(&[SearchWrite::Drop { id: user_id }]).await
+    pub async fn del_from_search(&self, user_id: &str) -> ModelResult<()> {
+        self.apply_search_writes(&[SearchWrite::Drop { id: user_id }])
+            .await
     }
 
     /// Indexes each user, or tombstones them when deleted, without telling a
@@ -428,13 +425,13 @@ impl UserSearch {
     /// migration calls it, with every `:User`: the stubs it indexes are dropped
     /// by `UserSearchStateBackfill1792157548` later in the same migration run.
     /// Nothing else may call it; use [`Self::index_profile`],
-    /// [`Self::mark_tombstoned`] or [`Self::delete`].
-    pub async fn put_to_index(details_list: &[&UserDetails]) -> RedisResult<()> {
+    /// [`Self::mark_tombstoned`] or [`Self::del_from_search`].
+    pub async fn put_to_search(&self, details_list: &[&UserDetails]) -> ModelResult<()> {
         let writes: Vec<SearchWrite> = details_list
             .iter()
             .map(|details| SearchWrite::for_user(details, false))
             .collect();
-        Self::apply_writes(&writes).await
+        self.apply_search_writes(&writes).await
     }
 
     /// Rebuilds the search state of every user from the graph, one keyset page
@@ -452,9 +449,12 @@ impl UserSearch {
     ///
     /// # Errors
     /// Returns an error when a graph page or a Redis write fails.
-    pub async fn reindex() -> ModelResult<()> {
+    pub async fn reindex_search(&self) -> ModelResult<()> {
         let mut after_id = String::new();
-        while let Some(last_id) = Self::reindex_page(&after_id, REINDEX_PAGE_SIZE).await? {
+        while let Some(last_id) = self
+            .reindex_search_page(&after_id, REINDEX_PAGE_SIZE)
+            .await?
+        {
             after_id = last_id;
         }
         Ok(())
@@ -462,8 +462,13 @@ impl UserSearch {
 
     /// Rebuilds the search state of the users on the keyset page after
     /// `after_id`, and returns the page's last id: `None` past the last page.
-    async fn reindex_page(after_id: &str, limit: usize) -> ModelResult<Option<String>> {
-        let rows = fetch_all_rows_from_graph(queries::get::get_users_page(after_id, limit)).await?;
+    async fn reindex_search_page(
+        &self,
+        after_id: &str,
+        limit: usize,
+    ) -> ModelResult<Option<String>> {
+        let query = queries::get::get_users_page(after_id, limit);
+        let rows = self.graph.fetch_all_rows(query).await?;
         let Some(last) = rows.last() else {
             return Ok(None);
         };
@@ -480,75 +485,68 @@ impl UserSearch {
             .iter()
             .map(|(details, is_stub)| SearchWrite::for_user(details, *is_stub))
             .collect();
-        Self::apply_writes(&writes).await?;
+        self.apply_search_writes(&writes).await?;
         for (tombstone, _) in page.iter().filter(|(details, _)| details.deleted) {
-            UsersByTagSearch::sync_user_labels(&tombstone.id).await?;
+            self.sync_tag_scores(&tombstone.id).await?;
         }
         Ok(Some(last_id))
     }
 
     /// The lowercase name each user is indexed under, `None` when unindexed.
-    pub async fn indexed_names(user_ids: &[&str]) -> RedisResult<Vec<Option<String>>> {
+    pub async fn indexed_names(&self, user_ids: &[&str]) -> ModelResult<Vec<Option<String>>> {
         if user_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut conn = get_redis_conn().await?;
-        Ok(redis::cmd("HMGET")
-            .arg(Self::names_hash_key().await)
+        let mut conn = self.cache.connection().await?;
+        let names = redis::cmd("HMGET")
+            .arg(SEARCH_NAMES_KEY)
             .arg(user_ids)
             .query_async(&mut conn)
-            .await?)
+            .await
+            .map_err(RedisError::from)?;
+        Ok(names)
     }
 
-    /// Full key of the deleted set, for guards that run inside another script.
-    pub async fn deleted_set_key() -> String {
-        format!(
-            "{}:{}",
-            Self::prefix().await,
-            SEARCH_DELETED_KEY_PARTS.join(":")
-        )
-    }
-
-    async fn names_hash_key() -> String {
-        format!(
-            "{}:{}",
-            Self::prefix().await,
-            SEARCH_NAMES_KEY_PARTS.join(":")
-        )
-    }
-
-    async fn apply_writes(writes: &[SearchWrite<'_>]) -> RedisResult<()> {
+    async fn apply_search_writes(&self, writes: &[SearchWrite<'_>]) -> ModelResult<()> {
         if writes.is_empty() {
             return Ok(());
         }
         let mut invocation = SEARCH_WRITES.prepare_invoke();
-        Self::search_keys(&mut invocation).await;
+        search_keys(&mut invocation);
         for write in writes {
             for arg in write.args() {
                 invocation.arg(arg);
             }
         }
-        let mut conn = get_redis_conn().await?;
-        let _: i64 = invocation.invoke_async(&mut conn).await?;
+        let mut conn = self.cache.connection().await?;
+        let _: i64 = invocation
+            .invoke_async(&mut conn)
+            .await
+            .map_err(RedisError::from)?;
         Ok(())
     }
+}
 
-    /// The four keys [`SEARCH_WRITES`] works on, in the order it reads them.
-    async fn search_keys(invocation: &mut redis::ScriptInvocation<'_>) {
-        invocation
-            .key(Self::names_hash_key().await)
-            .key(sorted_key(&USER_NAME_KEY_PARTS))
-            .key(sorted_key(&USER_ID_KEY_PARTS))
-            .key(Self::deleted_set_key().await);
-    }
+/// The four keys [`SEARCH_WRITES`] works on, in the order it reads them.
+fn search_keys(invocation: &mut redis::ScriptInvocation<'_>) {
+    invocation
+        .key(SEARCH_NAMES_KEY)
+        .key(sorted_key(&USER_NAME_KEY_PARTS))
+        .key(sorted_key(&USER_ID_KEY_PARTS))
+        .key(SEARCH_DELETED_KEY);
+}
+
+/// The sorted set of the users tagged `label`, scored by how many taggers gave it.
+fn users_by_tag_key(label: &str) -> String {
+    [&TAG_GLOBAL_USER_TAGGERS[..], &[label]].concat().join(":")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::exec_single_row;
-    use crate::db::kv::ScoreAction;
-    use crate::models::tag::{TagStore, Tagged};
+    use crate::db::get_redis_conn;
+    use crate::db::kv::{sets, RedisResult, ScoreAction};
+    use crate::models::tag::Tagged;
     use crate::utils::test_utils::random_pubky_id;
     use crate::{types::DynError, StackConfig, StackManager};
 
@@ -592,29 +590,31 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn test_a_bad_entry_fails_the_whole_batch() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let users = UserStore::process_wide()?;
         let good = random_pubky_id().to_string();
         let bad = random_pubky_id().to_string();
 
-        let nameless = UserSearch::apply_writes(&[
-            SearchWrite::Index {
-                id: &good,
-                name: "good".to_string(),
-            },
-            SearchWrite::Index {
-                id: &bad,
-                name: String::new(),
-            },
-        ])
-        .await;
+        let nameless = users
+            .apply_search_writes(&[
+                SearchWrite::Index {
+                    id: &good,
+                    name: "good".to_string(),
+                },
+                SearchWrite::Index {
+                    id: &bad,
+                    name: String::new(),
+                },
+            ])
+            .await;
         let mut unknown = SEARCH_WRITES.prepare_invoke();
-        UserSearch::search_keys(&mut unknown).await;
+        search_keys(&mut unknown);
         for arg in ["index", good.as_str(), "good", "rename", bad.as_str(), ""] {
             unknown.arg(arg);
         }
         let mut conn = get_redis_conn().await?;
         let unknown: redis::RedisResult<i64> = unknown.invoke_async(&mut conn).await;
-        let written = UserSearch::indexed_names(&[&good]).await;
-        delete_user(&good).await?;
+        let written = users.indexed_names(&[&good]).await;
+        delete_user(&users, &good).await?;
 
         assert!(nameless.is_err(), "index without a name is refused");
         assert!(unknown.is_err(), "an unknown operation is refused");
@@ -624,31 +624,35 @@ mod tests {
 
     /// Rebuilds only the page that starts at `user_id`: no other id falls
     /// between it and its prefix one character shorter.
-    async fn reindex_one(user_id: &str) -> ModelResult<()> {
-        UserSearch::reindex_page(&user_id[..user_id.len() - 1], 1).await?;
+    async fn reindex_one(users: &UserStore, user_id: &str) -> ModelResult<()> {
+        users
+            .reindex_search_page(&user_id[..user_id.len() - 1], 1)
+            .await?;
         Ok(())
+    }
+
+    async fn score(users: &UserStore, key: &str, member: &str) -> RedisResult<Option<isize>> {
+        sorted_sets::check_member(&*users.cache, SORTED_PREFIX, key, member).await
     }
 
     /// The name the hash records for `user_id`, and whether the name index
     /// holds them under `name` and the id index holds them at all.
     async fn search_state(
+        users: &UserStore,
         user_id: &str,
         name: &str,
     ) -> Result<(Option<String>, bool, bool), DynError> {
-        let recorded = UserSearch::indexed_names(&[user_id]).await?.pop().flatten();
+        let recorded = users.indexed_names(&[user_id]).await?.pop().flatten();
         let name_member = format!("{name}:{user_id}");
-        let by_name =
-            UserSearch::check_sorted_set_member(None, &USER_NAME_KEY_PARTS, &[&name_member])
-                .await?;
-        let by_id =
-            UserSearch::check_sorted_set_member(None, &USER_ID_KEY_PARTS, &[user_id]).await?;
+        let by_name = score(users, &USER_NAME_KEY_PARTS.join(":"), &name_member).await?;
+        let by_id = score(users, &USER_ID_KEY_PARTS.join(":"), user_id).await?;
         Ok((recorded, by_name.is_some(), by_id.is_some()))
     }
 
     /// Hard-deletes the user as the watcher does: node and search state.
-    async fn delete_user(user_id: &str) -> Result<(), DynError> {
-        exec_single_row(queries::del::delete_user(user_id)).await?;
-        UserSearch::delete(user_id).await?;
+    async fn delete_user(users: &UserStore, user_id: &str) -> Result<(), DynError> {
+        users.del_from_graph(user_id).await?;
+        users.del_from_search(user_id).await?;
         Ok(())
     }
 
@@ -660,6 +664,7 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn test_reindex_drops_only_discovery_stubs() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let users = UserStore::process_wide()?;
         let stub = UserDetails::from_pubky(random_pubky_id());
         let mut legacy = UserDetails::from_pubky(random_pubky_id());
         legacy.name = "Legacy Profile".to_string();
@@ -668,31 +673,30 @@ mod tests {
         let [stub_id, legacy_id, profile_id] = &ids;
 
         for details in [&stub, &legacy] {
-            details.put_to_graph().await?;
+            users.put_details(details).await?;
         }
         for details in [&stub, &legacy] {
-            UserSearch::index_profile(details).await?;
+            users.index_profile(details).await?;
         }
-        profile
-            .put_profile_to_graph(&format!("pubky://{profile_id}/pub/pubky.app/profile.json"))
-            .await?;
+        let uri = format!("pubky://{profile_id}/pub/pubky.app/profile.json");
+        users.put_profile(&mut profile, &uri).await?;
 
         let outcome = async {
             for user_id in &ids {
-                reindex_one(user_id).await?;
+                reindex_one(&users, user_id).await?;
             }
             assert_eq!(
-                search_state(stub_id, stub_id).await?,
+                search_state(&users, stub_id, stub_id).await?,
                 (None, false, false),
                 "the stub leaves the search"
             );
             assert_eq!(
-                search_state(legacy_id, "legacy profile").await?,
+                search_state(&users, legacy_id, "legacy profile").await?,
                 (Some("legacy profile".to_string()), true, true),
                 "a profile without a uri stays indexed under its name"
             );
             assert_eq!(
-                search_state(profile_id, profile_id).await?,
+                search_state(&users, profile_id, profile_id).await?,
                 (Some(profile_id.clone()), true, true),
                 "a profile named after its key stays indexed"
             );
@@ -701,7 +705,7 @@ mod tests {
         .await;
 
         for user_id in &ids {
-            delete_user(user_id).await?;
+            delete_user(&users, user_id).await?;
         }
         outcome
     }
@@ -711,41 +715,39 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn test_reindex_evicts_a_tagged_tombstone() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let users = UserStore::process_wide()?;
         let tombstone_id = random_pubky_id();
         let tombstone = tombstone_id.to_string();
         let tagger = random_pubky_id().to_string();
         let label = "reindextombstone";
-        let label_key = [&TAG_GLOBAL_USER_TAGGERS[..], &[label]].concat();
+        let label_key = users_by_tag_key(label);
 
-        UserDetails::tombstone(&tombstone_id).put_to_graph().await?;
-        let tags = TagStore::process_wide()?;
+        users
+            .put_details(&UserDetails::tombstone(&tombstone_id))
+            .await?;
+        let tags = &users.tag_store;
         let tagged = Tagged::User(&tombstone);
         tags.add_tagger(tagged, label, &tagger).await?;
         tags.update_label_score(tagged, label, ScoreAction::Increment(1.0))
             .await?;
-        UsersByTagSearch::sync_index_score(&tombstone, label).await?;
+        users.sync_tag_score(&tombstone, label).await?;
 
         let outcome = async {
-            reindex_one(&tombstone).await?;
+            reindex_one(&users, &tombstone).await?;
             let (_, deleted) =
-                UserSearch::check_set_member(&SEARCH_DELETED_KEY_PARTS, &tombstone).await?;
+                sets::check_member(&*users.cache, "User:Search", "Deleted", &tombstone).await?;
             assert!(deleted, "the tombstone joins the deleted set");
-            let score =
-                UsersByTagSearch::check_sorted_set_member(None, &label_key, &[&tombstone]).await?;
+            let score = score(&users, &label_key, &tombstone).await?;
             assert!(score.is_none(), "the tombstone leaves users-by-tag");
             Ok::<(), DynError>(())
         }
         .await;
 
-        delete_user(&tombstone).await?;
+        delete_user(&users, &tombstone).await?;
         tags.remove_tagger(tagged, label, &tagger).await?;
-        UsersByTagSearch::remove_from_index_sorted_set(
-            None,
-            &[&USER_TAGS_KEY_PARTS[..], &[tombstone.as_str()]].concat(),
-            &[label],
-        )
-        .await?;
-        UsersByTagSearch::remove_from_index_sorted_set(None, &label_key, &[&tombstone]).await?;
+        let tags_key = [&USER_TAGS_KEY_PARTS[..], &[tombstone.as_str()]].concat();
+        sorted_sets::del(&*users.cache, SORTED_PREFIX, &tags_key.join(":"), &[label]).await?;
+        sorted_sets::del(&*users.cache, SORTED_PREFIX, &label_key, &[&tombstone]).await?;
         outcome
     }
 }

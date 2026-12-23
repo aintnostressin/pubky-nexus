@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::models::user::{UserSearch, UserStream, UserView};
+use nexus_common::models::user::{UserStore, UserStream};
 use nexus_watcher::events::handlers;
 use nexus_watcher::events::inputs::UserInput;
 use pubky::Keypair;
@@ -18,6 +18,7 @@ use pubky_social_specs::PubkyId;
 #[tokio_shared_rt::test(shared)]
 async fn test_delete_user_with_relationships() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let user_store = UserStore::process_wide()?;
 
     // Create a new user
     let user_kp = Keypair::random();
@@ -66,7 +67,7 @@ async fn test_delete_user_with_relationships() -> Result<()> {
     );
 
     // User view should reflect the updated details
-    let user_view = UserView::get_by_id(&user_id, None, None).await.unwrap();
+    let user_view = user_store.view(&user_id, None, None).await.unwrap();
     assert!(
         user_view.is_some(),
         "User view should be present after deletion"
@@ -96,7 +97,7 @@ async fn test_delete_user_with_relationships() -> Result<()> {
     );
 
     // User view should not be found
-    let user_view = UserView::get_by_id(&user_id, None, None).await.unwrap();
+    let user_view = user_store.view(&user_id, None, None).await.unwrap();
     assert!(
         user_view.is_none(),
         "User view should not be found after final deletion"
@@ -185,9 +186,7 @@ async fn test_delete_user_with_relationships() -> Result<()> {
     );
 
     // User view should reflect the updated details
-    let user_view = UserView::get_by_id(&user_with_id, None, None)
-        .await
-        .unwrap();
+    let user_view = user_store.view(&user_with_id, None, None).await.unwrap();
     assert!(
         user_view.is_some(),
         "User view should be present after deletion"
@@ -219,9 +218,7 @@ async fn test_delete_user_with_relationships() -> Result<()> {
     );
 
     // User view should not be found
-    let user_view = UserView::get_by_id(&user_with_id, None, None)
-        .await
-        .unwrap();
+    let user_view = user_store.view(&user_with_id, None, None).await.unwrap();
     assert!(
         user_view.is_none(),
         "User view should not be found after final deletion"
@@ -298,6 +295,7 @@ async fn test_delete_recommended_user() -> Result<()> {
 #[tokio_shared_rt::test(shared)]
 async fn test_user_resurrection() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let user_store = UserStore::process_wide()?;
 
     // Create a user
     let user_kp = Keypair::random();
@@ -351,9 +349,9 @@ async fn test_user_resurrection() -> Result<()> {
     assert_eq!(user_details.bio, Some("Revived!".to_string()));
 
     // User should be visible in search
-    let search_result =
-        nexus_common::models::user::UserSearch::get_by_name("Watcher:UserResurrection", None, None)
-            .await?;
+    let search_result = user_store
+        .search_by_name("Watcher:UserResurrection", None, None)
+        .await?;
     assert!(
         search_result.is_some(),
         "Resurrected user should be visible in name search"
@@ -441,6 +439,7 @@ async fn test_user_resurrection_on_external_homeserver() -> Result<()> {
 #[tokio_shared_rt::test(shared)]
 async fn test_deleted_user_removed_from_search() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let user_store = UserStore::process_wide()?;
 
     // Create a user
     let user_kp = Keypair::random();
@@ -472,25 +471,26 @@ async fn test_deleted_user_removed_from_search() -> Result<()> {
     assert!(user_details.deleted, "User should be marked as deleted");
 
     // The old name must no longer resolve to this user
-    let search_ids =
-        nexus_common::models::user::UserSearch::get_by_name("Watcher:DeletedInSearch", None, None)
-            .await?
-            .map(|s| s.0)
-            .unwrap_or_default();
+    let search_ids = user_store
+        .search_by_name("Watcher:DeletedInSearch", None, None)
+        .await?
+        .map(|s| s.0)
+        .unwrap_or_default();
     assert!(
         !search_ids.contains(&user_id),
         "Deleted user should be removed from name search"
     );
 
     // ...nor should the ID index still carry them
-    let id_search_ids = nexus_common::models::user::UserSearch::get_by_id(
-        user_id.chars().take(10).collect::<String>().as_str(),
-        None,
-        None,
-    )
-    .await?
-    .map(|s| s.0)
-    .unwrap_or_default();
+    let id_search_ids = user_store
+        .search_by_id(
+            user_id.chars().take(10).collect::<String>().as_str(),
+            None,
+            None,
+        )
+        .await?
+        .map(|s| s.0)
+        .unwrap_or_default();
     assert!(
         !id_search_ids.contains(&user_id),
         "Deleted user should be removed from ID search"
@@ -511,6 +511,7 @@ async fn test_deleted_user_removed_from_search() -> Result<()> {
 #[tokio_shared_rt::test(shared)]
 async fn test_live_user_with_sentinel_name_is_not_tombstoned() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let user_store = UserStore::process_wide()?;
 
     let user_kp = Keypair::random();
     let user = PubkyAppUser {
@@ -544,7 +545,7 @@ async fn test_live_user_with_sentinel_name_is_not_tombstoned() -> Result<()> {
     );
 
     // User should be visible in search under the sentinel name
-    let search_result = UserSearch::get_by_name("[DELETED]", None, None).await?;
+    let search_result = user_store.search_by_name("[DELETED]", None, None).await?;
     assert!(
         search_result.is_some(),
         "User with name '[DELETED]' should appear in name search"
@@ -556,7 +557,8 @@ async fn test_live_user_with_sentinel_name_is_not_tombstoned() -> Result<()> {
     );
 
     // ...and the pre-rename name must no longer resolve to them
-    let stale_ids = UserSearch::get_by_name("Watcher:SentinelName", None, None)
+    let stale_ids = user_store
+        .search_by_name("Watcher:SentinelName", None, None)
         .await?
         .map(|s| s.0)
         .unwrap_or_default();

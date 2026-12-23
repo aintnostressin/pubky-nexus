@@ -6,7 +6,7 @@ use anyhow::{ensure, Result};
 use axum::body::{to_bytes, Body};
 use axum::http::Request;
 use nexus_common::media::file_folder;
-use nexus_common::models::user::UserDetails;
+use nexus_common::models::user::UserStore;
 use nexus_common::utils::test_utils::{
     default_cache_tests, default_graph_tests, default_ingestor_tests,
 };
@@ -103,11 +103,13 @@ async fn seed_v1_file(owner_id: &str, ext: &str, bytes: &[u8]) -> Result<(String
 }
 
 async fn set_user_image(user_id: &str, image: Option<String>) -> Result<()> {
-    let mut user = UserDetails::get_by_id(user_id)
+    let users = UserStore::process_wide()?;
+    let mut user = users
+        .details(user_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("user {user_id} not found in test graph"))?;
     user.image = image;
-    user.put_to_graph().await?;
+    users.put_details(&user).await?;
     Ok(())
 }
 
@@ -178,9 +180,11 @@ async fn test_user_avatar_endpoint() -> Result<()> {
 #[tokio_shared_rt::test(shared)]
 async fn test_user_avatar_serves_each_row_of_the_image_table() -> Result<()> {
     let client = httpc_test::new_client(host_url().await)?;
+    let users = UserStore::process_wide()?;
     let files_dir = shared_files_dir().await;
 
-    let original_image = UserDetails::get_by_id(INTRUDER_PUBKY)
+    let original_image = users
+        .details(INTRUDER_PUBKY)
         .await?
         .ok_or_else(|| anyhow::anyhow!("Intruder user not found in test graph"))?
         .image;

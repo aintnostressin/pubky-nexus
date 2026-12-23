@@ -8,7 +8,7 @@ use nexus_common::models::post::search::PostsByTagSearch;
 use nexus_common::models::post::{PostCounts, PostStream};
 use nexus_common::models::resource::tag::{TagResource, RESOURCE_TAG_TARGET_MAX_LENGTH};
 use nexus_common::models::tag::{TagStore, Tagged};
-use nexus_common::models::user::{UserIngestor, UsersByTagSearch};
+use nexus_common::models::user::{UserIngestor, UserStore};
 use nexus_common::types::Pagination;
 use nexus_common::universal_tag::normalize::{normalize_uri, resource_id};
 use pubky_social_specs::PubkyId;
@@ -320,6 +320,7 @@ async fn put_sync_user(
     indexed_at: i64,
     ingestor: &UserIngestor,
 ) -> Result<(), EventProcessorError> {
+    let users = UserStore::process_wide()?;
     let tags = TagStore::process_wide()?;
     let tagged = Tagged::User(&tagged_user_id);
     match tags
@@ -344,7 +345,7 @@ async fn put_sync_user(
             idempotent_results.0?;
             idempotent_results.1?;
 
-            UsersByTagSearch::sync_index_score(&tagged_user_id, tag_label).await?;
+            users.sync_tag_score(&tagged_user_id, tag_label).await?;
             Ok(())
         }
         OperationOutcome::MissingDependency => {
@@ -377,7 +378,7 @@ async fn put_sync_user(
 
             // After the taggers SADD settled: the users-by-tag score is derived
             // from that set (SCARD), so first attempts and retries converge alike.
-            UsersByTagSearch::sync_index_score(&tagged_user_id, tag_label).await?;
+            users.sync_tag_score(&tagged_user_id, tag_label).await?;
 
             Ok(())
         }
@@ -517,6 +518,7 @@ async fn del_sync_user(
     tag_label: &str,
     tagger_in_index: bool,
 ) -> Result<(), EventProcessorError> {
+    let users = UserStore::process_wide()?;
     let tagged = Tagged::User(tagged_id);
     let indexing_results = nexus_common::traced_join!(
         tracing::info_span!("index.delete", phase = "tag_user");
@@ -547,7 +549,7 @@ async fn del_sync_user(
 
     // After the taggers SREM settled: recompute the derived users-by-tag score,
     // dropping the member once the last tagger is gone.
-    UsersByTagSearch::sync_index_score(tagged_id, tag_label).await?;
+    users.sync_tag_score(tagged_id, tag_label).await?;
 
     Ok(())
 }

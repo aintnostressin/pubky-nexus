@@ -6,7 +6,7 @@ use tracing::info;
 use crate::migrations::manager::Migration;
 use nexus_common::{
     db::{get_neo4j_graph, queries},
-    models::user::UsersByTagSearch,
+    models::user::UserStore,
     types::DynError,
 };
 
@@ -29,6 +29,7 @@ impl Migration for UsersByTagsIndexBackfill1786924800 {
     }
 
     async fn backfill(&self) -> Result<(), DynError> {
+        let users = UserStore::process_wide()?;
         // Run after the new watcher is live. The graph only enumerates
         // candidate (user, label) pairs, streamed to keep memory flat; every
         // score is derived atomically from the live taggers set, so events
@@ -42,7 +43,7 @@ impl Migration for UsersByTagsIndexBackfill1786924800 {
         while let Some(row) = rows.try_next().await? {
             let user_id: String = row.get("user_id")?;
             let label: String = row.get("label")?;
-            UsersByTagSearch::sync_index_score(&user_id, &label).await?;
+            users.sync_tag_score(&user_id, &label).await?;
 
             processed += 1;
             if processed.is_multiple_of(PROGRESS_LOG_EVERY) {

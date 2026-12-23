@@ -1,8 +1,7 @@
 use crate::events::{v0_to_v1, EventProcessorError};
 
-use nexus_common::db::queries::get::user_is_safe_to_delete;
-use nexus_common::db::{exec_single_row, execute_graph_operation, queries, OperationOutcome};
-use nexus_common::models::user::{Epoch, UserDetails, UserSearch, UsersByTagSearch};
+use nexus_common::db::OperationOutcome;
+use nexus_common::models::user::{UserDetails, UserStore};
 use pubky_social_specs::PubkyId;
 use std::future::Future;
 use std::path::Path;
@@ -12,6 +11,7 @@ use crate::events::inputs::UserInput;
 
 #[tracing::instrument(name = "user.put", skip_all, fields(user_id = %user_id))]
 pub async fn sync_put(user: UserInput, user_id: PubkyId) -> Result<(), EventProcessorError> {
+    let users = UserStore::process_wide()?;
     debug!("Indexing user profile");
 
     // Step 1: Create `UserDetails` object
@@ -20,17 +20,17 @@ pub async fn sync_put(user: UserInput, user_id: PubkyId) -> Result<(), EventProc
 
     // Step 2: Save to graph, with the address the profile is stored under. The node keeps its
     // epoch.
-    user_details.put_profile_to_graph(&uri).await?;
+    users.put_profile(&mut user_details, &uri).await?;
 
     // Step 3: Index the profile: drops the previous name member and clears the
     // tombstone. Retry-safe, the previous member comes from the search state
     // itself.
-    UserSearch::index_profile(&user_details).await?;
+    users.index_profile(&user_details).await?;
 
     // The search write above cleared the tombstone, so re-derive the user's
     // per-label search entries afterwards: a recreated profile gets its
     // retained tags back.
-    UsersByTagSearch::sync_user_labels(&user_id).await?;
+    users.sync_tag_scores(&user_id).await?;
 
     Ok(())
 }
@@ -77,40 +77,42 @@ async fn run_flip(
 /// The part of the flip that moves the user: the internal migration of their indexed data to
 /// its `social/v1` form while they are still `v0` (step 1), then the epoch write (step 2).
 async fn move_to_v1(user_id: &PubkyId, files_path: &Path) -> Result<(), EventProcessorError> {
+    let users = UserStore::process_wide()?;
     v0_to_v1::run(user_id, files_path).await?;
-    v0_to_v1::step(user_id, "epoch", Epoch::set_v1_in_graph(user_id)).await
+    v0_to_v1::step(user_id, "epoch", users.set_epoch_v1(user_id)).await
 }
 
 #[tracing::instrument(name = "user.del", skip_all, fields(user_id = %user_id))]
 pub async fn del(user_id: PubkyId) -> Result<(), EventProcessorError> {
+    let users = UserStore::process_wide()?;
     debug!("Deleting user profile");
 
     // 1. Graph query to check if there is any edge at all to this user.
-    let query = user_is_safe_to_delete(&user_id);
+    let outcome = users.is_safe_to_delete(&user_id).await?;
 
     // 2. If there are no relationships (OperationOutcome::CreatedOrDeleted), delete from graph and redis.
     // 3. If there are relationships (OperationOutcome::Updated), overwrite the node with a cleared
     // profile carrying `deleted = true`. The node survives so its edges stay intact.
-    match execute_graph_operation(query).await? {
+    match outcome {
         OperationOutcome::CreatedOrDeleted => {
             // 1. Drop the user from search; idempotent, the member comes from the search state
-            UserSearch::delete(&user_id).await?;
+            users.del_from_search(&user_id).await?;
 
             // 2. Graph deletion LAST
-            exec_single_row(queries::del::delete_user(&user_id)).await?;
+            users.del_from_graph(&user_id).await?;
         }
         OperationOutcome::Updated => {
             // 1. Graph-first: the tombstone keeps the stored `uri` and its epoch.
             let mut tombstone = UserDetails::tombstone(&user_id);
-            tombstone.put_tombstone_to_graph().await?;
+            users.put_tombstone(&mut tombstone).await?;
 
             // 2. Drop the user from search and mark them deleted, atomically: from
             // here on the users-by-tag sync evicts them, so a concurrent tag event
             // cannot re-add them. A retry finds the same state and changes nothing.
-            UserSearch::mark_tombstoned(&user_id).await?;
+            users.mark_tombstoned(&user_id).await?;
 
             // 3. Evict the user from every per-label users-by-tag sorted set.
-            UsersByTagSearch::sync_user_labels(&user_id).await?;
+            users.sync_tag_scores(&user_id).await?;
         }
         OperationOutcome::MissingDependency => return Err(EventProcessorError::SkipIndexing),
     }
@@ -125,6 +127,7 @@ mod tests {
     use super::*;
     use nexus_common::db::graph::Query;
     use nexus_common::db::{exec_single_row, queries};
+    use nexus_common::models::user::Epoch;
     use nexus_common::types::DynError;
     use nexus_common::utils::test_utils::random_pubky_id;
     use nexus_common::{StackConfig, StackManager};
@@ -135,16 +138,17 @@ mod tests {
     #[tracing_test::traced_test]
     async fn a_flip_moves_the_user_to_v1_and_logs_one_info_line() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let users = UserStore::process_wide()?;
         let user = random_pubky_id();
-        UserDetails::from_pubky(user.clone()).put_to_graph().await?;
+        users
+            .put_details(&UserDetails::from_pubky(user.clone()))
+            .await?;
 
         let files = tempfile::TempDir::new()?;
         flip(&user, files.path()).await?;
 
-        assert_eq!(Epoch::get_from_graph(&user).await?, Epoch::V1);
-        let details = UserDetails::get_by_id(user.as_ref())
-            .await?
-            .expect("the node stays");
+        assert_eq!(users.epoch(&user).await?, Epoch::V1);
+        let details = users.details(user.as_ref()).await?.expect("the node stays");
         assert_eq!(details.name, user.to_string(), "no profile fetched here");
         logs_assert(|lines| {
             let flipped: Vec<_> = lines
@@ -209,8 +213,11 @@ mod tests {
     async fn a_failed_migration_step_leaves_the_user_at_v0_and_logs_one_summary_line(
     ) -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let users = UserStore::process_wide()?;
         let user = random_pubky_id();
-        UserDetails::from_pubky(user.clone()).put_to_graph().await?;
+        users
+            .put_details(&UserDetails::from_pubky(user.clone()))
+            .await?;
         // A post whose attachments are no list of addresses: the posts step cannot read it
         let post_id = "0032SSN7Q4EVG";
         let plant = Query::new(
@@ -231,7 +238,7 @@ mod tests {
             matches!(err, EventProcessorError::FlipFailed { step: "posts", .. }),
             "{err:?}"
         );
-        assert_eq!(Epoch::get_from_graph(&user).await?, Epoch::V0);
+        assert_eq!(users.epoch(&user).await?, Epoch::V0);
         logs_assert(|lines| {
             let summaries: Vec<_> = lines
                 .iter()

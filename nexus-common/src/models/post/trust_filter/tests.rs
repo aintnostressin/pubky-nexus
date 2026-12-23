@@ -84,7 +84,7 @@ mod live {
     use crate::models::post::PostKind;
     use crate::models::post::{KindFilter, PostStream, StreamSource};
     use crate::models::tag::TagStore;
-    use crate::models::user::SocialGraphStatus;
+    use crate::models::user::{SocialGraphStatus, UserStore};
     use crate::services::BootstrapService;
     use crate::types::{DynError, Pagination, StreamSorting};
     use crate::{FeaturesConfig, StackConfig, StackManager};
@@ -638,6 +638,7 @@ mod live {
         let bootstrap = BootstrapService::new(
             FileStore::new(get_neo4j_graph()?),
             TagStore::process_wide()?,
+            UserStore::process_wide()?,
         );
 
         let _: () = conn.zrem(ranking_key(), &author).await?;

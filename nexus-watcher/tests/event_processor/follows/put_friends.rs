@@ -1,13 +1,14 @@
 use crate::event_processor::users::utils::find_user_counts;
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
-use nexus_common::models::user::Relationship;
+use nexus_common::models::user::UserStore;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::PubkyAppUser;
 
 #[tokio_shared_rt::test(shared)]
 async fn test_homeserver_follow_friend() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let user_store = UserStore::process_wide()?;
 
     // Create Alice user
     let alice_kp = Keypair::random();
@@ -36,7 +37,8 @@ async fn test_homeserver_follow_friend() -> Result<()> {
     // Follow Alice
     test.create_follow(&bob_kp, &alice_id).await?;
 
-    let relationship = Relationship::get_by_id(&alice_id, Some(&bob_id))
+    let relationship = user_store
+        .relationship(&alice_id, Some(&bob_id))
         .await
         .unwrap()
         .expect("User relationship not found");
@@ -58,7 +60,8 @@ async fn test_homeserver_follow_friend() -> Result<()> {
     // Follow Bob
     test.create_follow(&alice_kp, &bob_id).await?;
 
-    let relationship = Relationship::get_by_id(&bob_id, Some(&alice_id))
+    let relationship = user_store
+        .relationship(&bob_id, Some(&alice_id))
         .await
         .unwrap()
         .expect("User relationship not found");

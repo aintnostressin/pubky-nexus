@@ -4,7 +4,7 @@ use anyhow::Result;
 use chrono::Utc;
 use nexus_common::db::{fetch_all_rows_from_graph, queries};
 use nexus_common::models::tag::{TagStore, Tagged};
-use nexus_common::models::user::{UserSearch, UsersByTagSearch};
+use nexus_common::models::user::UserStore;
 use nexus_watcher::events::inputs::UserInput;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{user_uri_builder, PubkyAppTag, PubkyAppUser};
@@ -16,6 +16,7 @@ use pubky_social_specs::PubkyId;
 #[tokio_shared_rt::test(shared)]
 async fn test_users_by_tags_backfill_does_not_resurrect_deleted_tag() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let users = UserStore::process_wide()?;
 
     let tagged_kp = Keypair::random();
     let tagged_user = PubkyAppUser {
@@ -66,7 +67,7 @@ async fn test_users_by_tags_backfill_does_not_resurrect_deleted_tag() -> Result<
 
     // Replay the backfill writes from the stale snapshot
     for (user_id, pair_label) in &snapshot_pairs {
-        UsersByTagSearch::sync_index_score(user_id, pair_label).await?;
+        users.sync_tag_score(user_id, pair_label).await?;
     }
 
     let score = check_member_user_tag_taggers(&tagged_user_id, label)
@@ -244,9 +245,10 @@ async fn test_users_by_tags_restores_recreated_users() -> Result<()> {
 /// Semantics of the atomic derive: the score equals the taggers set
 /// cardinality, and the member disappears when the set empties.
 #[tokio_shared_rt::test(shared)]
-async fn test_sync_index_score_derives_from_taggers_set() -> Result<()> {
+async fn test_sync_tag_score_derives_from_taggers_set() -> Result<()> {
     // Setup only initializes the shared stack connectors
     let _test = WatcherTest::setup(None).await?;
+    let users = UserStore::process_wide()?;
     let tags = TagStore::process_wide()?;
 
     let user_id = "syncscorefixtureuser";
@@ -257,7 +259,7 @@ async fn test_sync_index_score_derives_from_taggers_set() -> Result<()> {
     for tagger in taggers {
         tags.add_tagger(tagged, label, tagger).await?;
     }
-    UsersByTagSearch::sync_index_score(user_id, label).await?;
+    users.sync_tag_score(user_id, label).await?;
     let score = check_member_user_tag_taggers(user_id, label)
         .await
         .expect("Failed to check the users-by-tag score");
@@ -270,7 +272,7 @@ async fn test_sync_index_score_derives_from_taggers_set() -> Result<()> {
     for tagger in taggers {
         tags.remove_tagger(tagged, label, tagger).await?;
     }
-    UsersByTagSearch::sync_index_score(user_id, label).await?;
+    users.sync_tag_score(user_id, label).await?;
     let score = check_member_user_tag_taggers(user_id, label)
         .await
         .expect("Failed to check the users-by-tag score");
@@ -286,9 +288,10 @@ async fn test_sync_index_score_derives_from_taggers_set() -> Result<()> {
 /// removed regardless of the taggers set cardinality, and leaving the set
 /// restores the derive.
 #[tokio_shared_rt::test(shared)]
-async fn test_sync_index_score_removal_guard() -> Result<()> {
+async fn test_sync_tag_score_removal_guard() -> Result<()> {
     // Setup only initializes the shared stack connectors
     let _test = WatcherTest::setup(None).await?;
+    let users = UserStore::process_wide()?;
     let tags = TagStore::process_wide()?;
 
     // A real key so the details fixture can carry a valid PubkyId
@@ -304,8 +307,8 @@ async fn test_sync_index_score_removal_guard() -> Result<()> {
     }
 
     // Guard set: the tombstone wins over a non-empty taggers set
-    UserSearch::mark_tombstoned(&user_id).await?;
-    UsersByTagSearch::sync_index_score(&user_id, label).await?;
+    users.mark_tombstoned(&user_id).await?;
+    users.sync_tag_score(&user_id, label).await?;
     let score = check_member_user_tag_taggers(&user_id, label)
         .await
         .expect("Failed to check the users-by-tag score");
@@ -326,8 +329,8 @@ async fn test_sync_index_score_removal_guard() -> Result<()> {
         user_uri_builder(user_id.clone()),
     )
     .into_details(&pubky_id);
-    UserSearch::index_profile(&restored).await?;
-    UsersByTagSearch::sync_index_score(&user_id, label).await?;
+    users.index_profile(&restored).await?;
+    users.sync_tag_score(&user_id, label).await?;
     let score = check_member_user_tag_taggers(&user_id, label)
         .await
         .expect("Failed to check the users-by-tag score");
@@ -341,8 +344,8 @@ async fn test_sync_index_score_removal_guard() -> Result<()> {
     for tagger in taggers {
         tags.remove_tagger(tagged, label, tagger).await?;
     }
-    UsersByTagSearch::sync_index_score(&user_id, label).await?;
-    UserSearch::delete(&user_id).await?;
+    users.sync_tag_score(&user_id, label).await?;
+    users.del_from_search(&user_id).await?;
 
     Ok(())
 }

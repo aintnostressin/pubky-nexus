@@ -10,7 +10,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, warn};
 use utoipa::ToSchema;
 
-use super::{UserDetails, USER_INFLUENCERS_KEY_PARTS};
+use super::{UserDetails, UserStore, USER_INFLUENCERS_KEY_PARTS};
 use crate::db::{fetch_all_rows_from_graph, fetch_key_from_graph, queries, RedisOps};
 
 const GLOBAL_INFLUENCERS_PREFIX: &str = "Cache:Influencers";
@@ -390,8 +390,9 @@ impl Influencers {
         influencers: Influencers,
         timeframe: Option<&Timeframe>,
     ) -> ModelResult<Influencers> {
+        let users = UserStore::process_wide()?;
         let ids: Vec<String> = influencers.iter().map(|(id, _)| id.clone()).collect();
-        let details_list = UserDetails::get_by_ids(&ids).await?;
+        let details_list = users.details_by_ids(&ids).await?;
         let (kept, deleted) = UserDetails::split_live(influencers.0, details_list);
 
         if let Some(tf) = timeframe {
@@ -449,7 +450,6 @@ mod tests {
     use super::*;
     use crate::db::kv::RedisResult;
     use crate::db::{exec_single_row, get_redis_conn};
-    use crate::models::user::UserCounts;
     use crate::{types::DynError, StackConfig, StackManager};
     use deadpool_redis::redis;
     use pubky::Keypair;
@@ -621,6 +621,7 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn refresh_converges_a_stale_all_time_ranking() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let users = UserStore::process_wide()?;
         let graph_ranking = Influencers::read_all_time_ranking(ALL_TIME_PAGE_SIZE).await?;
         // The top user scores from every count, so a wrong formula changes their score.
         let (rescored, _) = graph_ranking
@@ -651,8 +652,12 @@ mod tests {
             &[missing.as_str()],
         )
         .await?;
-        UserDetails::tombstone(&tombstone).put_to_graph().await?;
-        UserDetails::from_pubky(stub.clone()).put_to_graph().await?;
+        users
+            .put_details(&UserDetails::tombstone(&tombstone))
+            .await?;
+        users
+            .put_details(&UserDetails::from_pubky(stub.clone()))
+            .await?;
 
         // Remove the nodes before asserting, so a failure cannot leave them in the graph.
         let refreshed = Influencers::refresh(&Timeframe::AllTime).await;
@@ -662,7 +667,8 @@ mod tests {
         refreshed?;
         let live: HashMap<String, f64> = live?.unwrap_or_default().into_iter().collect();
 
-        let counts = UserCounts::get_by_id(rescored)
+        let counts = users
+            .counts(rescored)
             .await?
             .expect("a ranked user has counts");
         let graph_score =
@@ -694,11 +700,13 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn ranged_ranking_leaves_discovery_stubs_out() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let users = UserStore::process_wide()?;
         let stub = PubkyId::from(Keypair::random());
         let quiet = PubkyId::from(Keypair::random());
-        UserDetails::create_stub_in_graph(&stub).await?;
-        UserDetails::from_pubky(quiet.clone())
-            .put_profile_to_graph(&format!("pubky://{quiet}/pub/pubky.app/profile.json"))
+        users.create_stub(&stub).await?;
+        let uri = format!("pubky://{quiet}/pub/pubky.app/profile.json");
+        users
+            .put_profile(&mut UserDetails::from_pubky(quiet.clone()), &uri)
             .await?;
 
         // Every user of the graph, so the two are not cut off by the limit. Remove the nodes

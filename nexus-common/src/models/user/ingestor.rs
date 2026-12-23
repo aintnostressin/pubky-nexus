@@ -5,9 +5,7 @@ use pubky_social_specs::PubkyId;
 use super::{PkdnsHomeserverResolver, StoredRecord};
 use crate::models::error::{ModelError, ModelResult};
 use crate::models::homeserver::HsBlacklist;
-use crate::models::user::{
-    set_user_homeserver_from_record, users_exist, UserDetails, UserHsCursor,
-};
+use crate::models::user::{UserHsCursor, UserStore};
 use crate::StackConfig;
 
 /// Ingests previously-unknown users unless their HS is blacklisted.
@@ -111,11 +109,12 @@ impl UserIngestor {
     /// Returns [`ModelError::HsBlacklisted`] if the user's resolved HS is blacklisted.
     #[tracing::instrument(name = "user.ingest", skip_all)]
     pub async fn maybe_ingest_user(&self, user_id: &PubkyId) -> ModelResult<()> {
+        let users = UserStore::process_wide()?;
         let user_id_str = user_id.to_string();
         // Whether the node exists, not whether it reads: one that does not
         // deserialize is still a known user, and must not be looked up and
         // bound to a homeserver again.
-        if users_exist(&[&user_id_str]).await? {
+        if users.exist(&[&user_id_str]).await? {
             tracing::debug!("Skipping ingestion: {user_id_str} already known");
             return Ok(());
         }
@@ -134,13 +133,16 @@ impl UserIngestor {
         // Only create stub graph node for HS-resolver to store user-HS mapping. The write
         // creates and never overwrites: the lookup above takes time, and a profile indexed
         // during it is no longer the unknown user the check saw.
-        UserDetails::create_stub_in_graph(user_id)
+        users
+            .create_stub(user_id)
             .await
             .inspect(|_| tracing::info!("Ingested user {user_id} from HS {hs_id}"))
             .inspect_err(|e| tracing::error!("Failed to ingest user {user_id}: {e}"))?;
 
         // Bind the user to their HS (HOSTED_BY + resolved_at) from the record just resolved
-        set_user_homeserver_from_record(&user_id_str, &hs_id, &record).await?;
+        users
+            .set_homeserver_from_record(&user_id_str, &hs_id, &record)
+            .await?;
 
         // Seed the user's HS cursor floor (no-op if we're already tracking them).
         UserHsCursor::init(user_id, &hs_id).await?;
@@ -157,7 +159,7 @@ mod tests {
     use crate::db::{
         exec_single_row, fetch_row_from_graph, graph::Query, queries, PubkyClientResult,
     };
-    use crate::models::user::PkdnsRecord;
+    use crate::models::user::{PkdnsRecord, UserDetails};
     use crate::utils::test_utils::{random_pubky_id, signed_packet_naming};
     use crate::{types::DynError, StackConfig, StackManager};
 
@@ -232,9 +234,9 @@ mod tests {
     #[async_trait::async_trait]
     impl PkdnsHomeserverResolver for ProfileIndexedDuringLookup {
         async fn resolve_record(&self, user_pk: &PublicKey) -> PubkyClientResult<PkdnsRecord> {
-            self.profile
-                .clone()
-                .put_profile_to_graph(&self.uri)
+            UserStore::process_wide()
+                .expect("the stack is set up")
+                .put_profile(&mut self.profile.clone(), &self.uri)
                 .await
                 .expect("the profile is written");
             self.answer.resolve_record(user_pk).await
@@ -246,6 +248,7 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn profile_indexed_during_the_lookup_survives_the_stub_write() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let users = UserStore::process_wide()?;
         let user = Keypair::random();
         let user_id = PubkyId::from(user.public_key());
         let profile = UserDetails {
@@ -271,7 +274,7 @@ mod tests {
 
         // Remove the node before asserting, so a failure cannot leave it in the graph.
         let ingested = ingestor.maybe_ingest_user(&user_id).await;
-        let stored = UserDetails::get_by_id(&user_id).await;
+        let stored = users.details(&user_id).await;
         let stored_uri = fetch_row_from_graph(
             Query::new(
                 "ingested_user_uri",

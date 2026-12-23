@@ -8,7 +8,7 @@ use crate::{Error, Result};
 use axum::extract::State;
 use axum::Json;
 use nexus_common::models::follow::{FollowStore, Followers, Following, Friends};
-use nexus_common::models::user::UserDetails;
+use nexus_common::models::user::{UserDetails, UserStore};
 use serde::Deserialize;
 use tracing::debug;
 use utoipa::OpenApi;
@@ -111,6 +111,7 @@ pub async fn user_following_handler(
 )]
 /// `/v1` only (`V1::own_routes`): `/v0` takes no new routes.
 pub async fn user_following_details_handler(
+    State(user_store): State<UserStore>,
     State(follow_store): State<FollowStore>,
     Path(user_id): Path<PubkyId>,
     Query(query): Query<FollowsQuery>,
@@ -125,7 +126,7 @@ pub async fn user_following_details_handler(
     else {
         return Err(Error::user_not_found(user_id));
     };
-    let details = UserDetails::get_by_ids(&following.0).await?;
+    let details = user_store.details_by_ids(&following.0).await?;
 
     Ok(Json(details.into_iter().flatten().collect()))
 }

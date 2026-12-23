@@ -9,7 +9,7 @@ use chrono::Utc;
 use nexus_common::db::graph::exec::exec_single_row;
 use nexus_common::db::graph::Query;
 use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
-use nexus_common::models::user::{set_user_homeserver, Epoch, UserDetails};
+use nexus_common::models::user::{Epoch, UserDetails, UserStore};
 use nexus_common::types::DynError;
 use nexus_common::utils::test_utils::{default_ingestor_tests, random_pubky_id};
 use nexus_watcher::events::retry::{InitialBackoff, RedisRetryStore, RetryScheduler, RetryStore};
@@ -237,6 +237,7 @@ async fn create_active_user_on_homeserver_with_trust(
     hs_id: &PubkyId,
     trust: Option<f64>,
 ) -> Result<PubkyId, DynError> {
+    let users = UserStore::process_wide()?;
     let user_id = random_pubky_id();
     let user = UserDetails {
         id: user_id.clone(),
@@ -250,8 +251,8 @@ async fn create_active_user_on_homeserver_with_trust(
         epoch: Epoch::V0,
     };
 
-    user.put_to_graph().await?;
-    set_user_homeserver(&user_id, hs_id).await?;
+    users.put_details(&user).await?;
+    users.set_homeserver(&user_id, hs_id).await?;
 
     if let Some(trust) = trust {
         let query = Query::new(

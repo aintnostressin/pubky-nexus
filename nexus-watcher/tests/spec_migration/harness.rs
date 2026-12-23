@@ -16,7 +16,7 @@ use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
 use nexus_common::models::notification::Notification;
 use nexus_common::models::post::{PostStream, PostView};
 use nexus_common::models::tag::TagDetails;
-use nexus_common::models::user::{Epoch, UserIngestor, UserView};
+use nexus_common::models::user::{Epoch, UserIngestor, UserStore, UserView};
 use nexus_common::types::Pagination;
 use nexus_common::utils::test_utils::default_ingestor_tests;
 use nexus_common::{StackConfig, StackManager, DEFAULT_MAX_FILE_SIZE};
@@ -469,7 +469,9 @@ pub fn v1_file_uri(owner: &User, hash: &str, ext: &str) -> String {
 // ----- what nexus serves -----
 
 pub async fn profile(user: &User) -> Result<UserView> {
-    UserView::get_by_id(&user.id(), None, None)
+    let users = UserStore::process_wide()?;
+    users
+        .view(&user.id(), None, None)
         .await
         .map_err(|e| anyhow!("{e}"))?
         .ok_or_else(|| anyhow!("{} is not indexed", user.id()))

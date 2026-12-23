@@ -10,10 +10,7 @@
 //! be kept and leaves the stored one.
 
 use nexus_common::db::{fetch_key_from_graph, fetch_row_from_graph, queries, GraphResult};
-use nexus_common::models::user::{
-    set_user_homeserver_from_record, set_user_homeserver_stale, PkdnsHomeserverResolver,
-    PkdnsRecord,
-};
+use nexus_common::models::user::{PkdnsHomeserverResolver, PkdnsRecord, UserStore};
 use nexus_common::types::DynError;
 use nexus_common::WatcherConfig;
 use opentelemetry::metrics::{Counter, Gauge, Histogram};
@@ -506,6 +503,7 @@ async fn resolve_user(
     resolver: &dyn PkdnsHomeserverResolver,
     user_pk: &PublicKey,
 ) -> Result<Resolution, DynError> {
+    let user_store = UserStore::process_wide()?;
     let user_id = user_pk.z32();
 
     // Read the stored mapping first so a failed lookup can still be attributed
@@ -528,7 +526,9 @@ async fn resolve_user(
 
         (None, PkdnsRecord::Published(_)) => match (record.homeserver(), record.stored()) {
             (Some(resolved_hs_id), Some(stored_record)) => {
-                set_user_homeserver_from_record(&user_id, &resolved_hs_id, &stored_record).await?;
+                user_store
+                    .set_homeserver_from_record(&user_id, &resolved_hs_id, &stored_record)
+                    .await?;
                 debug!(%user_id, homeserver = %resolved_hs_id, "HS mapping created");
                 Resolution::Bound
             }
@@ -538,7 +538,9 @@ async fn resolve_user(
         // No record says nothing: on pubky 0.9.3 a failed lookup looks the
         // same. The mapping, its flag and its record stand.
         (Some(stored), PkdnsRecord::Missing) => {
-            set_user_homeserver_stale(&user_id, stored.stale, None).await?;
+            user_store
+                .set_homeserver_stale(&user_id, stored.stale, None)
+                .await?;
             debug!(%user_id, "No PKDNS record found; HS mapping left as it is");
             Resolution::NoRecord {
                 was_stale: stored.stale,
@@ -558,7 +560,9 @@ async fn resolve_user(
                 .zip(stored.record_ts)
                 .is_some_and(|(record, clock)| record.timestamp < clock);
             if older {
-                set_user_homeserver_stale(&user_id, stored.stale, None).await?;
+                user_store
+                    .set_homeserver_stale(&user_id, stored.stale, None)
+                    .await?;
                 warn!(%user_id, "PKDNS record is older than the one applied; ignored");
                 return Ok(Resolution::IgnoredOlder {
                     was_stale: stored.stale,
@@ -568,7 +572,9 @@ async fn resolve_user(
 
             match record.homeserver() {
                 Some(resolved_hs_id) if resolved_hs_id.as_ref() == stored.hs_id => {
-                    set_user_homeserver_stale(&user_id, false, stored_record.as_ref()).await?;
+                    user_store
+                        .set_homeserver_stale(&user_id, false, stored_record.as_ref())
+                        .await?;
                     debug!(%user_id, homeserver = %stored.hs_id, "HS mapping still active");
                     Resolution::Confirmed {
                         was_stale: stored.stale,
@@ -577,7 +583,9 @@ async fn resolve_user(
 
                 // HS switching is not fully implemented, so the bound HS is never changed once set
                 resolved => {
-                    set_user_homeserver_stale(&user_id, true, stored_record.as_ref()).await?;
+                    user_store
+                        .set_homeserver_stale(&user_id, true, stored_record.as_ref())
+                        .await?;
                     warn!(
                         %user_id,
                         stored_homeserver = %stored.hs_id,
@@ -750,7 +758,7 @@ mod tests {
     use super::*;
     use nexus_common::db::graph::Query;
     use nexus_common::db::{exec_single_row, PubkyClientError, PubkyClientResult};
-    use nexus_common::models::user::{set_user_homeserver, StoredRecord};
+    use nexus_common::models::user::StoredRecord;
     use nexus_common::types::DynError;
     use nexus_common::utils::test_utils::{random_pk, random_pubky_id, signed_packet_naming};
     use nexus_common::{StackConfig, StackManager};
@@ -902,6 +910,7 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn test_get_users_needing_resolution_ttl() -> Result<(), DynError> {
         setup().await?;
+        let user_store = UserStore::process_wide()?;
 
         let user_fresh = "ttl_test_user_fresh";
         let user_stale = "ttl_test_user_stale";
@@ -915,7 +924,7 @@ mod tests {
         create_test_user(user_deleted).await?;
 
         // Give user_fresh a recently resolved mapping
-        set_user_homeserver(user_fresh, hs_id).await?;
+        user_store.set_homeserver(user_fresh, hs_id).await?;
 
         // Give user_stale a mapping with an old resolved_at (1 hour ago)
         let stale_query = Query::new(
@@ -978,6 +987,7 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn test_get_user_ids_by_homeserver() -> Result<(), DynError> {
         setup().await?;
+        let user_store = UserStore::process_wide()?;
 
         let user_a = "hs_users_test_user_aaa";
         let user_b = "hs_users_test_user_bbb";
@@ -990,9 +1000,9 @@ mod tests {
         create_test_user(user_c).await?;
 
         // Host user_a and user_b on hs_one, user_c on hs_two
-        set_user_homeserver(user_a, hs_one).await?;
-        set_user_homeserver(user_b, hs_one).await?;
-        set_user_homeserver(user_c, hs_two).await?;
+        user_store.set_homeserver(user_a, hs_one).await?;
+        user_store.set_homeserver(user_b, hs_one).await?;
+        user_store.set_homeserver(user_c, hs_two).await?;
 
         // Query users on hs_one
         let mut users = get_user_ids_by_homeserver(hs_one).await?;
@@ -1018,6 +1028,7 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn test_get_user_homeserver() -> Result<(), DynError> {
         setup().await?;
+        let user_store = UserStore::process_wide()?;
 
         let user_id = random_pk().z32();
         let hs_id = random_pk().z32();
@@ -1028,7 +1039,7 @@ mod tests {
         assert_eq!(get_user_homeserver(&user_id).await?, None);
 
         // After assignment the current homeserver is returned and not stale
-        set_user_homeserver(&user_id, &hs_id).await?;
+        user_store.set_homeserver(&user_id, &hs_id).await?;
         assert_eq!(
             get_user_homeserver(&user_id).await?,
             Some(UserHomeserverMapping {
@@ -1039,7 +1050,9 @@ mod tests {
         );
 
         // Marking the mapping stale is reflected in the next lookup
-        set_user_homeserver_stale(&user_id, true, None).await?;
+        user_store
+            .set_homeserver_stale(&user_id, true, None)
+            .await?;
         assert_eq!(
             get_user_homeserver(&user_id).await?,
             Some(UserHomeserverMapping {
@@ -1241,6 +1254,7 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn test_resolve_user_change_keeps_binding_and_marks_stale() -> Result<(), DynError> {
         setup().await?;
+        let user_store = UserStore::process_wide()?;
 
         let user = Keypair::random();
         let user_pk = user.public_key();
@@ -1249,7 +1263,7 @@ mod tests {
         let new_hs = random_pubky_id();
 
         create_test_user(&user_id).await?;
-        set_user_homeserver(&user_id, &stored_hs).await?;
+        user_store.set_homeserver(&user_id, &stored_hs).await?;
 
         // DHT now points at a different homeserver
         let outcome =
@@ -1299,13 +1313,14 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn test_resolve_user_missing_record_leaves_mapping_as_it_is() -> Result<(), DynError> {
         setup().await?;
+        let user_store = UserStore::process_wide()?;
 
         let user_pk = random_pk();
         let user_id = user_pk.z32();
         let stored_hs = random_pubky_id();
 
         create_test_user(&user_id).await?;
-        set_user_homeserver(&user_id, &stored_hs).await?;
+        user_store.set_homeserver(&user_id, &stored_hs).await?;
         backdate_resolved_at(&user_id).await?;
 
         let outcome = resolve_user(&MockResolver::missing(), &user_pk).await?;
@@ -1339,6 +1354,7 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn test_resolve_user_realign_clears_stale() -> Result<(), DynError> {
         setup().await?;
+        let user_store = UserStore::process_wide()?;
 
         let user = Keypair::random();
         let user_pk = user.public_key();
@@ -1346,9 +1362,11 @@ mod tests {
         let stored_hs = random_pubky_id();
 
         create_test_user(&user_id).await?;
-        set_user_homeserver(&user_id, &stored_hs).await?;
+        user_store.set_homeserver(&user_id, &stored_hs).await?;
         // Start from a stale mapping
-        set_user_homeserver_stale(&user_id, true, None).await?;
+        user_store
+            .set_homeserver_stale(&user_id, true, None)
+            .await?;
         assert!(!get_user_ids_by_homeserver(&stored_hs)
             .await?
             .contains(&user_id));
@@ -1376,6 +1394,7 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn test_resolve_user_already_stale_not_counted_again() -> Result<(), DynError> {
         setup().await?;
+        let user_store = UserStore::process_wide()?;
 
         let user = Keypair::random();
         let user_pk = user.public_key();
@@ -1384,8 +1403,10 @@ mod tests {
         let new_hs = random_pubky_id();
 
         create_test_user(&user_id).await?;
-        set_user_homeserver(&user_id, &stored_hs).await?;
-        set_user_homeserver_stale(&user_id, true, None).await?;
+        user_store.set_homeserver(&user_id, &stored_hs).await?;
+        user_store
+            .set_homeserver_stale(&user_id, true, None)
+            .await?;
 
         let outcome =
             resolve_user(&MockResolver::signed_by(&user, Some(&new_hs), 10), &user_pk).await?;
@@ -1407,6 +1428,7 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn test_mapping_keeps_the_record_it_was_applied_from() -> Result<(), DynError> {
         setup().await?;
+        let user_store = UserStore::process_wide()?;
 
         let user = Keypair::random();
         let user_id = user.public_key().z32();
@@ -1416,32 +1438,38 @@ mod tests {
         let record_5 = StoredRecord::try_from(&signed_packet_naming(&user, Some(&hs_id), 5))?;
         create_test_user(&user_id).await?;
 
-        set_user_homeserver(&user_id, &hs_id).await?;
+        user_store.set_homeserver(&user_id, &hs_id).await?;
         assert_eq!(
             stored_record(&user_id).await?,
             None,
             "bound without a record"
         );
 
-        set_user_homeserver_stale(&user_id, false, Some(&record_10)).await?;
+        user_store
+            .set_homeserver_stale(&user_id, false, Some(&record_10))
+            .await?;
         assert_eq!(stored_record(&user_id).await?, Some(record_10.clone()));
 
-        set_user_homeserver(&user_id, &hs_id).await?;
-        set_user_homeserver_stale(&user_id, true, None).await?;
+        user_store.set_homeserver(&user_id, &hs_id).await?;
+        user_store
+            .set_homeserver_stale(&user_id, true, None)
+            .await?;
         assert_eq!(
             stored_record(&user_id).await?,
             Some(record_10),
             "writes without a record leave the stored one"
         );
 
-        set_user_homeserver_from_record(&user_id, &hs_id, &record_5).await?;
+        user_store
+            .set_homeserver_from_record(&user_id, &hs_id, &record_5)
+            .await?;
         assert_eq!(
             stored_record(&user_id).await?,
             Some(record_5),
             "the edge keeps the record last applied, whatever its timestamp"
         );
 
-        set_user_homeserver(&user_id, &other_hs).await?;
+        user_store.set_homeserver(&user_id, &other_hs).await?;
         assert_eq!(
             stored_record(&user_id).await?,
             None,
@@ -1690,13 +1718,14 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn test_resolve_user_lookup_failure_leaves_mapping_untouched() -> Result<(), DynError> {
         setup().await?;
+        let user_store = UserStore::process_wide()?;
 
         let user_pk = random_pk();
         let user_id = user_pk.z32();
         let stored_hs = random_pubky_id();
 
         create_test_user(&user_id).await?;
-        set_user_homeserver(&user_id, &stored_hs).await?;
+        user_store.set_homeserver(&user_id, &stored_hs).await?;
 
         backdate_resolved_at(&user_id).await?;
 
@@ -1736,14 +1765,17 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn test_count_mappings() -> Result<(), DynError> {
         setup().await?;
+        let user_store = UserStore::process_wide()?;
 
         let user_pk = random_pk();
         let user_id = user_pk.z32();
         let stored_hs = random_pubky_id();
 
         create_test_user(&user_id).await?;
-        set_user_homeserver(&user_id, &stored_hs).await?;
-        set_user_homeserver_stale(&user_id, true, None).await?;
+        user_store.set_homeserver(&user_id, &stored_hs).await?;
+        user_store
+            .set_homeserver_stale(&user_id, true, None)
+            .await?;
 
         let counts = count_mappings().await?;
         assert!(counts.stale >= 1);
@@ -1763,11 +1795,16 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn test_count_mappings_keep_tombstoned_users() -> Result<(), DynError> {
         setup().await?;
+        let user_store = UserStore::process_wide()?;
 
         let user_id = random_pk().z32();
         create_test_user(&user_id).await?;
-        set_user_homeserver(&user_id, &random_pubky_id()).await?;
-        set_user_homeserver_stale(&user_id, true, None).await?;
+        user_store
+            .set_homeserver(&user_id, &random_pubky_id())
+            .await?;
+        user_store
+            .set_homeserver_stale(&user_id, true, None)
+            .await?;
         let before = count_mappings().await?;
 
         exec_single_row(

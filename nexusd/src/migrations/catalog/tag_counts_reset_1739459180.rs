@@ -1,6 +1,6 @@
 use crate::migrations::manager::Migration;
 use nexus_common::models::post::PostCounts;
-use nexus_common::models::user::UserCounts;
+use nexus_common::models::user::UserStore;
 use nexus_common::types::DynError;
 use nexus_common::db::{ RedisOps, get_redis_conn };
 use async_trait::async_trait;
@@ -50,6 +50,7 @@ impl Migration for TagCountsReset1739459180 {
 }
 
 pub async fn compute_counts(list: Vec<(String, Option<String>)>) -> Result<(), DynError> {
+    let users = UserStore::process_wide()?;
     let list_size = list.len();
     let mut success_count = 0;
     let mut error_count = 0;
@@ -83,7 +84,7 @@ pub async fn compute_counts(list: Vec<(String, Option<String>)>) -> Result<(), D
             }
         } else {
             // Processing user counts
-            match UserCounts::get_by_id(&pubky).await {
+            match users.counts(&pubky).await {
                 Ok(Some(user_counts)) => {
                     if let Err(e) = user_counts.put_index_json(&[&pubky], None, None).await {
                         error!("Failed to add User:Counts:{pubky}, {e}");

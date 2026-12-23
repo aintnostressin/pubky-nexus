@@ -9,8 +9,8 @@ use nexus_common::db::{
 };
 use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
 use nexus_common::models::user::{
-    set_user_homeserver, set_user_homeserver_stale, user_hs_cursor_key, Epoch,
-    PkdnsHomeserverResolver, PkdnsRecord, UserDetails, UserHsCursor,
+    user_hs_cursor_key, Epoch, PkdnsHomeserverResolver, PkdnsRecord, UserDetails, UserHsCursor,
+    UserStore,
 };
 use nexus_common::types::DynError;
 use nexus_common::utils::test_utils::random_pubky_id;
@@ -71,11 +71,14 @@ async fn key_based_processor_skips_unrecognized_events() -> Result<(), DynError>
 #[tokio_shared_rt::test(shared)]
 async fn key_based_processor_reads_tombstoned_users() -> Result<(), DynError> {
     setup().await?;
+    let user_store = UserStore::process_wide()?;
 
     let (_hs_keypair, homeserver) = create_homeserver().await?;
     let user_id = create_user_on_homeserver(&homeserver).await?;
-    UserDetails::tombstone(&PubkyId::try_from(user_id.as_str())?)
-        .put_to_graph()
+    user_store
+        .put_details(&UserDetails::tombstone(&PubkyId::try_from(
+            user_id.as_str(),
+        )?))
         .await?;
 
     let source = Arc::new(MockHomeserverClient::default());
@@ -1089,11 +1092,16 @@ impl HomeserverClient for MappingChangesDuringFetch {
         cursor: u64,
         limit: u16,
     ) -> Result<Vec<HsStreamEvent>, HsError> {
+        let user_store = UserStore::process_wide().expect("the stack is set up");
         let user_id = user.z32();
         match self.change {
-            MappingChange::MarkedStale => set_user_homeserver_stale(&user_id, true, None).await,
+            MappingChange::MarkedStale => {
+                user_store.set_homeserver_stale(&user_id, true, None).await
+            }
             MappingChange::BoundElsewhere => {
-                set_user_homeserver(&user_id, &random_pubky_id()).await
+                user_store
+                    .set_homeserver(&user_id, &random_pubky_id())
+                    .await
             }
         }
         .expect("the mapping changes");
@@ -1191,6 +1199,7 @@ async fn create_homeserver() -> Result<(Keypair, Homeserver), DynError> {
 }
 
 async fn create_user_on_homeserver(homeserver: &Homeserver) -> Result<String, DynError> {
+    let user_store = UserStore::process_wide()?;
     let user_id = random_pubky_id();
     let user = UserDetails {
         id: user_id.clone(),
@@ -1204,8 +1213,8 @@ async fn create_user_on_homeserver(homeserver: &Homeserver) -> Result<String, Dy
         epoch: Epoch::V0,
     };
 
-    user.put_to_graph().await?;
-    set_user_homeserver(&user_id, &homeserver.id).await?;
+    user_store.put_details(&user).await?;
+    user_store.set_homeserver(&user_id, &homeserver.id).await?;
 
     Ok(user_id.to_string())
 }
@@ -1214,6 +1223,7 @@ async fn create_invalid_user_on_homeserver(
     homeserver: &Homeserver,
     user_id: &str,
 ) -> Result<(), DynError> {
+    let user_store = UserStore::process_wide()?;
     exec_single_row(
         Query::new(
             "create_invalid_key_based_user",
@@ -1223,7 +1233,7 @@ async fn create_invalid_user_on_homeserver(
         .param("name", "invalid-key-based-processor-test-user".to_string()),
     )
     .await?;
-    set_user_homeserver(user_id, &homeserver.id).await?;
+    user_store.set_homeserver(user_id, &homeserver.id).await?;
 
     Ok(())
 }

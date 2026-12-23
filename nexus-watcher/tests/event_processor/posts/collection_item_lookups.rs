@@ -9,7 +9,7 @@ use crate::event_processor::utils::watcher::{generate_post_id, WatcherTest};
 use anyhow::Result;
 use nexus_common::db::{exec_single_row, queries, PubkyClientResult, RedisOps};
 use nexus_common::models::post::PostDetails;
-use nexus_common::models::user::{users_exist, PkdnsHomeserverResolver, PkdnsRecord, UserIngestor};
+use nexus_common::models::user::{PkdnsHomeserverResolver, PkdnsRecord, UserIngestor, UserStore};
 use nexus_common::utils::test_utils::{
     fail_references, random_pubky_id, signed_packet_naming, ReferenceFault,
 };
@@ -85,6 +85,7 @@ fn items_of(users: &[PubkyId]) -> Vec<String> {
 async fn a_collection_put_looks_up_item_authors_only_when_it_writes_or_changes_the_post(
 ) -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let user_store = UserStore::process_wide()?;
     let author_kp = Keypair::random();
     let author = test
         .create_user(
@@ -158,7 +159,7 @@ async fn a_collection_put_looks_up_item_authors_only_when_it_writes_or_changes_t
     assert_eq!(resolver.calls(&recorded_ids), [0, 0], "a refused edit");
     for user in &recorded_refs {
         assert!(
-            !users_exist(&[user]).await?,
+            !user_store.exist(&[user]).await?,
             "a refused edit creates no stub user"
         );
     }
@@ -177,7 +178,7 @@ async fn a_collection_put_looks_up_item_authors_only_when_it_writes_or_changes_t
         [1, 1],
         "a changed collection"
     );
-    let stubs = users_exist(&recorded_refs).await;
+    let stubs = user_store.exist(&recorded_refs).await;
     for user in &recorded_ids {
         exec_single_row(queries::del::delete_user(user.as_ref())).await?;
     }

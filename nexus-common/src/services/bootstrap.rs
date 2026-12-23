@@ -7,7 +7,7 @@ use crate::models::file::{FileDetails, FileStore};
 use crate::models::notification::Notification;
 use crate::models::post::{PostStream, StreamSource};
 use crate::models::tag::{TagStore, TaggedType};
-use crate::models::user::{users_exist, Influencers, UserStream};
+use crate::models::user::{Influencers, UserStore, UserStream};
 use crate::types::routes::HotTagsInputDTO;
 use crate::types::{Pagination, StreamSorting, Timeframe};
 use futures::stream::{self, StreamExt};
@@ -23,13 +23,15 @@ pub const BOOTSTRAP_HOT_TAGS_LIMIT: usize = 5;
 pub struct BootstrapService {
     file_store: FileStore,
     tag_store: TagStore,
+    user_store: UserStore,
 }
 
 impl BootstrapService {
-    pub fn new(file_store: FileStore, tag_store: TagStore) -> Self {
+    pub fn new(file_store: FileStore, tag_store: TagStore, user_store: UserStore) -> Self {
         Self {
             file_store,
             tag_store,
+            user_store,
         }
     }
 
@@ -56,7 +58,7 @@ impl BootstrapService {
         let mut user_ids = HashSet::new();
         let mut attachment_uris = HashSet::new();
 
-        let maybe_viewer_id = users_exist(&[user_id]).await?.then(|| {
+        let maybe_viewer_id = self.user_store.exist(&[user_id]).await?.then(|| {
             user_ids.insert(user_id.to_string());
             bootstrap.indexed = true;
             user_id

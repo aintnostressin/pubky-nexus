@@ -5,8 +5,9 @@ use nexus_common::{
     models::{
         post::search::{PostsByTagSearch, TAG_GLOBAL_POST_ENGAGEMENT, TAG_GLOBAL_POST_TIMELINE},
         tag::TagDetails,
-        user::{UsersByTagSearch, TAG_GLOBAL_USER_TAGGERS},
+        user::TAG_GLOBAL_USER_TAGGERS,
     },
+    utils::test_utils::sorted_set_score,
 };
 
 pub async fn find_post_tag(
@@ -57,13 +58,10 @@ pub async fn check_member_total_engagement_post_tag(
 }
 
 pub async fn check_member_user_tag_taggers(user_id: &str, label: &str) -> Result<Option<isize>> {
-    let taggers_count = UsersByTagSearch::check_sorted_set_member(
-        None,
-        &[&TAG_GLOBAL_USER_TAGGERS[..], &[label]].concat(),
-        &[user_id],
-    )
-    .await
-    .unwrap();
+    let taggers_count =
+        sorted_set_score(&[&TAG_GLOBAL_USER_TAGGERS[..], &[label]].concat(), user_id)
+            .await
+            .unwrap();
     Ok(taggers_count)
 }
 

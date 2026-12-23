@@ -5,7 +5,7 @@ use chrono::Utc;
 use nexus_common::db::{exec_single_row, queries, PubkyClientError};
 use nexus_common::models::event::EventLine;
 use nexus_common::models::homeserver::Homeserver;
-use nexus_common::models::user::{Epoch, UserDetails};
+use nexus_common::models::user::{Epoch, UserDetails, UserStore};
 use nexus_common::utils::test_utils::{default_ingestor_tests, random_pk, random_pubky_id};
 use nexus_common::WatcherConfig;
 use nexus_watcher::errors::EventProcessorError;
@@ -1038,6 +1038,7 @@ async fn test_cursor_not_persisted_when_batch_stops() -> Result<()> {
 #[tokio_shared_rt::test(shared)]
 async fn test_run_polls_and_fetches_through_the_client() -> Result<()> {
     setup().await?;
+    let users = UserStore::process_wide()?;
 
     let user_id = random_user_id();
     let profile_uri = format!("pubky://{user_id}/pub/pubky.app/profile.json");
@@ -1073,7 +1074,7 @@ async fn test_run_polls_and_fetches_through_the_client() -> Result<()> {
 
     processor.run().await?;
 
-    let user = UserDetails::get_by_id(&user_id).await?;
+    let user = users.details(&user_id).await?;
     let cursor = stored_cursor(&hs_id).await?;
     // Uncapped: the shared event log is append-only and unbounded.
     let (event_lines, _) = EventLine::get_from_index(None, usize::MAX).await?;

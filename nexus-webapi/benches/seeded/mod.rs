@@ -18,7 +18,7 @@
 
 use deadpool_redis::redis;
 use nexus_common::db::{exec_single_row, fetch_row_from_graph, get_redis_conn, graph::Query};
-use nexus_common::models::user::Epoch;
+use nexus_common::models::user::UserStore;
 use pubky_social_specs::PubkyId;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -148,8 +148,10 @@ impl Seed {
     /// Writes the users as the watcher does for a `social/v1` user whose profile it has not
     /// indexed: a stub at epoch `v1`.
     pub async fn write_users(&self) {
+        let user_store = UserStore::process_wide().unwrap();
         for user in &self.users {
-            Epoch::set_v1_in_graph(&PubkyId::try_from(user.as_str()).unwrap())
+            user_store
+                .set_epoch_v1(&PubkyId::try_from(user.as_str()).unwrap())
                 .await
                 .unwrap();
         }

@@ -3,26 +3,28 @@ use crate::routes::v0::endpoints::USER_COUNTS_ROUTE;
 use crate::routes::v0::version::{versioned_handlers, ApiVersion};
 use crate::routes::Path;
 use crate::{Error, Result};
+use axum::extract::State;
 use axum::Json;
-use nexus_common::models::user::UserCounts;
+use nexus_common::models::user::UserStore;
 use tracing::debug;
 use utoipa::OpenApi;
 
 /// The one body behind `user_counts_handler_v0` and `user_counts_handler_v1`: the counts in
 /// the version's shape.
 pub async fn user_counts<V: ApiVersion>(
+    State(user_store): State<UserStore>,
     Path(user_id): Path<PubkyId>,
 ) -> Result<Json<V::UserCounts>> {
     debug!("GET {USER_COUNTS_ROUTE} user_id:{}", user_id);
 
-    match UserCounts::get_by_id(&user_id).await? {
+    match user_store.counts(&user_id).await? {
         Some(counts) => Ok(Json(V::UserCounts::from(counts))),
         None => Err(Error::user_not_found(user_id)),
     }
 }
 
 versioned_handlers! {
-    user_counts_handler_v0 / user_counts_handler_v1 => user_counts(path: Path<PubkyId>) -> shapes::UserCounts;
+    user_counts_handler_v0 / user_counts_handler_v1 => user_counts(user_store: State<UserStore>, path: Path<PubkyId>) -> shapes::UserCounts;
     #[utoipa::path(
         get,
         path = USER_COUNTS_ROUTE,

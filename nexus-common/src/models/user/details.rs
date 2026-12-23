@@ -1,9 +1,5 @@
 use super::Epoch;
-use crate::db::{
-    exec_single_row, fetch_all_rows_from_graph, fetch_key_from_graph, queries, GraphResult,
-    RedisOps,
-};
-use crate::models::error::ModelResult;
+use crate::db::{GraphResult, RedisOps};
 use chrono::Utc;
 use neo4rs::Row;
 use pubky_social_specs::PubkyId;
@@ -22,7 +18,7 @@ pub struct UserLink {
 }
 
 /// Represents user data with name, bio, image, links, and status.
-// Read from the graph, never cached: see `get_by_ids`.
+// Read from the graph, never cached: see `UserStore::details_by_ids`.
 #[derive(Serialize, Deserialize, ToSchema, Clone, Debug)]
 pub struct UserDetails {
     pub name: String,
@@ -106,28 +102,6 @@ where
 }
 
 impl UserDetails {
-    /// Reads the user's details from the graph: `None` when there is no such
-    /// node, or when the node does not deserialize (see [`Self::from_row`]).
-    pub async fn get_by_id(user_id: &str) -> ModelResult<Option<Self>> {
-        Ok(Self::get_by_ids(&[user_id]).await?.pop().flatten())
-    }
-
-    /// Reads each user's details from the graph: one slot per id, in order,
-    /// `None` where there is no such node or it does not deserialize (see
-    /// [`Self::from_row`]); callers that filter rankings evict on `None`.
-    pub async fn get_by_ids(user_ids: &[impl AsRef<str>]) -> ModelResult<Vec<Option<Self>>> {
-        if user_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ids: Vec<&str> = user_ids.iter().map(AsRef::as_ref).collect();
-        let rows = fetch_all_rows_from_graph(queries::get::get_users_details_by_ids(&ids)).await?;
-        let found = rows
-            .iter()
-            .map(Self::from_row)
-            .collect::<GraphResult<Vec<_>>>()?;
-        Ok(match_to_ids(&ids, found))
-    }
-
     /// The `id` and the `record` node of a row: the node is `None` when
     /// missing, and when it does not deserialize, which is logged with its id
     /// rather than failing the whole read.
@@ -157,22 +131,9 @@ impl UserDetails {
         (live, evicted)
     }
 
-    /// Writes the node without a `uri`, keeping the stored one, and overwrites every other
-    /// profile field. Key discovery must not use it: see [`Self::create_stub_in_graph`].
-    pub async fn put_to_graph(&self) -> GraphResult<()> {
-        exec_single_row(queries::put::create_user(self, None)?).await
-    }
-
-    /// Creates `user_id`'s node as the stub [`Self::from_pubky`] gives, unless the user has a
-    /// node: a profile indexed since the caller last looked is kept as it is.
-    pub async fn create_stub_in_graph(user_id: &PubkyId) -> GraphResult<()> {
-        let stub = Self::from_pubky(user_id.clone());
-        exec_single_row(queries::put::create_user_stub(&stub)).await
-    }
-
     /// Creates a minimal `UserDetails` with only the public key: the stub of a user whose
     /// profile Nexus has not indexed, named by its id. Every profile field is empty: bio, status and
-    /// image are `None`, the links an empty list. The epoch write's `ON CREATE` ([`Epoch::set_v1_in_graph`])
+    /// image are `None`, the links an empty list. The epoch write's `ON CREATE` ([`super::UserStore::set_epoch_v1`])
     /// mirrors it, so a stub looks the same whichever path created it.
     pub fn from_pubky(user_id: PubkyId) -> Self {
         UserDetails {
@@ -204,29 +165,12 @@ impl UserDetails {
             epoch: Epoch::V0,
         }
     }
-
-    /// Writes a profile read from the homeserver, storing `uri` (its event path) on the node.
-    ///
-    /// The write keeps the epoch stored on the node, and sets it on `self`.
-    pub async fn put_profile_to_graph(&mut self, uri: &str) -> GraphResult<()> {
-        let query = queries::put::create_user(self, Some(uri))?;
-        self.epoch = Epoch::fetch_from_graph(query).await?;
-        Ok(())
-    }
-
-    /// Writes a [`UserDetails::tombstone`], keeping the stored `uri`. The write keeps the epoch
-    /// stored on the node, and sets it on `self`.
-    pub async fn put_tombstone_to_graph(&mut self) -> GraphResult<()> {
-        let query = queries::put::create_user(self, None)?;
-        self.epoch = Epoch::fetch_from_graph(query).await?;
-        Ok(())
-    }
 }
 
 /// Gives each id the details of the row that carries it, as the query keeps no
 /// order: `None` where no row brought details, and the same details in every
 /// slot of a repeated id.
-fn match_to_ids(
+pub(super) fn match_to_ids(
     ids: &[&str],
     found: Vec<(String, Option<UserDetails>)>,
 ) -> Vec<Option<UserDetails>> {
@@ -235,51 +179,6 @@ fn match_to_ids(
         .filter_map(|(id, details)| Some((id, details?)))
         .collect();
     ids.iter().map(|id| by_id.get(*id).cloned()).collect()
-}
-
-/// Binds a user to a homeserver without a PKDNS record, as tests do, recording
-/// the `HOSTED_BY` relationship and `resolved_at`; the resolver and the ingestor
-/// bind from the record they resolved, see [`set_user_homeserver_from_record`].
-pub async fn set_user_homeserver(user_id: &str, homeserver_id: &str) -> GraphResult<()> {
-    exec_single_row(queries::put::set_user_homeserver(
-        user_id,
-        homeserver_id,
-        None,
-    ))
-    .await
-}
-
-/// Binds a user to the homeserver their PKDNS record names, keeping the record
-/// on the `HOSTED_BY` relationship.
-pub async fn set_user_homeserver_from_record(
-    user_id: &str,
-    homeserver_id: &str,
-    record: &super::StoredRecord,
-) -> GraphResult<()> {
-    exec_single_row(queries::put::set_user_homeserver(
-        user_id,
-        homeserver_id,
-        Some(record),
-    ))
-    .await
-}
-
-/// Toggles the stale flag on a user's existing homeserver mapping, keeping the
-/// PKDNS record the flag was applied from on the relationship when there is one.
-pub async fn set_user_homeserver_stale(
-    user_id: &str,
-    stale: bool,
-    record: Option<&super::StoredRecord>,
-) -> GraphResult<()> {
-    exec_single_row(queries::put::set_user_homeserver_stale(
-        user_id, stale, record,
-    ))
-    .await
-}
-/// True only when every id has a `User` node.
-pub async fn users_exist(user_ids: &[&str]) -> GraphResult<bool> {
-    let exist = fetch_key_from_graph(queries::get::users_exist(user_ids), "all_exist").await?;
-    Ok(exist.unwrap_or(false))
 }
 
 #[cfg(test)]

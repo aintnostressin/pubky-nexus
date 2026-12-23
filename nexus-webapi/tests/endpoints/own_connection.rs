@@ -140,3 +140,43 @@ async fn tags_need_no_process_wide_connection() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn users_need_no_process_wide_connection() -> Result<()> {
+    let files_dir = TempDir::new()?;
+    let app = app(&files_dir).await?;
+    for path in [
+        format!("/v0/user/{TAGGED_USER}"),
+        format!("/v0/user/{TAGGED_USER}?viewer_id={TRUSTING_VIEWER}&depth=2"),
+        format!("/v0/user/{TAGGED_USER}/details"),
+        format!("/v0/user/{TAGGED_USER}/counts"),
+        format!("/v0/user/{TAGGED_USER}/relationship/{TRUSTING_VIEWER}"),
+        format!("/v1/user/{OBSERVER}/following/details"),
+        "/v0/search/users/by_name/a".to_string(),
+        format!("/v0/search/users/by_id/{}", &TAGGED_USER[..5]),
+        "/v0/search/users/by_tags?tags=athens".to_string(),
+        "/v0/search/users/by_tags?tags=athens,pubky".to_string(),
+        format!("/v0/search/users/by_tags?tags=athens&user_id={OBSERVER}&reach=following"),
+    ] {
+        let request = Request::get(&path).body(Body::empty())?;
+
+        let (status, body) = json_response(app.clone(), request).await?;
+
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn users_by_ids_need_no_process_wide_connection() -> Result<()> {
+    let files_dir = TempDir::new()?;
+    let request = Request::post("/v1/stream/users/details/by_ids")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "user_ids": [TAGGED_USER] }).to_string()))?;
+
+    let (status, body) = json_response(app(&files_dir).await?, request).await?;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body[0]["id"], TAGGED_USER);
+    Ok(())
+}

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use super::{Influencers, UserDetails, UserSearch, UserView};
+use super::{Influencers, UserDetails, UserStore, UserView};
 
 use crate::db::graph::keyset_scan;
 use crate::db::kv::{sets, RedisError, RedisResult, SortOrder};
@@ -97,7 +97,9 @@ impl UserStream {
         skip: Option<usize>,
         limit: Option<usize>,
     ) -> ModelResult<Option<Self>> {
-        let user_ids = UserSearch::get_by_name(username, skip, limit)
+        let user_store = UserStore::process_wide()?;
+        let user_ids = user_store
+            .search_by_name(username, skip, limit)
             .await?
             .map(|result| result.0);
 
@@ -112,8 +114,9 @@ impl UserStream {
         viewer_id: Option<&str>,
         depth: Option<u8>,
     ) -> ModelResult<Option<Self>> {
+        let user_store = UserStore::process_wide()?;
         // One bulk read for every user view
-        let user_views_result = UserView::get_by_ids(user_ids, viewer_id, depth).await?;
+        let user_views_result = user_store.views(user_ids, viewer_id, depth).await?;
 
         let mut user_views = Vec::with_capacity(user_ids.len());
 
@@ -132,12 +135,13 @@ impl UserStream {
         user_id: &str,
         limit: Option<usize>,
     ) -> ModelResult<Option<Vec<String>>> {
+        let user_store = UserStore::process_wide()?;
         let count = limit.unwrap_or(5) as isize;
 
         // Attempt to get cached data from Redis
         if let Some(cached_ids) = Self::try_get_cached_recommended(user_id, count).await? {
             // Filter out deleted users from cached IDs
-            let details_list = UserDetails::get_by_ids(&cached_ids).await?;
+            let details_list = user_store.details_by_ids(&cached_ids).await?;
             let (filtered_ids, deleted_ids) = UserDetails::split_live(cached_ids, details_list);
 
             // Remove deleted users from the cache set to improve cache quality
@@ -317,6 +321,7 @@ impl UserStream {
         skip: Option<usize>,
         limit: Option<usize>,
     ) -> ModelResult<Option<Vec<String>>> {
+        let user_store = UserStore::process_wide()?;
         let read = || {
             Self::try_from_index_sorted_set(
                 &USER_MOSTFOLLOWED_KEY_PARTS,
@@ -343,7 +348,7 @@ impl UserStream {
         };
 
         let ids: Vec<String> = set.into_iter().map(|(id, _score)| id).collect();
-        let details_list = UserDetails::get_by_ids(&ids).await?;
+        let details_list = user_store.details_by_ids(&ids).await?;
         let (filtered_ids, deleted_ids) = UserDetails::split_live(ids, details_list);
 
         if !deleted_ids.is_empty() {
@@ -536,7 +541,7 @@ mod tests {
     use crate::db::kv::{RedisResult, SortOrder};
     use crate::db::{exec_single_row, get_redis_conn, queries, RedisOps};
     use crate::models::error::ModelError;
-    use crate::models::user::{UserCounts, UserDetails};
+    use crate::models::user::{UserDetails, UserStore};
     use crate::{types::DynError, StackConfig, StackManager};
     use deadpool_redis::redis;
     use pubky::Keypair;
@@ -644,6 +649,7 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn refresh_converges_a_stale_most_followed_ranking() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let user_store = UserStore::process_wide()?;
         let graph_ranking = UserStream::read_most_followed_ranking(MOST_FOLLOWED_PAGE_SIZE).await?;
         let (lowered, _) = graph_ranking
             .iter()
@@ -674,13 +680,17 @@ mod tests {
             &[missing.as_str()],
         )
         .await?;
-        UserDetails::tombstone(&tombstone).put_to_graph().await?;
-        UserDetails::from_pubky(stub.clone()).put_to_graph().await?;
+        user_store
+            .put_details(&UserDetails::tombstone(&tombstone))
+            .await?;
+        user_store
+            .put_details(&UserDetails::from_pubky(stub.clone()))
+            .await?;
         let profile = UserDetails {
             name: "Most followed fixture".to_string(),
             ..UserDetails::from_pubky(unfollowed.clone())
         };
-        profile.put_to_graph().await?;
+        user_store.put_details(&profile).await?;
 
         // Remove the nodes before asserting, so a failure cannot leave them in the graph.
         let refreshed = UserStream::refresh_most_followed().await;
@@ -691,7 +701,8 @@ mod tests {
         refreshed?;
         let live: HashMap<String, f64> = live?.unwrap_or_default().into_iter().collect();
 
-        let counts = UserCounts::get_by_id(lowered)
+        let counts = user_store
+            .counts(lowered)
             .await?
             .expect("a ranked user has counts");
         assert_eq!(

@@ -2,7 +2,9 @@ use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::db::kv::{sorted_key, RedisResult};
+use super::UserStore;
+use crate::db::kv::sorted_key;
+use crate::db::kv::sorted_sets::{self, SORTED_PREFIX};
 use crate::db::{get_neo4j_graph, queries, GraphError, RedisOps};
 use crate::models::error::ModelResult;
 use crate::models::post::trust_filter;
@@ -32,17 +34,16 @@ pub enum SocialGraphStatus {
     Established,
 }
 
-impl RedisOps for SocialGraphStatus {}
-
-impl SocialGraphStatus {
+impl UserStore {
     /// Reads the status of several users.
     ///
     /// Returns exactly one slot per requested id on every path, including when
     /// the ranking is missing: callers zip the result positionally against their
     /// id list, and a short vec would silently truncate it.
-    pub async fn get_by_ids<T: AsRef<str>>(
-        user_ids: &[T],
-    ) -> RedisResult<Vec<Option<SocialGraphStatus>>> {
+    pub async fn social_graph_statuses(
+        &self,
+        user_ids: &[impl AsRef<str>],
+    ) -> ModelResult<Vec<Option<SocialGraphStatus>>> {
         if user_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -53,23 +54,30 @@ impl SocialGraphStatus {
         // ranks rather than baked into them: tuning the cut needs no rebuild. Both
         // come from one snapshot, or a rebuild landing mid-read could size the cut
         // from one ranking and place users by another.
+        let key = USER_SOCIAL_GRAPH_KEY_PARTS.join(":");
         let (population, ranks) =
-            Self::index_sorted_set_card_and_members(&USER_SOCIAL_GRAPH_KEY_PARTS, &members, None)
-                .await?;
+            sorted_sets::card_and_members(&*self.cache, SORTED_PREFIX, &key, &members).await?;
 
         debug_assert_eq!(ranks.len(), user_ids.len());
-        Ok(Self::classify(population, &ranks))
+        Ok(SocialGraphStatus::classify(population, &ranks))
     }
 
     /// Reads one user's status.
-    pub async fn get_by_id(user_id: &str) -> RedisResult<Option<SocialGraphStatus>> {
-        Ok(Self::get_by_ids(&[user_id])
+    pub async fn social_graph_status(
+        &self,
+        user_id: &str,
+    ) -> ModelResult<Option<SocialGraphStatus>> {
+        Ok(self
+            .social_graph_statuses(&[user_id])
             .await?
-            .into_iter()
-            .next()
+            .pop()
             .flatten())
     }
+}
 
+impl RedisOps for SocialGraphStatus {}
+
+impl SocialGraphStatus {
     /// Maps raw ranks to statuses.
     ///
     /// An empty ranking means it was never built, which is not the same as

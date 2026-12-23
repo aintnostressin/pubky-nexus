@@ -1,7 +1,7 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use nexus_common::db::{fetch_row_from_graph, queries};
 use nexus_common::models::follow::FollowStore;
-use nexus_common::models::user::UserDetails;
+use nexus_common::models::user::UserStore;
 use setup::run_setup;
 use std::time::Duration;
 use tokio::runtime::Runtime;
@@ -108,6 +108,7 @@ fn bench_get_following_details(c: &mut Criterion) {
     println!("******************************************************************************");
 
     run_setup();
+    let users = UserStore::process_wide().unwrap();
 
     let user_id = "4snwyct86m383rsduhw5xgcxpw7c63j3pq8x4ycqikxgik8y64ro";
     let rt = Runtime::new().unwrap();
@@ -123,7 +124,7 @@ fn bench_get_following_details(c: &mut Criterion) {
                     .await
                     .unwrap()
                     .unwrap();
-                let details = UserDetails::get_by_ids(&following.0).await.unwrap();
+                let details = users.details_by_ids(&following.0).await.unwrap();
                 std::hint::black_box(details);
             });
         },

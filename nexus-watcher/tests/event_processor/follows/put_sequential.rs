@@ -1,13 +1,14 @@
 use crate::event_processor::users::utils::find_user_counts;
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
-use nexus_common::models::user::Relationship;
+use nexus_common::models::user::UserStore;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::PubkyAppUser;
 
 #[tokio_shared_rt::test(shared)]
 async fn test_homeserver_sequential_follow() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let user_store = UserStore::process_wide()?;
 
     // Create followee
     let followee_kp = Keypair::random();
@@ -36,7 +37,8 @@ async fn test_homeserver_sequential_follow() -> Result<()> {
     // Follow followee
     test.create_follow(&bob_kp, &followee_id).await?;
 
-    let relationship = Relationship::get_by_id(&followee_id, Some(&bob_id))
+    let relationship = user_store
+        .relationship(&followee_id, Some(&bob_id))
         .await
         .unwrap()
         .expect("User relationship not found");
@@ -60,7 +62,8 @@ async fn test_homeserver_sequential_follow() -> Result<()> {
     // Follow followee
     test.create_follow(&alice_kp, &followee_id).await?;
 
-    let relationship = Relationship::get_by_id(&followee_id, Some(&alice_id))
+    let relationship = user_store
+        .relationship(&followee_id, Some(&alice_id))
         .await
         .unwrap()
         .expect("User relationship not found");
@@ -84,7 +87,8 @@ async fn test_homeserver_sequential_follow() -> Result<()> {
     // Follow followee
     test.create_follow(&carla_kp, &followee_id).await?;
 
-    let relationship = Relationship::get_by_id(&followee_id, Some(&carla_id))
+    let relationship = user_store
+        .relationship(&followee_id, Some(&carla_id))
         .await
         .unwrap()
         .expect("User relationship not found");
@@ -108,7 +112,8 @@ async fn test_homeserver_sequential_follow() -> Result<()> {
     // Follow followee
     test.create_follow(&danonino_kp, &followee_id).await?;
 
-    let relationship = Relationship::get_by_id(&followee_id, Some(&danonino_id))
+    let relationship = user_store
+        .relationship(&followee_id, Some(&danonino_id))
         .await
         .unwrap()
         .expect("User relationship not found");
@@ -130,7 +135,8 @@ async fn test_homeserver_sequential_follow() -> Result<()> {
     // Follow Danonino
     test.create_follow(&followee_kp, &danonino_id).await?;
 
-    let relationship = Relationship::get_by_id(&danonino_id, Some(&followee_id))
+    let relationship = user_store
+        .relationship(&danonino_id, Some(&followee_id))
         .await
         .unwrap()
         .expect("User relationship not found");
@@ -163,7 +169,8 @@ async fn test_homeserver_sequential_follow() -> Result<()> {
     // Follow Enzo
     test.create_follow(&followee_kp, &enzo_id).await?;
 
-    let relationship = Relationship::get_by_id(&enzo_id, Some(&followee_id))
+    let relationship = user_store
+        .relationship(&enzo_id, Some(&followee_id))
         .await
         .unwrap()
         .expect("User relationship not found");
@@ -173,7 +180,8 @@ async fn test_homeserver_sequential_follow() -> Result<()> {
         "Enzo should not be following Followee"
     );
 
-    let relationship = Relationship::get_by_id(&followee_id, Some(&enzo_id))
+    let relationship = user_store
+        .relationship(&followee_id, Some(&enzo_id))
         .await
         .unwrap()
         .expect("User relationship not found");

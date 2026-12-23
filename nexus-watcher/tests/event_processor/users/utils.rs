@@ -1,4 +1,5 @@
 use anyhow::Result;
+use nexus_common::models::user::UserStore;
 use nexus_common::{
     db::{
         exec_single_row, fetch_key_from_graph, fetch_row_from_graph, graph::Query, queries,
@@ -28,7 +29,9 @@ pub async fn check_member_influencer(user_id: &str) -> Result<Option<isize>> {
 
 /// The counts the API serves, read from the graph.
 pub async fn find_user_counts(user_id: &str) -> UserCounts {
-    UserCounts::get_by_id(user_id)
+    let users = UserStore::process_wide().unwrap();
+    users
+        .counts(user_id)
         .await
         .expect("User count not found with that ID")
         .expect("User count not found with that ID")
@@ -47,11 +50,10 @@ pub async fn find_user_details(user_id: &str) -> Result<UserDetails> {
     anyhow::bail!("User node not found in Nexus graph");
 }
 
-/// The user's details as the API reads them, through `UserDetails::get_by_id`.
+/// The user's details as the API reads them, through `UserStore::details`.
 pub async fn find_api_user_details(user_id: &str) -> Result<UserDetails> {
-    let user = UserDetails::get_by_id(user_id)
-        .await?
-        .expect("the user has a node");
+    let users = UserStore::process_wide()?;
+    let user = users.details(user_id).await?.expect("the user has a node");
     Ok(user)
 }
 

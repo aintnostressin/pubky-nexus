@@ -2,13 +2,14 @@ use crate::event_processor::follows::utils::find_follow_relationship;
 use crate::event_processor::users::utils::find_user_counts;
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
-use nexus_common::models::user::Relationship;
+use nexus_common::models::user::UserStore;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::PubkyAppUser;
 
 #[tokio_shared_rt::test(shared)]
 async fn test_homeserver_unfollow_friend() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let user_store = UserStore::process_wide()?;
 
     // Step 1: Create first user (follower)
     let follower_kp = Keypair::random();
@@ -54,7 +55,8 @@ async fn test_homeserver_unfollow_friend() -> Result<()> {
     assert_eq!(following_count.following, 1);
     assert_eq!(following_count.friends, 0);
 
-    let relationship = Relationship::get_by_id(&follower_id, Some(&followee_id))
+    let relationship = user_store
+        .relationship(&follower_id, Some(&followee_id))
         .await
         .unwrap()
         .expect("User relationship not found");
@@ -89,7 +91,8 @@ async fn test_homeserver_unfollow_friend() -> Result<()> {
     assert_eq!(following_count.following, 0);
     assert_eq!(following_count.friends, 0);
 
-    let relationship = Relationship::get_by_id(&follower_id, Some(&followee_id))
+    let relationship = user_store
+        .relationship(&follower_id, Some(&followee_id))
         .await
         .unwrap()
         .expect("User relationship not found");

@@ -2,7 +2,7 @@ use super::utils::{assert_user_ingested, create_external_test_homeserver};
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
 use nexus_common::db::{exec_single_row, fetch_row_from_graph, graph::Query, queries};
-use nexus_common::models::user::UserDetails;
+use nexus_common::models::user::UserStore;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{
     post_uri_builder, traits::TimestampId, PubkyAppCollectionContent, PubkyAppPost,
@@ -119,6 +119,7 @@ async fn test_repost_of_post_on_unknown_homeserver() -> Result<()> {
 #[tokio_shared_rt::test(shared)]
 async fn test_post_and_mention_users_on_unknown_homeserver() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let users = UserStore::process_wide()?;
 
     let user_1_hs_pk = create_external_test_homeserver(&mut test).await?;
     let user_2_hs_pk = create_external_test_homeserver(&mut test).await?;
@@ -158,8 +159,8 @@ async fn test_post_and_mention_users_on_unknown_homeserver() -> Result<()> {
     // The first unknown mentioned user should have been ingested ...
     assert_user_ingested(&user_1_id, &user_1_hs_pk).await;
     // ... but the others are not ingested (only first mention triggers ingestion)
-    assert!(UserDetails::get_by_id(&user_2_id).await.unwrap().is_none());
-    assert!(UserDetails::get_by_id(&user_3_id).await.unwrap().is_none());
+    assert!(users.details(&user_2_id).await.unwrap().is_none());
+    assert!(users.details(&user_3_id).await.unwrap().is_none());
 
     test.cleanup_user(&post_author_kp).await?;
     test.cleanup_post(&post_author_kp, &post_path).await?;
@@ -174,6 +175,7 @@ async fn test_post_and_mention_users_on_unknown_homeserver() -> Result<()> {
 #[tokio_shared_rt::test(shared)]
 async fn test_mention_keeps_a_malformed_user_node() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let users = UserStore::process_wide()?;
 
     let mentioned_hs_pk = create_external_test_homeserver(&mut test).await?;
     let mentioned_kp = Keypair::random();
@@ -189,7 +191,7 @@ async fn test_mention_keeps_a_malformed_user_node() -> Result<()> {
         .param("id", mentioned_id.clone()),
     )
     .await?;
-    assert!(UserDetails::get_by_id(&mentioned_id).await?.is_none());
+    assert!(users.details(&mentioned_id).await?.is_none());
 
     let author = PubkyAppUser {
         bio: Some("test_mention_keeps_a_malformed_user_node".to_string()),

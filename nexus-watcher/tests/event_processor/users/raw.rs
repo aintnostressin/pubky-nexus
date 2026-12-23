@@ -4,10 +4,8 @@ use crate::{
 };
 use anyhow::Result;
 use nexus_common::models::event::EventLine;
-use nexus_common::{
-    db::RedisOps,
-    models::user::{UserSearch, USER_NAME_KEY_PARTS},
-};
+use nexus_common::models::user::USER_NAME_KEY_PARTS;
+use nexus_common::utils::test_utils::sorted_set_score;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{file_uri_builder, PubkyAppUser, PubkyAppUserLink};
 
@@ -68,10 +66,9 @@ async fn test_homeserver_user_put_event() -> Result<()> {
     assert!(events_in_redis_after > events_in_redis_before);
 
     // Sorted:Users:Name
-    let is_member = UserSearch::check_sorted_set_member(
-        None,
+    let is_member = sorted_set_score(
         &USER_NAME_KEY_PARTS,
-        &[&user.name.to_lowercase(), &user_id],
+        &format!("{}:{user_id}", user.name.to_lowercase()),
     )
     .await
     .unwrap();

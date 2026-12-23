@@ -1,12 +1,13 @@
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
-use nexus_common::models::user::UserView;
+use nexus_common::models::user::UserStore;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::PubkyAppUser;
 
 #[tokio_shared_rt::test(shared)]
 async fn test_user_view_batch_retrieval() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let users = UserStore::process_wide()?;
 
     // Step 1: Create 5 users
     let mut user_ids = Vec::with_capacity(5);
@@ -31,14 +32,16 @@ async fn test_user_view_batch_retrieval() -> Result<()> {
     // Step 2: Fetch user views individually using get_by_id
     let mut individual_views = Vec::with_capacity(5);
     for user_id in &user_ids {
-        let user_view = UserView::get_by_id(user_id, None, None)
+        let user_view = users
+            .view(user_id, None, None)
             .await
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         individual_views.push(user_view);
     }
 
     // Step 3: Fetch user views in batch using get_by_ids
-    let batch_views = UserView::get_by_ids(&user_ids, None, None)
+    let batch_views = users
+        .views(&user_ids, None, None)
         .await
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
 

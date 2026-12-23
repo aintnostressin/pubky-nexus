@@ -3,7 +3,7 @@ use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
 use chrono::Utc;
 use nexus_common::models::error::ModelError;
-use nexus_common::models::user::{UserDetails, UserIngestor};
+use nexus_common::models::user::{UserIngestor, UserStore};
 use nexus_common::utils::test_utils::random_pubky_id;
 use nexus_watcher::events::handlers;
 use nexus_watcher::events::inputs::{PostInput, ResourceKey, TagInput};
@@ -21,6 +21,7 @@ use pubky_social_specs::PubkyId;
 #[tokio_shared_rt::test(shared)]
 async fn test_maybe_ingest_user_aborts_on_blacklisted_homeserver() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let users = UserStore::process_wide()?;
 
     let hs_pk = create_external_test_homeserver(&mut test).await?;
 
@@ -44,7 +45,7 @@ async fn test_maybe_ingest_user_aborts_on_blacklisted_homeserver() -> Result<()>
     );
 
     assert!(
-        UserDetails::get_by_id(&user_id).await?.is_none(),
+        users.details(&user_id).await?.is_none(),
         "blacklisted user {user_id} must not be ingested"
     );
 
@@ -123,6 +124,7 @@ async fn test_follow_of_user_on_blacklisted_homeserver_is_dropped() -> Result<()
 #[tokio_shared_rt::test(shared)]
 async fn test_reply_to_post_on_blacklisted_homeserver_is_dropped() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let users = UserStore::process_wide()?;
 
     let parent_hs_pk = create_external_test_homeserver(&mut test).await?;
 
@@ -171,7 +173,7 @@ async fn test_reply_to_post_on_blacklisted_homeserver_is_dropped() -> Result<()>
         "expected HsBlacklisted, got {err:?}"
     );
     assert!(
-        UserDetails::get_by_id(&parent_author_id).await?.is_none(),
+        users.details(&parent_author_id).await?.is_none(),
         "blacklisted parent author {parent_author_id} must not be ingested"
     );
 
@@ -185,6 +187,7 @@ async fn test_reply_to_post_on_blacklisted_homeserver_is_dropped() -> Result<()>
 #[tokio_shared_rt::test(shared)]
 async fn test_repost_of_post_on_blacklisted_homeserver_is_dropped() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let users = UserStore::process_wide()?;
 
     let original_hs_pk = create_external_test_homeserver(&mut test).await?;
 
@@ -236,7 +239,7 @@ async fn test_repost_of_post_on_blacklisted_homeserver_is_dropped() -> Result<()
         "expected HsBlacklisted, got {err:?}"
     );
     assert!(
-        UserDetails::get_by_id(&original_author_id).await?.is_none(),
+        users.details(&original_author_id).await?.is_none(),
         "blacklisted reposted author {original_author_id} must not be ingested"
     );
 
@@ -250,6 +253,7 @@ async fn test_repost_of_post_on_blacklisted_homeserver_is_dropped() -> Result<()
 #[tokio_shared_rt::test(shared)]
 async fn test_tag_post_on_blacklisted_homeserver_is_dropped() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let users = UserStore::process_wide()?;
 
     let post_hs_pk = create_external_test_homeserver(&mut test).await?;
 
@@ -295,7 +299,7 @@ async fn test_tag_post_on_blacklisted_homeserver_is_dropped() -> Result<()> {
         "expected HsBlacklisted, got {err:?}"
     );
     assert!(
-        UserDetails::get_by_id(&post_author_id).await?.is_none(),
+        users.details(&post_author_id).await?.is_none(),
         "blacklisted post author {post_author_id} must not be ingested"
     );
 
@@ -308,6 +312,7 @@ async fn test_tag_post_on_blacklisted_homeserver_is_dropped() -> Result<()> {
 #[tokio_shared_rt::test(shared)]
 async fn test_tag_user_on_blacklisted_homeserver_is_dropped() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let users = UserStore::process_wide()?;
 
     let tagged_hs_pk = create_external_test_homeserver(&mut test).await?;
 
@@ -343,7 +348,7 @@ async fn test_tag_user_on_blacklisted_homeserver_is_dropped() -> Result<()> {
         "expected HsBlacklisted, got {err:?}"
     );
     assert!(
-        UserDetails::get_by_id(&tagged_user_id).await?.is_none(),
+        users.details(&tagged_user_id).await?.is_none(),
         "blacklisted tagged user {tagged_user_id} must not be ingested"
     );
 

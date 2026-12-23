@@ -7,7 +7,7 @@ use nexus_common::{
         graph::{keyset_scan, Query},
         reindex::REINDEX_BATCH_SIZE,
     },
-    models::user::{UserDetails, UserSearch},
+    models::user::{UserDetails, UserStore},
     types::DynError,
 };
 
@@ -28,12 +28,14 @@ impl Migration for UsersByPkReindex1751635096 {
     }
 
     async fn backfill(&self) -> Result<(), DynError> {
+        let users = UserStore::process_wide()?;
         let query = Query::new(
             "get_all_user_ids",
             "MATCH (u:User) WHERE u.id > $cursor RETURN u.id AS id ORDER BY u.id LIMIT $limit",
         );
         keyset_scan(REINDEX_BATCH_SIZE, "UsersByPkReindex backfill", |cursor| {
             let query = query.clone();
+            let users = users.clone();
             async move {
                 let batch = fetch_all_rows_from_graph(
                     query
@@ -53,7 +55,7 @@ impl Migration for UsersByPkReindex1751635096 {
                         }
                     };
                     last_id = user_id.clone();
-                    match UserDetails::get_by_id(&user_id).await {
+                    match users.details(&user_id).await {
                         Ok(Some(details)) => users_details.push(details),
                         Ok(None) => tracing::warn!("No UserDetails for {user_id}"),
                         Err(e) => {
@@ -63,7 +65,7 @@ impl Migration for UsersByPkReindex1751635096 {
                 }
                 if !users_details.is_empty() {
                     let users_details_refs = users_details.iter().collect::<Vec<&UserDetails>>();
-                    UserSearch::put_to_index(&users_details_refs).await?;
+                    users.put_to_search(&users_details_refs).await?;
                 }
                 Ok((
                     count,

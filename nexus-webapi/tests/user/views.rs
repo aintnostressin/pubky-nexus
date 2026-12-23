@@ -10,7 +10,7 @@ use nexus_common::db::get_redis_conn;
 use nexus_common::db::RedisOps;
 use nexus_common::db::{fetch_all_rows_from_graph, queries};
 use nexus_common::models::user::{
-    SocialGraphStatus, UserCounts, UserView, USER_SOCIAL_GRAPH_KEY_PARTS,
+    SocialGraphStatus, UserCounts, UserStore, USER_SOCIAL_GRAPH_KEY_PARTS,
 };
 
 /// From `docker/test-graph/skunk.cypher`: a `User` node with no edges at all.
@@ -24,8 +24,11 @@ const DISCOVERY_STUB: &str = "xph5h5cw3ycbaww3ewokeoq3w4fkk36qa5cmxjbm4onsbeqxi9
 #[tokio_shared_rt::test(shared)]
 async fn test_user_lists_show_a_discovery_stub() -> Result<()> {
     let _ = TestServiceServer::get_test_server().await;
+    let users = UserStore::process_wide()?;
 
-    let views = UserView::get_by_ids(&[DISCOVERY_STUB.to_string()], None, None).await?;
+    let views = users
+        .views(&[DISCOVERY_STUB.to_string()], None, None)
+        .await?;
 
     let view = views[0].as_ref().expect("the stub is listed");
     assert_eq!(view.details.name, DISCOVERY_STUB);
@@ -148,6 +151,7 @@ async fn test_get_relationship() -> Result<()> {
 #[tokio_shared_rt::test(shared)]
 async fn test_get_counts_by_repeated_ids() -> Result<()> {
     TestServiceServer::get_test_server().await;
+    let users = UserStore::process_wide()?;
     let ids = [NO_EDGES_USER, NO_EDGES_USER];
 
     let rows = fetch_all_rows_from_graph(queries::get::user_counts_by_ids(&ids)).await?;
@@ -157,7 +161,7 @@ async fn test_get_counts_by_repeated_ids() -> Result<()> {
         "copies are dropped before the count subqueries"
     );
 
-    let counts = UserCounts::get_by_ids(&ids).await?;
+    let counts = users.counts_by_ids(&ids).await?;
     assert_eq!(counts.len(), 2, "one slot per input id");
     assert!(
         counts.iter().all(Option::is_some),
@@ -402,7 +406,7 @@ async fn test_social_graph_status() -> Result<()> {
     let probe = async {
         let unavailable = social_graph_status(WOT_D1).await?;
         // The batch read has to return one slot per requested id even with no
-        // ranking, or the positional zip in `UserView::get_by_ids` truncates and
+        // ranking, or the positional zip in `UserStore::views` truncates and
         // every user stream comes back empty.
         let stream = get_request("/v0/stream/users?source=most_followed&limit=5").await?;
         anyhow::Ok((

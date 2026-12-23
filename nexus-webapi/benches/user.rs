@@ -1,5 +1,5 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
-use nexus_common::models::user::{Relationship, UserCounts, UserDetails, UserView};
+use nexus_common::models::user::UserStore;
 use setup::run_setup;
 use std::time::Duration;
 use tokio::runtime::Runtime;
@@ -40,6 +40,7 @@ fn bench_get_full_by_id(c: &mut Criterion) {
     println!("**********************************************************************************");
 
     run_setup();
+    let user_store = UserStore::process_wide().unwrap();
 
     let user_id = "4snwyct86m383rsduhw5xgcxpw7c63j3pq8x4ycqikxgik8y64ro";
     let viewer_id = "5g3fwnue819wfdjwiwm8qr35ww6uxxgbzrigrtdgmbi19ksioeoy"; // Provide the viewer_id
@@ -50,9 +51,7 @@ fn bench_get_full_by_id(c: &mut Criterion) {
         &user_id,
         |b, &id| {
             b.to_async(&rt).iter(|| async {
-                let user = UserView::get_by_id(id, Some(viewer_id), None)
-                    .await
-                    .unwrap();
+                let user = user_store.view(id, Some(viewer_id), None).await.unwrap();
                 std::hint::black_box(user);
             });
         },
@@ -65,6 +64,7 @@ fn bench_get_full_by_ids(c: &mut Criterion) {
     println!("**********************************************************************************");
 
     run_setup();
+    let user_store = UserStore::process_wide().unwrap();
 
     let user_ids: Vec<String> = USER_IDS.iter().map(|id| id.to_string()).collect();
     let viewer_id = "5g3fwnue819wfdjwiwm8qr35ww6uxxgbzrigrtdgmbi19ksioeoy";
@@ -75,9 +75,7 @@ fn bench_get_full_by_ids(c: &mut Criterion) {
         &user_ids,
         |b, ids| {
             b.to_async(&rt).iter(|| async {
-                let users = UserView::get_by_ids(ids, Some(viewer_id), None)
-                    .await
-                    .unwrap();
+                let users = user_store.views(ids, Some(viewer_id), None).await.unwrap();
                 std::hint::black_box(users);
             });
         },
@@ -90,6 +88,7 @@ fn bench_get_relationship_by_id(c: &mut Criterion) {
     println!("*********************************************************************************************************");
 
     run_setup();
+    let user_store = UserStore::process_wide().unwrap();
 
     let user_id = "4snwyct86m383rsduhw5xgcxpw7c63j3pq8x4ycqikxgik8y64ro";
     let viewer_id = "5g3fwnue819wfdjwiwm8qr35ww6uxxgbzrigrtdgmbi19ksioeoy";
@@ -100,7 +99,7 @@ fn bench_get_relationship_by_id(c: &mut Criterion) {
         &user_id,
         |b, &id| {
             b.to_async(&rt).iter(|| async {
-                let relationship = Relationship::get_by_id(id, Some(viewer_id)).await.unwrap();
+                let relationship = user_store.relationship(id, Some(viewer_id)).await.unwrap();
                 std::hint::black_box(relationship);
             });
         },
@@ -113,6 +112,7 @@ fn bench_get_counts_by_id(c: &mut Criterion) {
     println!("*********************************************************************************************************");
 
     run_setup();
+    let user_store = UserStore::process_wide().unwrap();
 
     let rt = Runtime::new().unwrap();
     // Aldert: 4 posts, 25 follow edges. Ar: 87 posts, 95 tags given, 34 follow edges.
@@ -125,7 +125,7 @@ fn bench_get_counts_by_id(c: &mut Criterion) {
             &user_id,
             |b, &id| {
                 b.to_async(&rt).iter(|| async {
-                    let counts = UserCounts::get_by_id(id).await.unwrap();
+                    let counts = user_store.counts(id).await.unwrap();
                     std::hint::black_box(counts);
                 });
             },
@@ -139,6 +139,7 @@ fn bench_get_details_by_id(c: &mut Criterion) {
     println!("*********************************************************************************************************");
 
     run_setup();
+    let user_store = UserStore::process_wide().unwrap();
 
     let user_id = "4snwyct86m383rsduhw5xgcxpw7c63j3pq8x4ycqikxgik8y64ro";
     let rt = Runtime::new().unwrap();
@@ -148,7 +149,7 @@ fn bench_get_details_by_id(c: &mut Criterion) {
         &user_id,
         |b, &id| {
             b.to_async(&rt).iter(|| async {
-                let details = UserDetails::get_by_id(id).await.unwrap();
+                let details = user_store.details(id).await.unwrap();
                 std::hint::black_box(details);
             });
         },
@@ -161,6 +162,7 @@ fn bench_get_details_by_ids_list(c: &mut Criterion) {
     println!("*********************************************************************************************************");
 
     run_setup();
+    let user_store = UserStore::process_wide().unwrap();
 
     let rt = Runtime::new().unwrap();
 
@@ -169,7 +171,7 @@ fn bench_get_details_by_ids_list(c: &mut Criterion) {
         &USER_IDS,
         |b, &user_ids| {
             b.to_async(&rt).iter(|| async {
-                let user_details = UserDetails::get_by_ids(&user_ids).await.unwrap();
+                let user_details = user_store.details_by_ids(&user_ids).await.unwrap();
                 std::hint::black_box(user_details);
             });
         },

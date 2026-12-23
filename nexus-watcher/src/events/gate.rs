@@ -5,7 +5,7 @@ use super::event::{Event, EventType};
 use super::retry::{IndexKey, RetryEvent, RetryStore};
 use super::target::EventTarget;
 use crate::errors::EventProcessorError;
-use nexus_common::models::user::Epoch;
+use nexus_common::models::user::{Epoch, UserStore};
 use pubky_social_specs::traits::HasPath as _;
 use pubky_social_specs::{PubkyId, PubkySocialUser, Resource};
 
@@ -105,7 +105,8 @@ pub(super) fn flip_profile_uri(user_id: &PubkyId) -> String {
 
 /// The gate's decision for `event` by its user's epoch in the graph, with that epoch.
 async fn decide_by_graph(event: &Event) -> Result<(Gate, Epoch), EventProcessorError> {
-    let user_epoch = Epoch::get_from_graph(event.target.user_id()).await?;
+    let users = UserStore::process_wide()?;
+    let user_epoch = users.epoch(event.target.user_id()).await?;
     Ok((decide(event, user_epoch), user_epoch))
 }
 
@@ -364,8 +365,11 @@ mod tests {
         /// A `User` node without an epoch, which reads as `v0`.
         async fn v0_user() -> Result<PubkyId, DynError> {
             StackManager::setup(&StackConfig::default()).await?;
+            let users = UserStore::process_wide()?;
             let user = random_pubky_id();
-            UserDetails::from_pubky(user.clone()).put_to_graph().await?;
+            users
+                .put_details(&UserDetails::from_pubky(user.clone()))
+                .await?;
             Ok(user)
         }
 
@@ -424,8 +428,9 @@ mod tests {
         #[tokio_shared_rt::test(shared)]
         async fn is_flip_names_the_v0_users_social_v1_profile_put_only() -> Result<(), DynError> {
             let v0 = v0_user().await?;
+            let users = UserStore::process_wide()?;
             let v1 = v0_user().await?;
-            Epoch::set_v1_in_graph(&v1).await?;
+            users.set_epoch_v1(&v1).await?;
 
             let flip = |user: &PubkyId| event(&format!("PUT {}", flip_profile_uri(user)));
             assert!(
@@ -506,7 +511,8 @@ mod tests {
         #[tokio_shared_rt::test(shared)]
         async fn a_v1_users_events_never_read_the_queue() -> Result<(), DynError> {
             let user = v0_user().await?;
-            Epoch::set_v1_in_graph(&user).await?;
+            let users = UserStore::process_wide()?;
+            users.set_epoch_v1(&user).await?;
             let store = CountingStore::new();
             store.queue_flip(&user).await?;
 

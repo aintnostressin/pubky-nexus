@@ -5,9 +5,10 @@ use crate::routes::v0::version::{versioned_handlers, ApiVersion};
 use crate::routes::Path;
 use crate::routes::Query;
 use crate::{Error, Result};
+use axum::extract::State;
 use axum::Json;
 use nexus_common::models::tag::TagDetails;
-use nexus_common::models::user::{SocialGraphStatus, UserView};
+use nexus_common::models::user::{SocialGraphStatus, UserStore};
 use serde::Deserialize;
 use tracing::debug;
 use utoipa::OpenApi;
@@ -21,6 +22,7 @@ pub struct ProfileQuery {
 /// The one body behind `user_view_handler_v0` and `user_view_handler_v1`: the view in the
 /// version's shape.
 pub async fn user_view<V: ApiVersion>(
+    State(user_store): State<UserStore>,
     Path(user_id): Path<PubkyId>,
     Query(query): Query<ProfileQuery>,
 ) -> Result<Json<V::UserView>> {
@@ -32,14 +34,17 @@ pub async fn user_view<V: ApiVersion>(
     // Validate `depth` at the boundary (same as the tag endpoints) so an invalid
     // depth is a 400, not a silent fall-back to global tags.
     let depth = resolve_tag_wot_depth(query.viewer_id.as_deref(), query.depth)?;
-    match UserView::get_by_id(&user_id, query.viewer_id.as_deref(), depth.map(|d| d.get())).await? {
+    match user_store
+        .view(&user_id, query.viewer_id.as_deref(), depth.map(|d| d.get()))
+        .await?
+    {
         Some(user) => Ok(Json(V::UserView::from(user))),
         None => Err(Error::user_not_found(user_id)),
     }
 }
 
 versioned_handlers! {
-    user_view_handler_v0 / user_view_handler_v1 => user_view(path: Path<PubkyId>, query: Query<ProfileQuery>) -> shapes::UserView;
+    user_view_handler_v0 / user_view_handler_v1 => user_view(user_store: State<UserStore>, path: Path<PubkyId>, query: Query<ProfileQuery>) -> shapes::UserView;
     #[utoipa::path(
         get,
         path = USER_ROUTE,

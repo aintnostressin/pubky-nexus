@@ -2,13 +2,14 @@ use crate::{
     event_processor::users::utils::find_user_details, event_processor::utils::watcher::WatcherTest,
 };
 use anyhow::Result;
-use nexus_common::models::user::{UserSearch, UserView};
+use nexus_common::models::user::UserStore;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::PubkyAppUser;
 
 #[tokio_shared_rt::test(shared)]
 async fn test_delete_user_without_relationships() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let user_store = UserStore::process_wide()?;
 
     // Create a new user without any relationships
     let user_kp = Keypair::random();
@@ -23,12 +24,12 @@ async fn test_delete_user_without_relationships() -> Result<()> {
     let user_id = test.create_user(&user_kp, &user).await?;
 
     // Sanity check: user appears in both search indexes after creation
-    let by_name_before = UserSearch::get_by_name(username, None, None).await?;
+    let by_name_before = user_store.search_by_name(username, None, None).await?;
     assert!(
         by_name_before.is_some_and(|s| s.0.contains(&user_id)),
         "User should be findable by name in search index before deletion"
     );
-    let by_id_before = UserSearch::get_by_id(&user_id, None, None).await?;
+    let by_id_before = user_store.search_by_id(&user_id, None, None).await?;
     assert!(
         by_id_before.is_some_and(|s| !s.0.is_empty()),
         "User should be findable by ID in search index before deletion"
@@ -45,20 +46,20 @@ async fn test_delete_user_without_relationships() -> Result<()> {
     );
 
     // Attempt to get user view; should not exist
-    let user_view = UserView::get_by_id(&user_id, None, None).await.unwrap();
+    let user_view = user_store.view(&user_id, None, None).await.unwrap();
     assert!(
         user_view.is_none(),
         "User view should not be found after deletion"
     );
 
     // Search indexes should be cleared after deletion
-    let by_id_after = UserSearch::get_by_id(&user_id, None, None).await?;
+    let by_id_after = user_store.search_by_id(&user_id, None, None).await?;
     assert!(
         by_id_after.is_none_or(|s| s.0.is_empty()),
         "User should NOT be findable by ID in search index after deletion"
     );
 
-    let by_name_after = UserSearch::get_by_name(username, None, None).await?;
+    let by_name_after = user_store.search_by_name(username, None, None).await?;
     assert!(
         by_name_after.is_none_or(|s| s.0.is_empty()),
         "User should NOT be findable by name in search index after deletion"
