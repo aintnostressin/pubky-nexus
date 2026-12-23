@@ -9,7 +9,9 @@ use nexus_common::models::event::resource_changes::{
 };
 use nexus_common::models::event::{EventLine, EventStore};
 use nexus_common::models::post::{KindFilter, PostKind, PostStore, StreamSource};
-use nexus_common::models::resource::{references, view::ResourceView};
+use nexus_common::models::resource::view::ReferenceCounts;
+use nexus_common::models::resource::{references, ResourceStore};
+use nexus_common::models::tag::TagPage;
 use nexus_common::models::user::UserStore;
 use nexus_common::types::{Pagination, StreamSorting};
 use nexus_common::universal_tag::normalize::{normalize_uri, resource_id};
@@ -58,7 +60,9 @@ async fn replies_embeds_and_collections_share_resources_and_replay_keys() -> Res
     let collection: ResourcePath =
         format!("/pub/social/v1/posts/{collection_id}/{collection_id}.json").parse()?;
     test.put(&key, &collection, &json!({"kind":"collection", "content":json!({"name":"Resources","items":[{"uri":target},{"uri":second_target}]}).to_string()})).await?;
-    let view = ResourceView::get_by_id(&rid, None, None, None, None)
+    let resource_store = ResourceStore::process_wide()?;
+    let view = resource_store
+        .view(&rid, TagPage::default(), None, ReferenceCounts::Read)
         .await?
         .unwrap();
     assert_eq!(
@@ -71,11 +75,15 @@ async fn replies_embeds_and_collections_share_resources_and_replay_keys() -> Res
         (1, 1, 1, 1)
     );
     assert_eq!(
-        references::posts(&rid, ResourceChangeKind::Reply, 0, 10).await?,
+        resource_store
+            .referencing_posts(&rid, ResourceChangeKind::Reply, 0, 10)
+            .await?,
         [(author.clone(), id.clone())]
     );
     assert_eq!(
-        references::posts(&rid, ResourceChangeKind::Embed, 0, 10).await?,
+        resource_store
+            .referencing_posts(&rid, ResourceChangeKind::Embed, 0, 10)
+            .await?,
         [(author.clone(), id.clone())]
     );
     let post_store = PostStore::process_wide()?;
@@ -105,7 +113,8 @@ async fn replies_embeds_and_collections_share_resources_and_replay_keys() -> Res
     );
     // A tag deletion must preserve the node while posts still reference it.
     test.del(&key, &tag_path).await?;
-    assert!(ResourceView::get_by_id(&rid, None, None, None, None)
+    assert!(resource_store
+        .view(&rid, TagPage::default(), None, ReferenceCounts::Read)
         .await?
         .is_some());
     let edit = generate_post_id();
@@ -113,7 +122,8 @@ async fn replies_embeds_and_collections_share_resources_and_replay_keys() -> Res
         format!("/pub/social/v1/posts/{collection_id}/{edit}.json").parse()?;
     test.put(&key, &collection_edit, &json!({"kind":"collection", "content":json!({"name":"Changed","items":[{"uri":second_target}]}).to_string()})).await?;
     assert_eq!(
-        ResourceView::get_by_id(&rid, None, None, None, None)
+        resource_store
+            .view(&rid, TagPage::default(), None, ReferenceCounts::Read)
             .await?
             .unwrap()
             .collections_count,
@@ -159,12 +169,15 @@ async fn replies_embeds_and_collections_share_resources_and_replay_keys() -> Res
             "{case}"
         );
         assert_eq!(
-            references::posts(&rid, ResourceChangeKind::Reply, 0, 10).await?,
+            resource_store
+                .referencing_posts(&rid, ResourceChangeKind::Reply, 0, 10)
+                .await?,
             [(author.clone(), id.clone())],
             "{case}"
         );
         assert!(
-            references::posts(&second_rid, ResourceChangeKind::Reply, 0, 10)
+            resource_store
+                .referencing_posts(&second_rid, ResourceChangeKind::Reply, 0, 10)
                 .await?
                 .is_empty(),
             "{case}"
@@ -228,11 +241,14 @@ async fn replies_embeds_and_collections_share_resources_and_replay_keys() -> Res
             .content,
         "same parent, another spelling"
     );
-    assert!(references::posts(&rid, ResourceChangeKind::Embed, 0, 10)
+    assert!(resource_store
+        .referencing_posts(&rid, ResourceChangeKind::Embed, 0, 10)
         .await?
         .is_empty());
     assert_eq!(
-        references::posts(&second_rid, ResourceChangeKind::Embed, 0, 10).await?,
+        resource_store
+            .referencing_posts(&second_rid, ResourceChangeKind::Embed, 0, 10)
+            .await?,
         [(author.clone(), id.clone())]
     );
     assert!(
@@ -246,15 +262,20 @@ async fn replies_embeds_and_collections_share_resources_and_replay_keys() -> Res
             .is_none()
     );
     test.del(&key, &reply_edit).await?;
-    assert!(ResourceView::get_by_id(&rid, None, None, None, None)
+    assert!(resource_store
+        .view(&rid, TagPage::default(), None, ReferenceCounts::Read)
         .await?
         .is_none());
     test.del(&key, &collection_edit).await?;
-    assert!(
-        ResourceView::get_by_id(&resource_id(&second_target), None, None, None, None)
-            .await?
-            .is_none()
-    );
+    assert!(resource_store
+        .view(
+            &resource_id(&second_target),
+            TagPage::default(),
+            None,
+            ReferenceCounts::Read
+        )
+        .await?
+        .is_none());
     let page = event_store.resource_changes(cursor, 1000).await?.0;
     let own: Vec<_> = page
         .lines
@@ -405,7 +426,9 @@ async fn an_external_reply_parent_is_fixed_once_reconciled() -> Result<()> {
         "a root post"
     );
     assert!(!post_store.is_reply(&author, &root_id).await?);
-    assert!(ResourceView::get_by_id(&rid, None, None, None, None)
+    let resource_store = ResourceStore::process_wide()?;
+    assert!(resource_store
+        .view(&rid, TagPage::default(), None, ReferenceCounts::Read)
         .await?
         .is_none());
     assert_eq!(root_lists_and_replies(&author, &root_id).await?, ROOT);
@@ -447,7 +470,9 @@ async fn an_external_reply_parent_is_fixed_once_reconciled() -> Result<()> {
     )
     .await?;
     assert_eq!(
-        references::posts(&rid, ResourceChangeKind::Reply, 0, 10).await?,
+        resource_store
+            .referencing_posts(&rid, ResourceChangeKind::Reply, 0, 10)
+            .await?,
         [(author.clone(), id.clone())],
         "the replay gains its Resource reply edge"
     );
@@ -481,7 +506,8 @@ async fn an_external_reply_parent_is_fixed_once_reconciled() -> Result<()> {
     test.del(&key, &path).await?;
     test.del(&key, &root).await?;
     test.del(&key, &profile).await?;
-    assert!(ResourceView::get_by_id(&rid, None, None, None, None)
+    assert!(resource_store
+        .view(&rid, TagPage::default(), None, ReferenceCounts::Read)
         .await?
         .is_none());
     Ok(())
@@ -532,8 +558,11 @@ async fn a_new_reply_to_a_url_stays_out_of_the_root_lists_when_its_references_fa
         handler.clone(),
     )
     .await?;
+    let resource_store = ResourceStore::process_wide()?;
     assert_eq!(
-        references::posts(&rid, ResourceChangeKind::Reply, 0, 10).await?,
+        resource_store
+            .referencing_posts(&rid, ResourceChangeKind::Reply, 0, 10)
+            .await?,
         [(author.clone(), id.clone())]
     );
     assert_eq!(root_lists_and_replies(&author, &id).await?, REPLY);
@@ -710,7 +739,8 @@ async fn graph_commit_before_append_replays_put_and_a_delete_retry_replays_del()
     let post = post_store.details(&author, &id).await?.unwrap();
     let event_store = EventStore::process_wide()?;
     let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
-    references::stage(&post, lines).await?; // committed graph and outbox, no append
+    let resource_store = ResourceStore::process_wide()?;
+    resource_store.stage_references(&post, lines).await?; // committed graph and outbox, no append
     assert!(event_store
         .resource_changes(cursor, 1000)
         .await?
@@ -747,7 +777,7 @@ async fn graph_commit_before_append_replays_put_and_a_delete_retry_replays_del()
     // version file it tells of is gone from the homeserver.
     test.del(&key, &version).await?;
     let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
-    references::retract(&author, &id).await?;
+    resource_store.retract_references(&author, &id).await?;
     assert!(post_store.stored_details(&author, &id).await?.is_some());
     // Its retry appends them again and deletes the post; a replay finds nothing to retract
     retrieve_and_handle_event_line(
@@ -774,15 +804,15 @@ async fn graph_commit_before_append_replays_put_and_a_delete_retry_replays_del()
     );
     assert!(deletes.iter().all(|line| line.object_path == post_path));
     for target in [&target, &embedded] {
-        assert!(ResourceView::get_by_id(
-            &resource_id(&normalize_uri(target).map_err(anyhow::Error::msg)?.0),
-            None,
-            None,
-            None,
-            None
-        )
-        .await?
-        .is_none());
+        assert!(resource_store
+            .view(
+                &resource_id(&normalize_uri(target).map_err(anyhow::Error::msg)?.0),
+                TagPage::default(),
+                None,
+                ReferenceCounts::Read
+            )
+            .await?
+            .is_none());
     }
     test.del(&key, &profile).await?;
     Ok(())
@@ -1003,8 +1033,9 @@ async fn put_after_an_interrupted_delete_publishes_its_references_again() -> Res
     .await?;
     let event_store = EventStore::process_wide()?;
     let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
+    let resource_store = ResourceStore::process_wide()?;
     // The DEL's append, without its graph delete
-    references::retract(&author, &id).await?;
+    resource_store.retract_references(&author, &id).await?;
 
     retrieve_and_handle_event_line(
         &format!("PUT pubky://{author}{path}"),
@@ -1023,7 +1054,9 @@ async fn put_after_an_interrupted_delete_publishes_its_references_again() -> Res
         .collect();
     assert_eq!(ops, [ResourceChangeOp::Del, ResourceChangeOp::Put]);
     assert_eq!(
-        references::posts(&rid, ResourceChangeKind::Reply, 0, 10).await?,
+        resource_store
+            .referencing_posts(&rid, ResourceChangeKind::Reply, 0, 10)
+            .await?,
         [(author.clone(), id.clone())]
     );
     test.del(&key, &path).await?;
@@ -1096,7 +1129,8 @@ async fn concurrent_delete_is_not_overtaken_by_an_outbox_append() -> Result<()> 
     .collect::<Result<Vec<_>, _>>()?;
     let post_store = PostStore::process_wide()?;
     let post = post_store.details(&author, &id).await?.unwrap();
-    references::stage(&post, lines).await?;
+    let resource_store = ResourceStore::process_wide()?;
+    resource_store.stage_references(&post, lines).await?;
     let event_store = EventStore::process_wide()?;
     let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
 
@@ -1155,7 +1189,8 @@ async fn concurrent_delete_is_not_overtaken_by_an_outbox_append() -> Result<()> 
         );
     }
     for rid in [&rid, &new_rid, &lost_rid] {
-        assert!(ResourceView::get_by_id(rid, None, None, None, None)
+        assert!(resource_store
+            .view(rid, TagPage::default(), None, ReferenceCounts::Read)
             .await?
             .is_none());
     }
@@ -1240,11 +1275,11 @@ async fn older_version_does_not_replace_a_newer_versions_references() -> Result<
         Some(new_target.as_str()),
         "the version handled last keeps its references"
     );
-    assert!(
-        references::posts(&resource_id(&old_target), ResourceChangeKind::Embed, 0, 10)
-            .await?
-            .is_empty()
-    );
+    let resource_store = ResourceStore::process_wide()?;
+    assert!(resource_store
+        .referencing_posts(&resource_id(&old_target), ResourceChangeKind::Embed, 0, 10)
+        .await?
+        .is_empty());
     test.del(&key, &newer).await?;
     test.del(&key, &profile).await?;
     Ok(())
@@ -1336,11 +1371,11 @@ async fn newer_version_waits_for_the_post_lock_before_its_post_write() -> Result
         None
     );
     assert!(ranked().await?.is_some(), "the root post stays ranked");
-    assert!(
-        references::posts(&resource_id(&old_target), ResourceChangeKind::Embed, 0, 10)
-            .await?
-            .is_empty()
-    );
+    let resource_store = ResourceStore::process_wide()?;
+    assert!(resource_store
+        .referencing_posts(&resource_id(&old_target), ResourceChangeKind::Embed, 0, 10)
+        .await?
+        .is_empty());
     test.del(&key, &newer).await?;
     test.del(&key, &profile).await?;
     Ok(())
@@ -1404,11 +1439,14 @@ async fn tombstones_keep_external_edges_and_retract_them_once() -> Result<()> {
             .replied,
         Some(normalized.clone())
     );
-    let view = ResourceView::get_by_id(&rid, None, None, None, None)
+    let resource_store = ResourceStore::process_wide()?;
+    let view = resource_store
+        .view(&rid, TagPage::default(), None, ReferenceCounts::Read)
         .await?
         .expect("the tombstone's edge keeps the Resource");
     assert_eq!(view.replies_count, 0);
-    assert!(references::posts(&rid, ResourceChangeKind::Reply, 0, 10)
+    assert!(resource_store
+        .referencing_posts(&rid, ResourceChangeKind::Reply, 0, 10)
         .await?
         .is_empty());
     // Out of the root timelines and in the author's replies, after cache loss too
@@ -1453,7 +1491,8 @@ async fn tombstones_keep_external_edges_and_retract_them_once() -> Result<()> {
         "the hard delete of a tombstone publishes no second del"
     );
     assert!(
-        ResourceView::get_by_id(&rid, None, None, None, None)
+        resource_store
+            .view(&rid, TagPage::default(), None, ReferenceCounts::Read)
             .await?
             .is_none(),
         "the Resource goes with its last edge"
@@ -1784,8 +1823,15 @@ async fn bookmarks_and_private_paths_never_become_resources() -> Result<()> {
     }
     for target in legacy_targets.iter().chain([&bookmark]) {
         let (uri, _) = normalize_uri(target).map_err(anyhow::Error::msg)?;
+        let resource_store = ResourceStore::process_wide()?;
         assert!(
-            ResourceView::get_by_id(&resource_id(&uri), None, None, None, None)
+            resource_store
+                .view(
+                    &resource_id(&uri),
+                    TagPage::default(),
+                    None,
+                    ReferenceCounts::Read
+                )
                 .await?
                 .is_none(),
             "{target} must not be a Resource"
@@ -1821,7 +1867,9 @@ async fn own_ops_since(author: &str, cursor: u64) -> Result<Vec<(ResourceChangeO
 
 /// The reply, embed and collection counts of the Resource `id`.
 async fn reference_counts(id: &str) -> Result<(usize, usize, usize)> {
-    let view = ResourceView::get_by_id(id, None, None, None, None)
+    let resource_store = ResourceStore::process_wide()?;
+    let view = resource_store
+        .view(id, TagPage::default(), None, ReferenceCounts::Read)
         .await?
         .expect("the Resource");
     Ok((
@@ -1891,8 +1939,11 @@ async fn one_authors_delete_or_edit_leaves_another_authors_references() -> Resul
 
     // A deletes its post with B's id
     test.del(&a_key, &path).await?;
+    let resource_store = ResourceStore::process_wide()?;
     assert_eq!(
-        references::posts(&replied_id, ResourceChangeKind::Reply, 0, 10).await?,
+        resource_store
+            .referencing_posts(&replied_id, ResourceChangeKind::Reply, 0, 10)
+            .await?,
         [(b.clone(), id.clone())]
     );
     assert_eq!(reference_counts(&replied_id).await?, (1, 0, 0));
@@ -1909,13 +1960,16 @@ async fn one_authors_delete_or_edit_leaves_another_authors_references() -> Resul
     test.put(&a_key, &edit, &json!({"kind":"note","content":"no embed"}))
         .await?;
     assert_eq!(
-        references::posts(&embedded_id, ResourceChangeKind::Embed, 0, 10).await?,
+        resource_store
+            .referencing_posts(&embedded_id, ResourceChangeKind::Embed, 0, 10)
+            .await?,
         [(b.clone(), id.clone())]
     );
     assert_eq!(reference_counts(&embedded_id).await?, (0, 1, 0));
     // The tagged Resource loses its only post and keeps its tag
     test.del(&a_key, &only_path).await?;
-    let view = ResourceView::get_by_id(&tagged_id, None, None, None, None)
+    let view = resource_store
+        .view(&tagged_id, TagPage::default(), None, ReferenceCounts::Read)
         .await?
         .expect("the tag keeps the Resource");
     assert_eq!(
@@ -1937,7 +1991,8 @@ async fn one_authors_delete_or_edit_leaves_another_authors_references() -> Resul
     test.del(&b_key, &tag_path).await?;
     for rid in [&replied_id, &embedded_id, &tagged_id] {
         assert!(
-            ResourceView::get_by_id(rid, None, None, None, None)
+            resource_store
+                .view(rid, TagPage::default(), None, ReferenceCounts::Read)
                 .await?
                 .is_none(),
             "the Resource goes with its last relationship"
@@ -1995,6 +2050,7 @@ async fn a_tombstone_is_off_every_count_and_a_put_brings_its_references_back() -
 
     test.del(&key, &path).await?;
     test.del(&key, &collection).await?;
+    let resource_store = ResourceStore::process_wide()?;
     for (rid, kind) in [
         (&replied_id, ResourceChangeKind::Reply),
         (&embedded_id, ResourceChangeKind::Embed),
@@ -2002,7 +2058,10 @@ async fn a_tombstone_is_off_every_count_and_a_put_brings_its_references_back() -
     ] {
         assert_eq!(reference_counts(rid).await?, (0, 0, 0), "{kind:?}");
         assert!(
-            references::posts(rid, kind, 0, 10).await?.is_empty(),
+            resource_store
+                .referencing_posts(rid, kind, 0, 10)
+                .await?
+                .is_empty(),
             "{kind:?}"
         );
     }
@@ -2042,7 +2101,8 @@ async fn a_tombstone_is_off_every_count_and_a_put_brings_its_references_back() -
     )
     .await?;
     for rid in [&replied_id, &embedded_id, &collected_id] {
-        assert!(ResourceView::get_by_id(rid, None, None, None, None)
+        assert!(resource_store
+            .view(rid, TagPage::default(), None, ReferenceCounts::Read)
             .await?
             .is_none());
     }
@@ -2383,7 +2443,9 @@ async fn an_unreadable_outbox_blocks_no_put_delete_or_takedown_of_its_post() -> 
             (ResourceChangeOp::Del, rid.clone())
         ]
     );
-    assert!(ResourceView::get_by_id(&rid, None, None, None, None)
+    let resource_store = ResourceStore::process_wide()?;
+    assert!(resource_store
+        .view(&rid, TagPage::default(), None, ReferenceCounts::Read)
         .await?
         .is_none());
 

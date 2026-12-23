@@ -2,8 +2,9 @@ use crate::run_setup;
 use crate::streams_benches::LIMIT_20;
 use criterion::Criterion;
 use nexus_common::db::kv::SortOrder;
-use nexus_common::models::resource::stream::{ResourceSorting, ResourceStream};
+use nexus_common::models::resource::stream::ResourceSorting;
 use nexus_common::models::resource::view::ReferenceCounts;
+use nexus_common::models::resource::ResourceStore;
 use tokio::runtime::Runtime;
 
 // Fixture data (docker/test-graph/mocks/resources.cypher) uses this; a
@@ -26,18 +27,15 @@ fn bench_resource_keys(
 
     let rt = Runtime::new().unwrap();
 
+    let resource_store = ResourceStore::process_wide().unwrap();
     c.bench_function(name, |b| {
         b.to_async(&rt).iter(|| async {
             let tags = tag.map(|t| vec![t.to_string()]);
 
-            let keys = ResourceStream::get_resource_keys(
-                LIMIT_20,
-                SortOrder::Descending,
-                &sorting,
-                tags.as_deref(),
-            )
-            .await
-            .unwrap();
+            let keys = resource_store
+                .keys(LIMIT_20, SortOrder::Descending, &sorting, tags.as_deref())
+                .await
+                .unwrap();
             std::hint::black_box(keys);
         });
     });
@@ -75,13 +73,14 @@ pub fn bench_stream_resources_by_ids(c: &mut Criterion) {
     .take(100)
     .map(|id| (*id).to_owned())
     .collect();
+    let resource_store = ResourceStore::process_wide().unwrap();
     c.bench_function("stream_resources_by_ids_100", |b| {
         b.to_async(&rt).iter(|| async {
-            let stream =
-                ResourceStream::from_listed_resource_ids(None, &ids, ReferenceCounts::Read)
-                    .await
-                    .unwrap()
-                    .expect("seed resource fixtures before benchmarking");
+            let stream = resource_store
+                .by_ids(None, &ids, ReferenceCounts::Read)
+                .await
+                .unwrap()
+                .expect("seed resource fixtures before benchmarking");
             assert_eq!(stream.0.len(), 100);
             std::hint::black_box(stream);
         });

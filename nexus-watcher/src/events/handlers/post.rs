@@ -14,7 +14,7 @@ use nexus_common::models::post::{
     collection_item_keys, PostCounts, PostDetails, PostParent, PostParents, PostRelationships,
     PostStore,
 };
-use nexus_common::models::resource::references;
+use nexus_common::models::resource::{references, ResourceStore};
 use nexus_common::models::user::UserIngestor;
 use pubky_social_specs::PubkyId;
 use std::sync::LazyLock;
@@ -53,7 +53,7 @@ pub async fn lock_post(author_id: &str, post_id: &str) -> MutexGuard<'static, ()
 
 /// Indexes a PUT of `post`, keyed by `key`, under the post lock ([`lock_post`]): the post write
 /// ([`sync_put_details`]), then its external references and their feed lines
-/// ([`references::sync`]), then the cached relationships and lists read back from the graph
+/// ([`ResourceStore::sync_references`]), then the cached relationships and lists read back from the graph
 /// when the references or the lists need it.
 ///
 /// The feed lines of the post's references carry the path of the post's address (`post.uri`)
@@ -110,7 +110,8 @@ async fn sync_put_locked(
         written,
     )
     .await?;
-    let touched = references::sync(&post_details, lines).await?;
+    let resource_store = ResourceStore::process_wide()?;
+    let touched = resource_store.sync_references(&post_details, lines).await?;
     let post_store = PostStore::process_wide()?;
     // What follows reads only facts a retry after a failure past this point finds the same.
     let lists_disagree = post_store
@@ -862,9 +863,12 @@ async fn ingest_collection_item_authors(post: &PostInput, ingestor: &UserIngesto
 #[tracing::instrument(name = "post.del", skip_all, fields(user_id = %key.owner_id, post_id = %key.resource_id))]
 pub async fn del(key: ResourceKey, ingestor: &UserIngestor) -> Result<(), EventProcessorError> {
     let _post_lock = lock_post(key.owner_id.as_ref(), &key.resource_id).await;
+    let resource_store = ResourceStore::process_wide()?;
     // The feed writes before the graph, as for a tag: a retry reads the references again and
     // retracts them again; a tombstone keeps its edges and retracts nothing more.
-    references::retract(&key.owner_id, &key.resource_id).await?;
+    resource_store
+        .retract_references(&key.owner_id, &key.resource_id)
+        .await?;
     debug!("Deleting post");
 
     let post_store = PostStore::process_wide()?;

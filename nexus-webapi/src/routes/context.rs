@@ -1,5 +1,6 @@
 use nexus_common::models::event::EventStore;
 use nexus_common::models::notification::NotificationStore;
+use nexus_common::models::resource::ResourceStore;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -33,6 +34,8 @@ pub trait WebApiContext: Send + Sync {
 
     fn post_stream_store(&self) -> &PostStreamStore;
 
+    fn resource_store(&self) -> &ResourceStore;
+
     fn tag_store(&self) -> &TagStore;
 
     fn user_store(&self) -> &UserStore;
@@ -65,6 +68,7 @@ struct ApiDependencies {
     event_store: EventStore,
     post_store: PostStore,
     post_stream_store: PostStreamStore,
+    resource_store: ResourceStore,
     tag_store: TagStore,
     user_store: UserStore,
     user_stream_store: UserStreamStore,
@@ -98,6 +102,10 @@ impl WebApiContext for ApiDependencies {
 
     fn post_stream_store(&self) -> &PostStreamStore {
         &self.post_stream_store
+    }
+
+    fn resource_store(&self) -> &ResourceStore {
+        &self.resource_store
     }
 
     fn tag_store(&self) -> &TagStore {
@@ -152,6 +160,7 @@ impl AppState {
         let file_store = FileStore::new(graph.clone());
         let notification_store = NotificationStore::new(graph.clone(), cache.clone());
         let event_store = EventStore::new(graph.clone(), cache.clone());
+        let resource_store = ResourceStore::new(graph.clone(), event_store.clone());
         let post_stream_store = PostStreamStore::new(graph.clone(), cache.clone());
         let tag_store = TagStore::new(graph.clone(), cache.clone());
         let user_store = UserStore::new(graph.clone(), cache.clone());
@@ -169,6 +178,7 @@ impl AppState {
             follow_store: FollowStore::new(graph.clone(), cache.clone()),
             notification_store,
             event_store,
+            resource_store,
             post_store: PostStore::new(graph, cache),
             post_stream_store,
             tag_store,
@@ -235,6 +245,12 @@ impl FromRef<AppState> for PostStore {
 impl FromRef<AppState> for PostStreamStore {
     fn from_ref(state: &AppState) -> Self {
         state.post_stream_store().clone()
+    }
+}
+
+impl FromRef<AppState> for ResourceStore {
+    fn from_ref(state: &AppState) -> Self {
+        state.resource_store().clone()
     }
 }
 

@@ -12,11 +12,11 @@ use crate::routes::AppState;
 use crate::routes::Path;
 use crate::routes::Query;
 use crate::{Error, Result};
+use axum::extract::State;
 use axum::{Json, Router};
-use nexus_common::models::resource::tag::TagResource;
 use nexus_common::models::resource::view::ResourceView;
-use nexus_common::models::resource::ResourceDetails;
-use nexus_common::models::tag::TagDetails;
+use nexus_common::models::resource::{ResourceDetails, ResourceStore};
+use nexus_common::models::tag::{TagDetails, TagPage};
 use nexus_common::universal_tag::normalize::{normalize_uri, resource_id};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
@@ -74,28 +74,32 @@ pub struct ResourceByUriQuery {
 /// The one body behind `resource_tags_handler_v0` and `resource_tags_handler_v1`: the envelope
 /// in the version's shape.
 pub async fn resource_tags<V: ApiVersion>(
+    State(resource_store): State<ResourceStore>,
     Path(res_id): Path<ResourceId>,
     Query(query): Query<TagsQuery>,
 ) -> Result<Json<V::ResourceTagsResponse>> {
     debug!("GET {RESOURCE_TAGS_ROUTE} resource_id:{}", res_id);
 
     reject_resource_depth(query.depth)?;
-    let view = ResourceView::get_by_id_with_counts(
-        &res_id,
-        query.skip_tags_as_usize(),
-        query.limit_tags_as_usize(),
-        query.limit_taggers_as_usize(),
-        query.viewer_id.as_deref(),
-        V::REFERENCE_COUNTS,
-    )
-    .await?
-    .ok_or_else(|| Error::resource_not_found(res_id.to_string()))?;
+    let view = resource_store
+        .view(
+            &res_id,
+            TagPage {
+                skip_tags: query.skip_tags_as_usize(),
+                limit_tags: query.limit_tags_as_usize(),
+                limit_taggers: query.limit_taggers_as_usize(),
+            },
+            query.viewer_id.as_deref(),
+            V::REFERENCE_COUNTS,
+        )
+        .await?
+        .ok_or_else(|| Error::resource_not_found(res_id.to_string()))?;
 
     Ok(Json(V::ResourceTagsResponse::from(view)))
 }
 
 versioned_handlers! {
-    resource_tags_handler_v0 / resource_tags_handler_v1 => resource_tags(path: Path<ResourceId>, query: Query<TagsQuery>) -> shapes::ResourceTagsResponse;
+    resource_tags_handler_v0 / resource_tags_handler_v1 => resource_tags(resource_store: State<ResourceStore>, path: Path<ResourceId>, query: Query<TagsQuery>) -> shapes::ResourceTagsResponse;
     #[utoipa::path(
         get,
         path = RESOURCE_TAGS_ROUTE,
@@ -122,6 +126,7 @@ versioned_handlers! {
 /// The one body behind `resource_by_uri_handler_v0` and `resource_by_uri_handler_v1`: the
 /// envelope in the version's shape.
 pub async fn resource_by_uri<V: ApiVersion>(
+    State(resource_store): State<ResourceStore>,
     Query(query): Query<ResourceByUriQuery>,
 ) -> Result<Json<V::ResourceTagsResponse>> {
     if query.uri.len() > MAX_URI_LENGTH {
@@ -136,22 +141,25 @@ pub async fn resource_by_uri<V: ApiVersion>(
     let res_id = resource_id(&normalized);
 
     reject_resource_depth(query.tags_query.depth)?;
-    let view = ResourceView::get_by_id_with_counts(
-        &res_id,
-        query.tags_query.skip_tags_as_usize(),
-        query.tags_query.limit_tags_as_usize(),
-        query.tags_query.limit_taggers_as_usize(),
-        query.tags_query.viewer_id.as_deref(),
-        V::REFERENCE_COUNTS,
-    )
-    .await?
-    .ok_or_else(|| Error::resource_not_found(res_id.clone()))?;
+    let view = resource_store
+        .view(
+            &res_id,
+            TagPage {
+                skip_tags: query.tags_query.skip_tags_as_usize(),
+                limit_tags: query.tags_query.limit_tags_as_usize(),
+                limit_taggers: query.tags_query.limit_taggers_as_usize(),
+            },
+            query.tags_query.viewer_id.as_deref(),
+            V::REFERENCE_COUNTS,
+        )
+        .await?
+        .ok_or_else(|| Error::resource_not_found(res_id.clone()))?;
 
     Ok(Json(V::ResourceTagsResponse::from(view)))
 }
 
 versioned_handlers! {
-    resource_by_uri_handler_v0 / resource_by_uri_handler_v1 => resource_by_uri(query: Query<ResourceByUriQuery>) -> shapes::ResourceTagsResponse;
+    resource_by_uri_handler_v0 / resource_by_uri_handler_v1 => resource_by_uri(resource_store: State<ResourceStore>, query: Query<ResourceByUriQuery>) -> shapes::ResourceTagsResponse;
     #[utoipa::path(
         get,
         path = RESOURCE_BY_URI_ROUTE,
@@ -187,6 +195,7 @@ pub struct ResourceTaggersPath<V: ApiVersion> {
 /// The one body behind `resource_taggers_handler_v0` and `resource_taggers_handler_v1`: the
 /// taggers in the version's shape, of the label as the version folds it.
 pub async fn resource_taggers<V: ApiVersion>(
+    State(resource_store): State<ResourceStore>,
     Path(ResourceTaggersPath { resource_id, label }): Path<ResourceTaggersPath<V>>,
     Query(taggers_query): Query<TaggersQuery>,
 ) -> Result<Json<V::TaggersInfoResponse>> {
@@ -197,18 +206,19 @@ pub async fn resource_taggers<V: ApiVersion>(
     reject_resource_depth(taggers_query.tags_query.depth)?;
     let pagination = taggers_query.pagination.to_pagination(None, None);
 
-    let taggers = TagResource::get_taggers(
-        &resource_id,
-        &label,
-        pagination,
-        taggers_query.tags_query.viewer_id.as_deref(),
-    )
-    .await?;
+    let taggers = resource_store
+        .taggers(
+            &resource_id,
+            &label,
+            pagination,
+            taggers_query.tags_query.viewer_id.as_deref(),
+        )
+        .await?;
     Ok(Json(V::TaggersInfoResponse::from(taggers)))
 }
 
 versioned_handlers! {
-    resource_taggers_handler_v0 / resource_taggers_handler_v1 => resource_taggers(path: Path<shapes::ResourceTaggersPath>, query: Query<TaggersQuery>) -> shapes::TaggersInfoResponse;
+    resource_taggers_handler_v0 / resource_taggers_handler_v1 => resource_taggers(resource_store: State<ResourceStore>, path: Path<shapes::ResourceTaggersPath>, query: Query<TaggersQuery>) -> shapes::TaggersInfoResponse;
     #[utoipa::path(
         get,
         path = RESOURCE_TAGGERS_ROUTE,

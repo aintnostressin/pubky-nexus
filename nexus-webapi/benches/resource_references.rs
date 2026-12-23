@@ -7,7 +7,7 @@ use criterion::{BenchmarkId, Criterion};
 use nexus_common::db::OperationOutcome;
 use nexus_common::models::event::resource_changes::ResourceChangeKind;
 use nexus_common::models::post::{PostCounts, PostDetails, PostKind, PostRelationships, PostStore};
-use nexus_common::models::resource::references;
+use nexus_common::models::resource::{references, ResourceStore};
 use nexus_webapi::models::v1;
 use nexus_webapi::routes::v0::resource;
 use setup::run_setup;
@@ -44,6 +44,7 @@ async fn seed(seed: &seeded::Seed) -> String {
     let at = chrono::Utc::now().timestamp_millis();
     let mut resource = None;
     let post_store = PostStore::process_wide().unwrap();
+    let resource_store = ResourceStore::process_wide().unwrap();
     for n in 0..2 * POSTS {
         let (author, id) = (&seed.users[n % AUTHORS], seed.post_id());
         let (kind, is_reply) = match n % 2 {
@@ -78,7 +79,10 @@ async fn seed(seed: &seeded::Seed) -> String {
             .unwrap();
         let line = references::reference(author, &uri, &target, kind).unwrap();
         resource.get_or_insert_with(|| line.resource_id.clone());
-        references::sync(&post, vec![line]).await.unwrap();
+        resource_store
+            .sync_references(&post, vec![line])
+            .await
+            .unwrap();
         post_store.reindex_relationships(author, &id).await.unwrap();
         post_store.reindex_details(author, &id).await.unwrap();
     }
@@ -92,8 +96,12 @@ fn data() -> &'static str {
 
 /// The handlers' read: the Resource lookup, one page of post keys, then the posts' `/v1` views.
 async fn read(id: &str, kind: ResourceChangeKind, skip: usize, limit: usize) -> Vec<v1::PostView> {
-    assert!(references::exists(id).await.unwrap());
-    let keys = references::posts(id, kind, skip, limit).await.unwrap();
+    let resource_store = ResourceStore::process_wide().unwrap();
+    assert!(resource_store.exists(id).await.unwrap());
+    let keys = resource_store
+        .referencing_posts(id, kind, skip, limit)
+        .await
+        .unwrap();
     resource::references::post_views(&PostStore::process_wide().unwrap(), keys, None, None, None)
         .await
         .unwrap()

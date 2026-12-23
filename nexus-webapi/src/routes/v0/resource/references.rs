@@ -13,7 +13,7 @@ use axum::Json;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use nexus_common::models::event::resource_changes::ResourceChangeKind;
 use nexus_common::models::post::{PostStore, PostView};
-use nexus_common::models::resource::references;
+use nexus_common::models::resource::ResourceStore;
 use serde::Deserialize;
 
 /// The page and the post view options. No `include_attachment_metadata`: `/v1` has no file
@@ -29,20 +29,22 @@ pub struct ReferencesQuery {
 
 async fn read(
     post_store: &PostStore,
+    resource_store: &ResourceStore,
     id: ResourceId,
     query: ReferencesQuery,
     kind: ResourceChangeKind,
 ) -> Result<Json<Vec<v1::PostView>>> {
-    if !references::exists(&id).await? {
+    if !resource_store.exists(&id).await? {
         return Err(Error::resource_not_found(id.to_string()));
     }
-    let keys = references::posts(
-        &id,
-        kind,
-        query.pagination.skip_value(),
-        query.pagination.limit_value(),
-    )
-    .await?;
+    let keys = resource_store
+        .referencing_posts(
+            &id,
+            kind,
+            query.pagination.skip_value(),
+            query.pagination.limit_value(),
+        )
+        .await?;
     let posts = post_views(
         post_store,
         keys,
@@ -94,10 +96,18 @@ pub async fn post_views(
         (status=500, description="Internal server error")))]
 pub async fn replies(
     State(post_store): State<PostStore>,
+    State(resource_store): State<ResourceStore>,
     Path(id): Path<ResourceId>,
     Query(query): Query<ReferencesQuery>,
 ) -> Result<Json<Vec<v1::PostView>>> {
-    read(&post_store, id, query, ResourceChangeKind::Reply).await
+    read(
+        &post_store,
+        &resource_store,
+        id,
+        query,
+        ResourceChangeKind::Reply,
+    )
+    .await
 }
 
 #[utoipa::path(get, path = RESOURCE_EMBEDS_ROUTE, tag = "Resource",
@@ -111,8 +121,16 @@ pub async fn replies(
         (status=500, description="Internal server error")))]
 pub async fn embeds(
     State(post_store): State<PostStore>,
+    State(resource_store): State<ResourceStore>,
     Path(id): Path<ResourceId>,
     Query(query): Query<ReferencesQuery>,
 ) -> Result<Json<Vec<v1::PostView>>> {
-    read(&post_store, id, query, ResourceChangeKind::Embed).await
+    read(
+        &post_store,
+        &resource_store,
+        id,
+        query,
+        ResourceChangeKind::Embed,
+    )
+    .await
 }

@@ -1,7 +1,7 @@
 use criterion::{criterion_group, criterion_main};
 use criterion::{BenchmarkId, Criterion};
-use nexus_common::models::resource::tag::TagResource;
-use nexus_common::models::resource::view::ResourceView;
+use nexus_common::models::resource::view::ReferenceCounts;
+use nexus_common::models::resource::ResourceStore;
 use nexus_common::models::tag::{TagPage, TagStore, Tagged};
 use nexus_common::types::routes::HotTagsInputDTO;
 use nexus_common::types::{Pagination, StreamReach, Timeframe, WotDepth};
@@ -202,12 +202,14 @@ fn bench_get_resource_view(c: &mut Criterion) {
     let resource_id = "450a72e3da164bfc3ac5f4056f9e5c7c";
     let rt = Runtime::new().unwrap();
 
+    let resource_store = ResourceStore::process_wide().unwrap();
     c.bench_with_input(
         BenchmarkId::new("bench_get_resource_view", resource_id),
         &resource_id,
         |b, &id| {
             b.to_async(&rt).iter(|| async {
-                let view = ResourceView::get_by_id(id, None, None, None, None)
+                let view = resource_store
+                    .view(id, TagPage::default(), None, ReferenceCounts::Read)
                     .await
                     .unwrap();
                 std::hint::black_box(view);
@@ -262,12 +264,14 @@ fn bench_get_resource_tag_taggers(c: &mut Criterion) {
     let resource_id = "450a72e3da164bfc3ac5f4056f9e5c7c";
     let rt = Runtime::new().unwrap();
 
+    let resource_store = ResourceStore::process_wide().unwrap();
     c.bench_with_input(
         BenchmarkId::new("bench_get_resource_tag_taggers", resource_id),
         &resource_id,
         |b, &id| {
             b.to_async(&rt).iter(|| async {
-                let taggers = TagResource::get_taggers(id, "bitcoin", Pagination::default(), None)
+                let taggers = resource_store
+                    .taggers(id, "bitcoin", Pagination::default(), None)
                     .await
                     .unwrap();
                 std::hint::black_box(taggers);

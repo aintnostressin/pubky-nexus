@@ -6,7 +6,7 @@ use nexus_common::types::DynError;
 /// Run after upgrading all writers to append resource changes. The seed retains
 /// their concurrent appends and publishes a new epoch atomically. Older writers
 /// do not append, so upgrade them before running this migration. It never replaces a feed
-/// that holds lines with an empty one (see `ResourceChange::reseed`).
+/// that holds lines with an empty one (see `EventStore::reseed_resource_changes`).
 pub struct ResourceChangesSeed1792071211;
 
 #[async_trait]

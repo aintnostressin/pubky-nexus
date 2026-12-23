@@ -2,8 +2,8 @@ use neo4rs::Row;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use super::ResourceDetails;
-use crate::db::{fetch_row_from_graph, queries};
+use super::{ResourceDetails, ResourceStore};
+use crate::db::queries;
 use crate::models::error::ModelResult;
 use crate::models::tag::store::tag_details_from_row;
 use crate::models::tag::{TagDetails, TagPage};
@@ -37,56 +37,6 @@ pub enum ReferenceCounts {
 }
 
 impl ResourceView {
-    /// A resource's details, a page of its tags and the reference counts, in one graph read.
-    /// The tags are paged by [`TagPage`], as for user and post tags. Returns `None` only when
-    /// the resource does not exist.
-    pub async fn get_by_id(
-        resource_id: &str,
-        skip_tags: Option<usize>,
-        limit_tags: Option<usize>,
-        limit_taggers: Option<usize>,
-        viewer_id: Option<&str>,
-    ) -> ModelResult<Option<Self>> {
-        Self::get_by_id_with_counts(
-            resource_id,
-            skip_tags,
-            limit_tags,
-            limit_taggers,
-            viewer_id,
-            ReferenceCounts::Read,
-        )
-        .await
-    }
-
-    /// [`Self::get_by_id`], with the reference counts read only as `counts` asks.
-    pub async fn get_by_id_with_counts(
-        resource_id: &str,
-        skip_tags: Option<usize>,
-        limit_tags: Option<usize>,
-        limit_taggers: Option<usize>,
-        viewer_id: Option<&str>,
-        counts: ReferenceCounts,
-    ) -> ModelResult<Option<Self>> {
-        let (skip_tags, limit_tags, limit_taggers) = TagPage {
-            skip_tags,
-            limit_tags,
-            limit_taggers,
-        }
-        .bounds();
-        let query = queries::get::resource_view(
-            resource_id,
-            viewer_id,
-            skip_tags,
-            limit_tags,
-            limit_taggers,
-            counts == ReferenceCounts::Read,
-        );
-        match fetch_row_from_graph(query).await? {
-            Some(row) => Self::from_row(&row),
-            None => Ok(None),
-        }
-    }
-
     /// A `resource_view` row as a view: `None` when `details` is null, the
     /// resource being missing. `taggers_count` sums the listed labels' tagger
     /// counts.
@@ -104,6 +54,33 @@ impl ResourceView {
             embeds_count: row.get::<i64>("embeds_count").unwrap_or(0) as usize,
             collections_count: row.get::<i64>("collections_count").unwrap_or(0) as usize,
         }))
+    }
+}
+
+impl ResourceStore {
+    /// A resource's details, a page of its tags and the reference counts `counts` asks for, in
+    /// one graph read. The tags are paged as user and post tags are. Returns `None` only when
+    /// the resource does not exist.
+    pub async fn view(
+        &self,
+        resource_id: &str,
+        page: TagPage,
+        viewer_id: Option<&str>,
+        counts: ReferenceCounts,
+    ) -> ModelResult<Option<ResourceView>> {
+        let (skip_tags, limit_tags, limit_taggers) = page.bounds();
+        let query = queries::get::resource_view(
+            resource_id,
+            viewer_id,
+            skip_tags,
+            limit_tags,
+            limit_taggers,
+            counts == ReferenceCounts::Read,
+        );
+        match self.graph.fetch_row(query).await? {
+            Some(row) => ResourceView::from_row(&row),
+            None => Ok(None),
+        }
     }
 }
 

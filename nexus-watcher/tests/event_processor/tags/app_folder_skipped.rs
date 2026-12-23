@@ -6,7 +6,7 @@ use crate::event_processor::posts::utils::resource_key;
 use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::models::resource::tag::TagResource;
+use nexus_common::models::resource::ResourceStore;
 use nexus_watcher::events::handlers;
 use pubky::{Keypair, ResourcePath};
 use pubky_social_specs::legacy_v0::traits::HashId;
@@ -104,17 +104,19 @@ async fn test_legacy_app_folder_tag_survives_its_del() -> Result<()> {
 
     // The file is on the homeserver; its edge is written as the app-folder flow once wrote it
     test.put(&user_kp, &app_folder_path, &tag).await?;
-    TagResource::put_to_graph_resource(
-        &user_id,
-        &resource_id,
-        &target_uri,
-        "https",
-        &tag_id,
-        &format!("pubky://{user_id}/pub/mapky/tags/{tag_id}"),
-        label,
-        Utc::now().timestamp_millis(),
-    )
-    .await?;
+    let resource_store = ResourceStore::process_wide()?;
+    resource_store
+        .put_tag_to_graph(
+            &user_id,
+            &resource_id,
+            &target_uri,
+            "https",
+            &tag_id,
+            &format!("pubky://{user_id}/pub/mapky/tags/{tag_id}"),
+            label,
+            Utc::now().timestamp_millis(),
+        )
+        .await?;
 
     test.del(&user_kp, &app_folder_path).await?;
     let survived = find_resource_tag(&resource_id, label).await?;

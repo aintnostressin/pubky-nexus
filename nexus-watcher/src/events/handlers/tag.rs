@@ -6,7 +6,8 @@ use nexus_common::models::event::resource_changes::{ResourceChange, ResourceChan
 use nexus_common::models::event::EventStore;
 use nexus_common::models::notification::NotificationStore;
 use nexus_common::models::post::{PostStore, PostStreamStore};
-use nexus_common::models::resource::tag::{TagResource, RESOURCE_TAG_TARGET_MAX_LENGTH};
+use nexus_common::models::resource::tag::RESOURCE_TAG_TARGET_MAX_LENGTH;
+use nexus_common::models::resource::ResourceStore;
 use nexus_common::models::tag::{TagStore, Tagged};
 use nexus_common::models::user::{UserIngestor, UserStore};
 use nexus_common::types::Pagination;
@@ -145,17 +146,19 @@ async fn put_sync_resource(
     tag_label: &str,
     indexed_at: i64,
 ) -> Result<(), EventProcessorError> {
-    let (outcome, edge_indexed_at) = TagResource::put_to_graph_resource(
-        &tagger_id,
-        resource_id,
-        uri,
-        scheme,
-        tag_id,
-        tag_uri,
-        tag_label,
-        indexed_at,
-    )
-    .await?;
+    let resource_store = ResourceStore::process_wide()?;
+    let (outcome, edge_indexed_at) = resource_store
+        .put_tag_to_graph(
+            &tagger_id,
+            resource_id,
+            uri,
+            scheme,
+            tag_id,
+            tag_uri,
+            tag_label,
+            indexed_at,
+        )
+        .await?;
     let event_store = EventStore::process_wide()?;
     if let Some(at) = edge_indexed_at {
         // Created or Updated: a retry still publishes, so a graph commit followed by a Redis

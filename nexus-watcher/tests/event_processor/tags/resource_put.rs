@@ -5,9 +5,10 @@ use crate::event_processor::posts::utils::resource_key;
 use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::models::resource::view::ResourceView;
+use nexus_common::models::resource::view::ReferenceCounts;
+use nexus_common::models::resource::ResourceStore;
 use nexus_common::models::tag::search::PrefixFold;
-use nexus_common::models::tag::TagStore;
+use nexus_common::models::tag::{TagPage, TagStore};
 use nexus_common::models::user::UserIngestor;
 use nexus_common::types::Pagination;
 use nexus_watcher::events::inputs::{ReferenceTarget, TagInput};
@@ -73,8 +74,15 @@ async fn test_homeserver_put_resource_tag_external_uri() -> Result<()> {
     // LAYER 2: Verify the tag list and the tag search index
     // =============================================
 
+    let resource_store = ResourceStore::process_wide()?;
     // The tag list is read from the graph
-    let tag_details = ResourceView::get_by_id(&resource_id, None, None, None, None)
+    let tag_details = resource_store
+        .view(
+            &resource_id,
+            TagPage::default(),
+            None,
+            ReferenceCounts::Read,
+        )
         .await?
         .expect("Resource should have a tag list")
         .tags;

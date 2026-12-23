@@ -21,7 +21,8 @@ use anyhow::Result;
 use chrono::Utc;
 use nexus_common::db::graph::Query;
 use nexus_common::db::{exec_single_row, fetch_all_rows_from_graph};
-use nexus_common::models::resource::view::ResourceView;
+use nexus_common::models::resource::view::ReferenceCounts;
+use nexus_common::models::resource::ResourceStore;
 use nexus_common::models::tag::{TagDetails, TagPage, TagStore, Tagged};
 use nexus_watcher::events::v0_to_v1;
 use pubky::Keypair;
@@ -104,8 +105,15 @@ async fn served_resource_tag_uri(
     viewer_id: &str,
     label: &str,
 ) -> Result<Option<Option<String>>> {
-    let Some(view) =
-        ResourceView::get_by_id(resource_id, None, None, None, Some(viewer_id)).await?
+    let resource_store = ResourceStore::process_wide()?;
+    let Some(view) = resource_store
+        .view(
+            resource_id,
+            TagPage::default(),
+            Some(viewer_id),
+            ReferenceCounts::Read,
+        )
+        .await?
     else {
         return Ok(None);
     };

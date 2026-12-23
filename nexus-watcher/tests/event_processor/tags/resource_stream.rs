@@ -10,7 +10,8 @@ use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
 use nexus_common::db::kv::SortOrder;
-use nexus_common::models::resource::stream::{ResourceKeyStream, ResourceSorting, ResourceStream};
+use nexus_common::models::resource::stream::{ResourceKeyStream, ResourceSorting};
+use nexus_common::models::resource::ResourceStore;
 use nexus_common::types::Pagination;
 use pubky::Keypair;
 use pubky::ResourcePath;
@@ -21,13 +22,15 @@ use std::time::Duration;
 const TAG_GAP: Duration = Duration::from_millis(10);
 
 async fn labels_timeline(labels: &[String], pagination: Pagination) -> Result<ResourceKeyStream> {
-    Ok(ResourceStream::get_resource_keys(
-        pagination,
-        SortOrder::Descending,
-        &ResourceSorting::Timeline,
-        Some(labels),
-    )
-    .await?)
+    let resource_store = ResourceStore::process_wide()?;
+    Ok(resource_store
+        .keys(
+            pagination,
+            SortOrder::Descending,
+            &ResourceSorting::Timeline,
+            Some(labels),
+        )
+        .await?)
 }
 
 fn page(limit: usize) -> Pagination {

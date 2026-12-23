@@ -76,9 +76,9 @@ pub async fn remove_from_sorted_set(key_parts: &[&str], member: &str) -> RedisRe
 /// [`pause_references`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReferencePause {
-    /// The start of `references::stage`, right after the post write it reconciles.
+    /// The start of `ResourceStore::stage_references`, right after the post write it reconciles.
     Stage,
-    /// In `references::flush`, after it read the outbox and before it appends it.
+    /// In `ResourceStore::flush_references`, after it read the outbox and before it appends it.
     Flush,
 }
 

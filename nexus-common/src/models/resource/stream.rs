@@ -10,6 +10,8 @@ use tokio::time::{timeout, Duration};
 use utoipa::ToSchema;
 
 use super::view::{ReferenceCounts, ResourceView};
+use super::ResourceStore;
+use crate::models::tag::TagPage;
 
 #[derive(Debug, Serialize, Deserialize, Default, Clone, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -53,7 +55,7 @@ impl ResourceKeyStream {
 #[derive(Serialize, Deserialize, ToSchema, Debug, Default)]
 pub struct ResourceStream(pub Vec<ResourceView>);
 
-impl ResourceStream {
+impl ResourceStore {
     /// Get a page of resource IDs for the given label filter and sorting.
     ///
     /// # Errors
@@ -61,7 +63,8 @@ impl ResourceStream {
     /// `GraphError::QueryTimeout` when the query exceeds its budget.
     ///
     /// [`ModelError::GraphOperationFailed`]: crate::models::error::ModelError::GraphOperationFailed
-    pub async fn get_resource_keys(
+    pub async fn keys(
+        &self,
         pagination: Pagination,
         order: SortOrder,
         sorting: &ResourceSorting,
@@ -69,14 +72,12 @@ impl ResourceStream {
     ) -> ModelResult<ResourceKeyStream> {
         let query = queries::get::resource_stream(tags, sorting, &order, &pagination);
 
-        let graph = crate::db::get_neo4j_graph()?;
-
         // The 10-second budget covers execution AND row streaming: execute()
         // only submits the query and the heavy work (ORDER BY materializes at
         // the first pull) happens while streaming, so a timeout on execute
         // alone lets a slow query run until the HTTP layer's 408.
         let entries = timeout(Duration::from_secs(10), async {
-            let mut result = graph.execute(query).await?;
+            let mut result = self.graph.execute(query).await?;
 
             let mut entries = Vec::new();
             while let Some(row) = result.try_next().await? {
@@ -92,18 +93,15 @@ impl ResourceStream {
         Ok(ResourceKeyStream::from_scored_entries(entries))
     }
 
-    // -----------------------------------------------------------------------
-    // Full ResourceView loading from IDs
-    // -----------------------------------------------------------------------
-
     /// Loads full ResourceView objects from a list of resource IDs, one graph
     /// read per resource, with the reference counts read as `counts` asks.
     // TODO Batch the page into one query
-    pub async fn from_listed_resource_ids(
+    pub async fn by_ids(
+        &self,
         viewer_id: Option<&str>,
         resource_ids: &[String],
         counts: ReferenceCounts,
-    ) -> ModelResult<Option<Self>> {
+    ) -> ModelResult<Option<ResourceStream>> {
         if resource_ids.is_empty() {
             return Ok(None);
         }
@@ -115,11 +113,13 @@ impl ResourceStream {
             stream::iter(resource_ids.iter().cloned().map(|resource_id| {
                 let viewer_id = viewer_id.clone();
                 async move {
-                    ResourceView::get_by_id_with_counts(
+                    self.view(
                         &resource_id,
-                        None,
-                        Some(5),
-                        Some(3),
+                        TagPage {
+                            skip_tags: None,
+                            limit_tags: Some(5),
+                            limit_taggers: Some(3),
+                        },
                         viewer_id.as_deref(),
                         counts,
                     )

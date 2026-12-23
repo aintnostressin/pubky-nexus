@@ -322,3 +322,37 @@ async fn event_feeds_need_no_process_wide_connection() -> Result<()> {
     }
     Ok(())
 }
+
+// From docker/test-graph/mocks/resources.cypher
+const RESOURCE: &str = "450a72e3da164bfc3ac5f4056f9e5c7c";
+
+#[tokio::test]
+async fn resources_need_no_process_wide_connection() -> Result<()> {
+    let files_dir = TempDir::new()?;
+    let app = app(&files_dir).await?;
+    for path in [
+        format!("/v1/resource/{RESOURCE}/tags"),
+        format!("/v1/resource/{RESOURCE}/tags/bitcoin/taggers"),
+        format!("/v1/resource/{RESOURCE}/replies"),
+        format!("/v1/resource/{RESOURCE}/embeds"),
+        "/v1/stream/resources".to_string(),
+        "/v1/stream/resources/ids?tags=bitcoin".to_string(),
+    ] {
+        let request = Request::get(&path).body(Body::empty())?;
+
+        let (status, body) = json_response(app.clone(), request).await?;
+
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    }
+    let request = Request::post("/v1/stream/resources/by_ids")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "resource_ids": [RESOURCE] }).to_string(),
+        ))?;
+
+    let (status, body) = json_response(app, request).await?;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body[0]["details"]["id"], RESOURCE);
+    Ok(())
+}

@@ -1,4 +1,5 @@
-use crate::db::{fetch_row_from_graph, queries, GraphResult, OperationOutcome};
+use super::ResourceStore;
+use crate::db::{queries, OperationOutcome};
 use crate::models::error::ModelResult;
 use crate::models::tag::store::taggers_page;
 use crate::models::tag::TaggersTuple;
@@ -13,14 +14,13 @@ pub const RESOURCE_TAG_TARGET_MAX_LENGTH: usize =
 /// Tags on Resource nodes. They live in the graph only: unlike user and post
 /// tags, they keep no Redis index to serve stale or rebuild, besides the global
 /// tag search. A resource's tag list is read with its details, through
-/// `ResourceView::get_by_id`.
-pub struct TagResource;
-
-impl TagResource {
+/// [`ResourceStore::view`].
+impl ResourceStore {
     /// Taggers of `label` on a resource, read from the graph on every call: sorted
     /// by user id and paged by `taggers_page` as for user and post taggers, with
     /// the viewer's tag address on the label. A missing resource has no taggers.
-    pub async fn get_taggers(
+    pub async fn taggers(
+        &self,
         resource_id: &str,
         label: &str,
         pagination: Pagination,
@@ -29,7 +29,7 @@ impl TagResource {
         let (skip, limit) = taggers_page(&pagination);
         let query =
             queries::get::resource_label_taggers(resource_id, label, viewer_id, skip, limit);
-        match fetch_row_from_graph(query).await? {
+        match self.graph.fetch_row(query).await? {
             Some(row) => Ok((row.get("taggers")?, row.get("tag_uri")?)),
             None => Ok((Vec::new(), None)),
         }
@@ -41,7 +41,8 @@ impl TagResource {
     /// missing, the edge's `indexed_at`: the time of the put that created it, which a replay or an
     /// equivalent file keeps.
     #[allow(clippy::too_many_arguments)]
-    pub async fn put_to_graph_resource(
+    pub async fn put_tag_to_graph(
+        &self,
         tagger_id: &str,
         resource_id: &str,
         uri: &str,
@@ -50,7 +51,7 @@ impl TagResource {
         tag_uri: &str,
         label: &str,
         indexed_at: i64,
-    ) -> GraphResult<(OperationOutcome, Option<i64>)> {
+    ) -> ModelResult<(OperationOutcome, Option<i64>)> {
         let query = queries::put::create_resource_tag(
             tagger_id,
             resource_id,
@@ -61,7 +62,7 @@ impl TagResource {
             label,
             indexed_at,
         );
-        let Some(row) = fetch_row_from_graph(query).await? else {
+        let Some(row) = self.graph.fetch_row(query).await? else {
             return Ok((OperationOutcome::MissingDependency, None));
         };
         let outcome = match row.get("flag")? {

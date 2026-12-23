@@ -4,7 +4,7 @@ use axum::http::StatusCode;
 use nexus_common::db::{get_neo4j_graph, graph::Query};
 use nexus_common::models::event::resource_changes::ResourceChangeKind;
 use nexus_common::models::post::{PostDetails, PostStore};
-use nexus_common::models::resource::references;
+use nexus_common::models::resource::{references, ResourceStore};
 use nexus_common::universal_tag::normalize::resource_id;
 use serde_json::{json, Value};
 
@@ -37,6 +37,7 @@ async fn resource_reference_routes_order_ties_by_author_then_post() -> Result<()
         (second, post_id(3), 3000),
     ];
     let post_store = PostStore::process_wide()?;
+    let resource_store = ResourceStore::process_wide()?;
     for (author, id, indexed_at) in &written {
         let uri = format!("pubky://{author}/pub/social/v1/posts/{id}");
         let post = PostDetails {
@@ -51,16 +52,17 @@ async fn resource_reference_routes_order_ties_by_author_then_post() -> Result<()
             deleted: false,
         };
         post_store.put_to_graph(&post, None, None).await?;
-        references::sync(
-            &post,
-            vec![references::reference(
-                author,
-                &uri,
-                &target,
-                ResourceChangeKind::Reply,
-            )?],
-        )
-        .await?;
+        resource_store
+            .sync_references(
+                &post,
+                vec![references::reference(
+                    author,
+                    &uri,
+                    &target,
+                    ResourceChangeKind::Reply,
+                )?],
+            )
+            .await?;
     }
     let listed = [
         (second.clone(), post_id(3)),
@@ -94,7 +96,7 @@ async fn resource_reference_routes_order_ties_by_author_then_post() -> Result<()
     );
 
     for (author, id, _) in &written {
-        references::retract(author, id).await?;
+        resource_store.retract_references(author, id).await?;
     }
     for author in &authors {
         graph.run(Query::new("reference_ties_cleanup", "MATCH (u:User {id:$author}) OPTIONAL MATCH (u)-[:AUTHORED]->(p:Post) DETACH DELETE p, u").param("author", author.clone())).await?;
@@ -126,6 +128,7 @@ async fn resource_reference_routes_counts_pagination_and_validation() -> Result<
         .await?;
     let mut ids = vec![];
     let post_store = PostStore::process_wide()?;
+    let resource_store = ResourceStore::process_wide()?;
     for (offset, kind) in [
         ResourceChangeKind::Reply,
         ResourceChangeKind::Reply,
@@ -151,11 +154,12 @@ async fn resource_reference_routes_counts_pagination_and_validation() -> Result<
             deleted: false,
         };
         post_store.put_to_graph(&post, None, None).await?;
-        references::sync(
-            &post,
-            vec![references::reference(&author, &uri, &target, kind)?],
-        )
-        .await?;
+        resource_store
+            .sync_references(
+                &post,
+                vec![references::reference(&author, &uri, &target, kind)?],
+            )
+            .await?;
         ids.push(id);
     }
     let view = get_request(&format!("/v1/resource/{rid}/tags")).await?;
@@ -309,7 +313,7 @@ async fn resource_reference_routes_counts_pagination_and_validation() -> Result<
     let remaining = get_request(&format!("/v1/resource/{rid}/replies")).await?;
     assert_eq!(remaining.as_array().unwrap().len(), 1);
     for id in &ids {
-        references::retract(&author, id).await?;
+        resource_store.retract_references(&author, id).await?;
     }
     graph.run(Query::new("reference_api_cleanup", "MATCH (u:User {id:$author}) OPTIONAL MATCH (u)-[:AUTHORED]->(p:Post) DETACH DELETE p, u").param("author", author)).await?;
     graph
@@ -364,16 +368,18 @@ async fn v0_serves_an_untagged_referenced_resource_and_a_url_reply_as_a_reply() 
     for post in &posts {
         post_store.put_to_graph(post, None, None).await?;
     }
-    references::sync(
-        reply,
-        vec![references::reference(
-            &author,
-            &reply.uri,
-            &target,
-            ResourceChangeKind::Reply,
-        )?],
-    )
-    .await?;
+    let resource_store = ResourceStore::process_wide()?;
+    resource_store
+        .sync_references(
+            reply,
+            vec![references::reference(
+                &author,
+                &reply.uri,
+                &target,
+                ResourceChangeKind::Reply,
+            )?],
+        )
+        .await?;
     // As the watcher indexes a new post: the graph says which one is a reply.
     for post in &posts {
         post_store
@@ -415,7 +421,9 @@ async fn v0_serves_an_untagged_referenced_resource_and_a_url_reply_as_a_reply() 
     assert_eq!(keys(&replies), std::slice::from_ref(&reply.id), "{replies}");
     assert_eq!(replies[0]["relationships"]["replied"], Value::Null);
 
-    references::retract(&author, &reply.id).await?;
+    resource_store
+        .retract_references(&author, &reply.id)
+        .await?;
     for post in &posts {
         post_store
             .del_details_from_index(&author, &post.id, None)

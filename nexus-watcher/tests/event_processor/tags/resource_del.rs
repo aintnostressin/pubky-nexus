@@ -7,8 +7,9 @@ use anyhow::Result;
 use chrono::Utc;
 use nexus_common::db::graph::Query;
 use nexus_common::db::{exec_single_row, OperationOutcome};
-use nexus_common::models::resource::tag::TagResource;
-use nexus_common::models::resource::view::ResourceView;
+use nexus_common::models::resource::view::ReferenceCounts;
+use nexus_common::models::resource::ResourceStore;
+use nexus_common::models::tag::TagPage;
 use nexus_common::models::user::UserIngestor;
 use nexus_common::types::Pagination;
 use nexus_watcher::events::inputs::TagInput;
@@ -67,8 +68,16 @@ async fn test_homeserver_del_resource_tag() -> Result<()> {
         "Resource node should be deleted when no tags remain"
     );
 
+    let resource_store = ResourceStore::process_wide()?;
     // Verify the tag list is gone with the Resource node
-    let view = ResourceView::get_by_id(&resource_id, None, None, None, None).await?;
+    let view = resource_store
+        .view(
+            &resource_id,
+            TagPage::default(),
+            None,
+            ReferenceCounts::Read,
+        )
+        .await?;
     assert!(view.is_none(), "Deleted Resource should have no tag list");
 
     // Cleanup user
@@ -170,18 +179,26 @@ async fn test_resource_tag_from_two_folders_is_one_edge() -> Result<()> {
     let key = resource_key(&user_id, &tag_id)?;
     let ingestor = UserIngestor::new([], test.event_processor_runner.client.clone());
 
+    let resource_store = ResourceStore::process_wide()?;
     // Each file is deleted first once
     for v1_first in [false, true] {
         test.put(&user_kp, &pubky_app_path, &tag).await?;
-        let (taggers, _) =
-            TagResource::get_taggers(&resource_id, label, Pagination::default(), None).await?;
+        let (taggers, _) = resource_store
+            .taggers(&resource_id, label, Pagination::default(), None)
+            .await?;
         assert_eq!(taggers, [user_id.as_str()]);
 
         // The second file names the same tag: still one edge and one tagger
         let input = TagInput::from_v1(v1_tag.clone(), v1_tag_uri.clone());
         put_tag(input, key.clone(), &ingestor).await?;
         assert_eq!(count_resource_tags(&resource_id).await?, 1, "one edge");
-        let tags = ResourceView::get_by_id(&resource_id, None, None, None, None)
+        let tags = resource_store
+            .view(
+                &resource_id,
+                TagPage::default(),
+                None,
+                ReferenceCounts::Read,
+            )
             .await?
             .expect("Resource should have a tag list")
             .tags;
@@ -263,18 +280,20 @@ async fn test_old_resource_tag_edge_with_app_is_reused_and_deleted() -> Result<(
     assert_eq!(old.app.as_deref(), Some("eventky"));
     assert_eq!(count_resource_tags(OLD_EDGE_RESOURCE_ID).await?, 1);
 
+    let resource_store = ResourceStore::process_wide()?;
     // Replay: the MERGE on the label matches the old edge
-    let (outcome, _) = TagResource::put_to_graph_resource(
-        OLD_EDGE_TAGGER,
-        OLD_EDGE_RESOURCE_ID,
-        OLD_EDGE_RESOURCE_URI,
-        "pubky",
-        OLD_EDGE_TAG_ID,
-        OLD_EDGE_TAG_URI,
-        OLD_EDGE_LABEL,
-        Utc::now().timestamp_millis(),
-    )
-    .await?;
+    let (outcome, _) = resource_store
+        .put_tag_to_graph(
+            OLD_EDGE_TAGGER,
+            OLD_EDGE_RESOURCE_ID,
+            OLD_EDGE_RESOURCE_URI,
+            "pubky",
+            OLD_EDGE_TAG_ID,
+            OLD_EDGE_TAG_URI,
+            OLD_EDGE_LABEL,
+            Utc::now().timestamp_millis(),
+        )
+        .await?;
     assert!(
         matches!(outcome, OperationOutcome::Updated),
         "a replay finds the old edge, got {outcome:?}"

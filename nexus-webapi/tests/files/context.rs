@@ -2,6 +2,7 @@
 
 use nexus_common::models::event::EventStore;
 use nexus_common::models::notification::NotificationStore;
+use nexus_common::models::resource::ResourceStore;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -47,6 +48,9 @@ impl WebApiContext for OnlyFiles {
         unimplemented!()
     }
     fn post_stream_store(&self) -> &PostStreamStore {
+        unimplemented!()
+    }
+    fn resource_store(&self) -> &ResourceStore {
         unimplemented!()
     }
     fn tag_store(&self) -> &TagStore {

@@ -29,7 +29,7 @@ const MAX_TAG_PAGE: usize = 100;
 pub type TaggersTuple = (Taggers, Option<String>);
 
 /// What a tag is on. A tag on a resource is not here: it keeps no index, see
-/// [`TagResource`](crate::models::resource::tag::TagResource).
+/// [`ResourceStore`](crate::models::resource::ResourceStore).
 #[derive(Clone, Copy, Debug)]
 pub enum Tagged<'a> {
     User(&'a str),

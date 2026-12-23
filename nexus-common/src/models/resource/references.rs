@@ -1,13 +1,12 @@
 //! References from social posts to universal Resources. Content stays on the Post.
 
+use super::ResourceStore;
 use crate::db::graph::queries::{self, put::ResourceReferenceWrite};
 use crate::db::graph::GraphError;
-use crate::db::{fetch_row_from_graph, get_neo4j_graph};
 use crate::models::error::{ModelError, ModelResult};
 use crate::models::event::resource_changes::{
     ResourceChange, ResourceChangeKind, ResourceChangeOp,
 };
-use crate::models::event::EventStore;
 use crate::models::post::PostDetails;
 use crate::universal_tag::normalize::{normalize_uri, resource_id};
 use futures::TryStreamExt;
@@ -49,26 +48,12 @@ struct State {
     /// The post is a tombstone: it keeps its Resource edges, whose dels were published when it
     /// became one.
     deleted: bool,
-    /// [`retract`] published the dels of the post's edges, and no [`stage`] has published them
-    /// again since: the next one puts every edge, changed or not.
+    /// [`ResourceStore::retract_references`] published the dels of the post's edges, and no
+    /// [`ResourceStore::stage_references`] has published them again since: the next one puts
+    /// every edge, changed or not.
     retracted: bool,
     outbox: Option<String>,
     lines: Vec<ResourceChange>,
-}
-
-async fn state(author: &str, id: &str) -> ModelResult<State> {
-    let row = fetch_row_from_graph(queries::get::resource_references_state(author, id)).await?;
-    match row {
-        Some(row) => Ok(State {
-            revision: row.get("revision")?,
-            reconciled: row.get("reconciled")?,
-            deleted: row.get("deleted")?,
-            retracted: row.get("retracted")?,
-            outbox: row.get("outbox")?,
-            lines: row.get("lines")?,
-        }),
-        None => Ok(State::default()),
-    }
 }
 
 /// The edge from a post to a Resource for a reference of `kind`.
@@ -85,15 +70,6 @@ fn same_reference(a: &ResourceChange, b: &ResourceChange) -> bool {
     a.kind == b.kind && a.resource_id == b.resource_id && a.object_path == b.object_path
 }
 
-/// Finish an append whose graph transaction committed but whose acknowledgement
-/// was lost. Clearing the exact outbox value cannot erase a later graph write.
-pub async fn flush(author: &str, id: &str) -> ModelResult<()> {
-    match state(author, id).await?.outbox {
-        Some(raw) => publish(author, id, raw).await,
-        None => Ok(()),
-    }
-}
-
 /// The lines of an outbox `raw`, or [`ModelError::UnreadableOutbox`] when nothing can parse it.
 fn read_outbox(raw: &str) -> ModelResult<Vec<ResourceChange>> {
     serde_json::from_str(raw).map_err(|e| {
@@ -106,63 +82,7 @@ fn read_outbox(raw: &str) -> ModelResult<Vec<ResourceChange>> {
 /// How many characters of an unreadable outbox its log line shows.
 const OUTBOX_LOG_PREFIX: usize = 48;
 
-/// Appends the outbox `raw` the post holds to the feed, then clears it if it is still the one.
-///
-/// An outbox nothing can parse is logged and cleared the same way, without an append, so its
-/// caller goes on as if none was pending: a retry would read the same value, and holding it
-/// would block every PUT, DEL and takedown of the post. The lines it held may be missing from
-/// the feed until the `resource-changes-seed` job runs.
-async fn publish(author: &str, id: &str, raw: String) -> ModelResult<()> {
-    #[cfg(any(test, feature = "test-utils"))]
-    crate::utils::test_utils::reference_pause(
-        crate::utils::test_utils::ReferencePause::Flush,
-        author,
-    )
-    .await;
-    let event_store = EventStore::process_wide()?;
-    match read_outbox(&raw) {
-        Ok(lines) => event_store.append_resource_changes(&lines).await?,
-        Err(e @ ModelError::UnreadableOutbox(_)) => error!(
-            author_id = author,
-            post_id = id,
-            error = %e,
-            "Dropped a post's unreadable reference outbox: its feed lines may be missing until \
-             the resource-changes-seed job runs"
-        ),
-        Err(e) => return Err(e),
-    }
-    get_neo4j_graph()?
-        .run(queries::put::resource_references_ack(author, id, &raw))
-        .await
-        .map_err(GraphError::from)?;
-    Ok(())
-}
-
-/// Atomically reconcile the external edges and save the append outbox on their
-/// source Post, then publish it. A stale recovery cannot replace a newer post's references.
-///
-/// Returns whether the post has or had any Resource edge: only then can its cached
-/// relationships and lists differ from what its post write left. It reads the post's
-/// references once.
-pub async fn sync(post: &PostDetails, lines: Vec<ResourceChange>) -> ModelResult<bool> {
-    #[cfg(any(test, feature = "test-utils"))]
-    crate::utils::test_utils::reference_fault(
-        crate::utils::test_utils::ReferenceFault::BeforeStage,
-        &post.author,
-    )?;
-    let Staged { touched, outbox } = stage_outbox(post, lines).await?;
-    if let Some(raw) = outbox {
-        publish(&post.author, &post.id, raw).await?;
-    }
-    #[cfg(any(test, feature = "test-utils"))]
-    crate::utils::test_utils::reference_fault(
-        crate::utils::test_utils::ReferenceFault::AfterSync,
-        &post.author,
-    )?;
-    Ok(touched)
-}
-
-/// What [`stage_outbox`] committed.
+/// What [`ResourceStore::stage_outbox`] committed.
 struct Staged {
     /// The post has or had a Resource edge.
     touched: bool,
@@ -170,194 +90,298 @@ struct Staged {
     outbox: Option<String>,
 }
 
-/// Commit edges and recovery metadata, without acknowledging the feed append. The outbox holds
-/// the dels of the edges the post loses and the puts of the ones it gains, or of all its edges
-/// after a [`retract`]; with neither, nothing is published, and only a post's first stage
-/// writes (its revision). A new edge takes this write's time, an existing one keeps the time it
-/// was first indexed.
-///
-/// Like [`flush`] and [`retract`], it reads and then writes the post's
-/// references and outbox: its callers serialize every handler of one post (the watcher's post
-/// lock), so another one's write cannot land between its read and its write.
-pub async fn stage(post: &PostDetails, lines: Vec<ResourceChange>) -> ModelResult<()> {
-    stage_outbox(post, lines).await.map(|_| ())
-}
-
-/// [`stage`], returning what it committed. An outbox a lost append left is published first,
-/// from the same read: the edges were written with it.
-async fn stage_outbox(post: &PostDetails, mut lines: Vec<ResourceChange>) -> ModelResult<Staged> {
-    #[cfg(any(test, feature = "test-utils"))]
-    crate::utils::test_utils::reference_pause(
-        crate::utils::test_utils::ReferencePause::Stage,
-        &post.author,
-    )
-    .await;
-    let mut old = state(&post.author, &post.id).await?;
-    if let Some(raw) = old.outbox.take() {
-        publish(&post.author, &post.id, raw).await?;
-    }
-    let at = chrono::Utc::now().timestamp_millis();
-    for line in &mut lines {
-        line.at = at;
-    }
-    lines.sort_by_key(|line| (format!("{:?}", line.kind), line.resource_id.clone()));
-    lines.dedup_by(|a, b| same_reference(a, b));
-    // An edge keeps the time it was first indexed, also when its path changes (the flip moves
-    // the post's address).
-    for line in &mut lines {
-        if let Some(edge) = old
-            .lines
-            .iter()
-            .find(|old| old.kind == line.kind && old.resource_id == line.resource_id)
-        {
-            line.at = edge.at;
+/// The references social posts make to resources.
+impl ResourceStore {
+    async fn reference_state(&self, author: &str, id: &str) -> ModelResult<State> {
+        let row = self
+            .graph
+            .fetch_row(queries::get::resource_references_state(author, id))
+            .await?;
+        match row {
+            Some(row) => Ok(State {
+                revision: row.get("revision")?,
+                reconciled: row.get("reconciled")?,
+                deleted: row.get("deleted")?,
+                retracted: row.get("retracted")?,
+                outbox: row.get("outbox")?,
+                lines: row.get("lines")?,
+            }),
+            None => Ok(State::default()),
         }
     }
-    let mut changes: Vec<_> = old
-        .lines
-        .iter()
-        .filter(|old| !lines.iter().any(|line| same_reference(old, line)))
-        .cloned()
-        .map(|mut line| {
-            line.op = ResourceChangeOp::Del;
+
+    /// Finish an append whose graph transaction committed but whose acknowledgement
+    /// was lost. Clearing the exact outbox value cannot erase a later graph write.
+    pub async fn flush_references(&self, author: &str, id: &str) -> ModelResult<()> {
+        match self.reference_state(author, id).await?.outbox {
+            Some(raw) => self.publish_outbox(author, id, raw).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Appends the outbox `raw` the post holds to the feed, then clears it if it is still the one.
+    ///
+    /// An outbox nothing can parse is logged and cleared the same way, without an append, so its
+    /// caller goes on as if none was pending: a retry would read the same value, and holding it
+    /// would block every PUT, DEL and takedown of the post. The lines it held may be missing from
+    /// the feed until the `resource-changes-seed` job runs.
+    async fn publish_outbox(&self, author: &str, id: &str, raw: String) -> ModelResult<()> {
+        #[cfg(any(test, feature = "test-utils"))]
+        crate::utils::test_utils::reference_pause(
+            crate::utils::test_utils::ReferencePause::Flush,
+            author,
+        )
+        .await;
+        match read_outbox(&raw) {
+            Ok(lines) => self.event_store.append_resource_changes(&lines).await?,
+            Err(e @ ModelError::UnreadableOutbox(_)) => error!(
+                author_id = author,
+                post_id = id,
+                error = %e,
+                "Dropped a post's unreadable reference outbox: its feed lines may be missing until \
+                 the resource-changes-seed job runs"
+            ),
+            Err(e) => return Err(e),
+        }
+        self.graph
+            .run(queries::put::resource_references_ack(author, id, &raw))
+            .await
+            .map_err(GraphError::from)?;
+        Ok(())
+    }
+
+    /// Atomically reconcile the external edges and save the append outbox on their
+    /// source Post, then publish it. A stale recovery cannot replace a newer post's references.
+    ///
+    /// Returns whether the post has or had any Resource edge: only then can its cached
+    /// relationships and lists differ from what its post write left. It reads the post's
+    /// references once.
+    pub async fn sync_references(
+        &self,
+        post: &PostDetails,
+        lines: Vec<ResourceChange>,
+    ) -> ModelResult<bool> {
+        #[cfg(any(test, feature = "test-utils"))]
+        crate::utils::test_utils::reference_fault(
+            crate::utils::test_utils::ReferenceFault::BeforeStage,
+            &post.author,
+        )?;
+        let Staged { touched, outbox } = self.stage_outbox(post, lines).await?;
+        if let Some(raw) = outbox {
+            self.publish_outbox(&post.author, &post.id, raw).await?;
+        }
+        #[cfg(any(test, feature = "test-utils"))]
+        crate::utils::test_utils::reference_fault(
+            crate::utils::test_utils::ReferenceFault::AfterSync,
+            &post.author,
+        )?;
+        Ok(touched)
+    }
+
+    /// Commit edges and recovery metadata, without acknowledging the feed append. The outbox holds
+    /// the dels of the edges the post loses and the puts of the ones it gains, or of all its edges
+    /// after a [`Self::retract_references`]; with neither, nothing is published, and only a post's first stage
+    /// writes (its revision). A new edge takes this write's time, an existing one keeps the time it
+    /// was first indexed.
+    ///
+    /// Like [`Self::flush_references`] and [`Self::retract_references`], it reads and then writes the post's
+    /// references and outbox: its callers serialize every handler of one post (the watcher's post
+    /// lock), so another one's write cannot land between its read and its write.
+    pub async fn stage_references(
+        &self,
+        post: &PostDetails,
+        lines: Vec<ResourceChange>,
+    ) -> ModelResult<()> {
+        self.stage_outbox(post, lines).await.map(|_| ())
+    }
+
+    /// [`Self::stage_references`], returning what it committed. An outbox a lost append left is published first,
+    /// from the same read: the edges were written with it.
+    async fn stage_outbox(
+        &self,
+        post: &PostDetails,
+        mut lines: Vec<ResourceChange>,
+    ) -> ModelResult<Staged> {
+        #[cfg(any(test, feature = "test-utils"))]
+        crate::utils::test_utils::reference_pause(
+            crate::utils::test_utils::ReferencePause::Stage,
+            &post.author,
+        )
+        .await;
+        let mut old = self.reference_state(&post.author, &post.id).await?;
+        if let Some(raw) = old.outbox.take() {
+            self.publish_outbox(&post.author, &post.id, raw).await?;
+        }
+        let at = chrono::Utc::now().timestamp_millis();
+        for line in &mut lines {
             line.at = at;
-            line
-        })
-        .collect();
-    // Only the references the edges gain are published, so a replay appends nothing. After a
-    // retraction every one is, as the dels it published said they were gone.
-    changes.extend(
-        lines
-            .iter()
-            .filter(|line| old.retracted || !old.lines.iter().any(|old| same_reference(old, line)))
-            .cloned(),
-    );
-    let touched = !old.lines.is_empty() || !lines.is_empty();
-    // A post's first stage writes its revision even with nothing to publish: from then on its
-    // external reply parent is fixed (the watcher's parent check reads the revision).
-    if changes.is_empty() && !old.retracted && old.reconciled {
-        return Ok(Staged {
-            touched,
-            outbox: None,
-        });
-    }
-    let outbox = (!changes.is_empty())
-        .then(|| serde_json::to_string(&changes))
-        .transpose()
-        .map_err(ModelError::from_generic)?;
-    let mut groups = Vec::new();
-    for kind in [
-        ResourceChangeKind::Reply,
-        ResourceChangeKind::Embed,
-        ResourceChangeKind::Collection,
-    ] {
-        let targets: Vec<HashMap<String, String>> = lines
-            .iter()
-            .filter(|line| line.kind == kind)
-            .map(|line| {
-                let (_, scheme) = normalize_uri(&line.uri).expect("normalized above");
-                HashMap::from([
-                    ("id".into(), line.resource_id.clone()),
-                    ("uri".into(), line.uri.clone()),
-                    ("scheme".into(), scheme),
-                    ("path".into(), line.object_path.clone()),
-                ])
-            })
-            .collect();
-        groups.push((reference_edge(kind)?, targets));
-    }
-    let kind = serde_json::to_string(&post.kind).map_err(ModelError::from_generic)?;
-    let query = queries::put::sync_resource_references(ResourceReferenceWrite {
-        author_id: &post.author,
-        post_id: &post.id,
-        content: &post.content,
-        kind: kind.trim_matches('"'),
-        previous: &old.revision,
-        revision: &pubky::Keypair::random().public_key().to_z32(),
-        outbox: outbox.clone(),
-        at,
-        old_targets: old
+        }
+        lines.sort_by_key(|line| (format!("{:?}", line.kind), line.resource_id.clone()));
+        lines.dedup_by(|a, b| same_reference(a, b));
+        // An edge keeps the time it was first indexed, also when its path changes (the flip moves
+        // the post's address).
+        for line in &mut lines {
+            if let Some(edge) = old
+                .lines
+                .iter()
+                .find(|old| old.kind == line.kind && old.resource_id == line.resource_id)
+            {
+                line.at = edge.at;
+            }
+        }
+        let mut changes: Vec<_> = old
             .lines
             .iter()
-            .map(|line| line.resource_id.clone())
-            .collect(),
-        groups,
-    });
-    if fetch_row_from_graph(query).await?.is_none() {
-        return Err(ModelError::StaleWrite(
-            "Post changed while reconciling external references".into(),
-        ));
+            .filter(|old| !lines.iter().any(|line| same_reference(old, line)))
+            .cloned()
+            .map(|mut line| {
+                line.op = ResourceChangeOp::Del;
+                line.at = at;
+                line
+            })
+            .collect();
+        // Only the references the edges gain are published, so a replay appends nothing. After a
+        // retraction every one is, as the dels it published said they were gone.
+        changes.extend(
+            lines
+                .iter()
+                .filter(|line| {
+                    old.retracted || !old.lines.iter().any(|old| same_reference(old, line))
+                })
+                .cloned(),
+        );
+        let touched = !old.lines.is_empty() || !lines.is_empty();
+        // A post's first stage writes its revision even with nothing to publish: from then on its
+        // external reply parent is fixed (the watcher's parent check reads the revision).
+        if changes.is_empty() && !old.retracted && old.reconciled {
+            return Ok(Staged {
+                touched,
+                outbox: None,
+            });
+        }
+        let outbox = (!changes.is_empty())
+            .then(|| serde_json::to_string(&changes))
+            .transpose()
+            .map_err(ModelError::from_generic)?;
+        let mut groups = Vec::new();
+        for kind in [
+            ResourceChangeKind::Reply,
+            ResourceChangeKind::Embed,
+            ResourceChangeKind::Collection,
+        ] {
+            let targets: Vec<HashMap<String, String>> = lines
+                .iter()
+                .filter(|line| line.kind == kind)
+                .map(|line| {
+                    let (_, scheme) = normalize_uri(&line.uri).expect("normalized above");
+                    HashMap::from([
+                        ("id".into(), line.resource_id.clone()),
+                        ("uri".into(), line.uri.clone()),
+                        ("scheme".into(), scheme),
+                        ("path".into(), line.object_path.clone()),
+                    ])
+                })
+                .collect();
+            groups.push((reference_edge(kind)?, targets));
+        }
+        let kind = serde_json::to_string(&post.kind).map_err(ModelError::from_generic)?;
+        let query = queries::put::sync_resource_references(ResourceReferenceWrite {
+            author_id: &post.author,
+            post_id: &post.id,
+            content: &post.content,
+            kind: kind.trim_matches('"'),
+            previous: &old.revision,
+            revision: &pubky::Keypair::random().public_key().to_z32(),
+            outbox: outbox.clone(),
+            at,
+            old_targets: old
+                .lines
+                .iter()
+                .map(|line| line.resource_id.clone())
+                .collect(),
+            groups,
+        });
+        if self.graph.fetch_row(query).await?.is_none() {
+            return Err(ModelError::StaleWrite(
+                "Post changed while reconciling external references".into(),
+            ));
+        }
+        Ok(Staged { touched, outbox })
     }
-    Ok(Staged { touched, outbox })
-}
 
-/// Retracts the post's references on the feed before its delete changes the graph, as a tag's
-/// delete does: the del of each of its Resource edges, once a staged outbox is published, so
-/// the dels follow its puts. A tombstone keeps its edges and retracted them when it became one,
-/// so its later hard delete appends nothing. A delete that fails after this append leaves the
-/// post, and its retry reads the edges again and appends their dels again: consumers tolerate
-/// duplicates. The post is marked retracted first, so the next [`stage`] puts all its edges
-/// again: a PUT after a delete that stopped half-way, or one that brings a tombstone back.
-///
-/// It reads the post's references and outbox, like [`stage`]: call it under the post lock.
-pub async fn retract(author: &str, id: &str) -> ModelResult<()> {
-    flush(author, id).await?;
-    let State {
-        deleted, mut lines, ..
-    } = state(author, id).await?;
-    if deleted || lines.is_empty() {
-        return Ok(());
+    /// Retracts the post's references on the feed before its delete changes the graph, as a tag's
+    /// delete does: the del of each of its Resource edges, once a staged outbox is published, so
+    /// the dels follow its puts. A tombstone keeps its edges and retracted them when it became one,
+    /// so its later hard delete appends nothing. A delete that fails after this append leaves the
+    /// post, and its retry reads the edges again and appends their dels again: consumers tolerate
+    /// duplicates. The post is marked retracted first, so the next [`Self::stage_references`] puts all its edges
+    /// again: a PUT after a delete that stopped half-way, or one that brings a tombstone back.
+    ///
+    /// It reads the post's references and outbox, like [`Self::stage_references`]: call it under the post lock.
+    pub async fn retract_references(&self, author: &str, id: &str) -> ModelResult<()> {
+        self.flush_references(author, id).await?;
+        let State {
+            deleted, mut lines, ..
+        } = self.reference_state(author, id).await?;
+        if deleted || lines.is_empty() {
+            return Ok(());
+        }
+        // Marked before the append: a PUT after a delete that stopped anywhere past here puts the
+        // references again, as the graph still holds them.
+        self.graph
+            .run(queries::put::resource_references_retracted(author, id))
+            .await
+            .map_err(GraphError::from)?;
+        let at = chrono::Utc::now().timestamp_millis();
+        for line in &mut lines {
+            line.op = ResourceChangeOp::Del;
+            line.at = at;
+        }
+        self.event_store.append_resource_changes(&lines).await?;
+        Ok(())
     }
-    // Marked before the append: a PUT after a delete that stopped anywhere past here puts the
-    // references again, as the graph still holds them.
-    get_neo4j_graph()?
-        .run(queries::put::resource_references_retracted(author, id))
-        .await
-        .map_err(GraphError::from)?;
-    let at = chrono::Utc::now().timestamp_millis();
-    for line in &mut lines {
-        line.op = ResourceChangeOp::Del;
-        line.at = at;
-    }
-    let event_store = EventStore::process_wide()?;
-    event_store.append_resource_changes(&lines).await?;
-    Ok(())
-}
 
-/// Existence check without hydrating tags or reference counts.
-pub async fn exists(id: &str) -> ModelResult<bool> {
-    Ok(fetch_row_from_graph(queries::get::resource_exists(id))
-        .await?
-        .is_some())
-}
-
-/// Indexed Resource lookup, stable newest-first pagination over live source posts.
-pub async fn posts(
-    id: &str,
-    kind: ResourceChangeKind,
-    skip: usize,
-    limit: usize,
-) -> ModelResult<Vec<(String, String)>> {
-    let mut rows = get_neo4j_graph()?
-        .execute(queries::get::resource_reference_posts(
-            id,
-            reference_edge(kind)?,
-            skip,
-            limit,
-        ))
-        .await
-        .map_err(GraphError::from)?;
-    let mut keys = vec![];
-    while let Some(row) = rows.try_next().await.map_err(GraphError::from)? {
-        keys.push((row.get("author")?, row.get("id")?));
+    /// Existence check without hydrating tags or reference counts.
+    pub async fn exists(&self, id: &str) -> ModelResult<bool> {
+        Ok(self
+            .graph
+            .fetch_row(queries::get::resource_exists(id))
+            .await?
+            .is_some())
     }
-    Ok(keys)
+
+    /// Indexed Resource lookup, stable newest-first pagination over live source posts.
+    pub async fn referencing_posts(
+        &self,
+        id: &str,
+        kind: ResourceChangeKind,
+        skip: usize,
+        limit: usize,
+    ) -> ModelResult<Vec<(String, String)>> {
+        let mut rows = self
+            .graph
+            .execute(queries::get::resource_reference_posts(
+                id,
+                reference_edge(kind)?,
+                skip,
+                limit,
+            ))
+            .await
+            .map_err(GraphError::from)?;
+        let mut keys = vec![];
+        while let Some(row) = rows.try_next().await.map_err(GraphError::from)? {
+            keys.push((row.get("author")?, row.get("id")?));
+        }
+        Ok(keys)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::get_neo4j_graph;
     use crate::db::graph::Query;
+    use crate::models::event::EventStore;
     use crate::models::post::PostStore;
     use crate::{StackConfig, StackManager};
 
@@ -446,22 +470,23 @@ mod tests {
             .to_string();
         let event_store = EventStore::process_wide()?;
         let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
-        sync(&post, vec![line()?]).await?;
+        let resource_store = ResourceStore::process_wide()?;
+        resource_store.sync_references(&post, vec![line()?]).await?;
         let first = own_lines_since(&author, cursor).await?;
         assert_eq!(first.len(), 1, "{first:?}");
         assert_eq!(first[0].2, path, "the line names the post's address");
-        let first_at = state(&author, &id).await?.lines[0].at;
+        let first_at = resource_store.reference_state(&author, &id).await?.lines[0].at;
 
         let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
-        let revision = state(&author, &id).await?.revision;
-        sync(&post, vec![line()?]).await?;
+        let revision = resource_store.reference_state(&author, &id).await?.revision;
+        resource_store.sync_references(&post, vec![line()?]).await?;
         assert_eq!(
             own_lines_since(&author, cursor).await?,
             [],
             "a replay appends nothing"
         );
         assert_eq!(
-            state(&author, &id).await?.revision,
+            resource_store.reference_state(&author, &id).await?.revision,
             revision,
             "and writes nothing"
         );
@@ -475,18 +500,20 @@ mod tests {
         let post_store = PostStore::process_wide()?;
         post_store.put_to_graph(&later, None, None).await?;
         let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
-        sync(&later, vec![line()?]).await?;
+        resource_store
+            .sync_references(&later, vec![line()?])
+            .await?;
         assert_eq!(
             own_lines_since(&author, cursor).await?,
             [],
             "a later version naming the same target appends nothing"
         );
-        let edges = state(&author, &id).await?.lines;
+        let edges = resource_store.reference_state(&author, &id).await?.lines;
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].object_path, path, "the edge keeps its path");
         assert_eq!(edges[0].at, first_at, "the edge keeps its first time");
 
-        retract(&author, &id).await?;
+        resource_store.retract_references(&author, &id).await?;
         delete_posts_and_author(&author, &[&id]).await
     }
 
@@ -507,13 +534,18 @@ mod tests {
                 .unwrap()
                 .to_string()
         };
-        sync(&post, vec![line(&old_uri)?]).await?;
-        let first_at = state(&author, &id).await?.lines[0].at;
+        let resource_store = ResourceStore::process_wide()?;
+        resource_store
+            .sync_references(&post, vec![line(&old_uri)?])
+            .await?;
+        let first_at = resource_store.reference_state(&author, &id).await?.lines[0].at;
 
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         let event_store = EventStore::process_wide()?;
         let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
-        sync(&post, vec![line(&post.uri)?]).await?;
+        resource_store
+            .sync_references(&post, vec![line(&post.uri)?])
+            .await?;
         let moved = own_lines_since(&author, cursor).await?;
         assert_eq!(
             moved
@@ -529,7 +561,7 @@ mod tests {
             moved[1].3, first_at,
             "the put carries the edge's first time"
         );
-        let edges = state(&author, &id).await?.lines;
+        let edges = resource_store.reference_state(&author, &id).await?.lines;
         assert_eq!(edges.len(), 1);
         assert_eq!(
             (edges[0].object_path.clone(), edges[0].at),
@@ -537,10 +569,12 @@ mod tests {
         );
 
         let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
-        sync(&post, vec![line(&post.uri)?]).await?;
+        resource_store
+            .sync_references(&post, vec![line(&post.uri)?])
+            .await?;
         assert_eq!(own_lines_since(&author, cursor).await?, [], "a replay");
 
-        retract(&author, &id).await?;
+        resource_store.retract_references(&author, &id).await?;
         delete_posts_and_author(&author, &[&id]).await
     }
 
@@ -560,8 +594,11 @@ mod tests {
             &format!("https://example.com/{author}/kept"),
             ResourceChangeKind::Reply,
         )?;
-        sync(&post, vec![kept.clone()]).await?;
-        let before = state(&author, &id).await?;
+        let resource_store = ResourceStore::process_wide()?;
+        resource_store
+            .sync_references(&post, vec![kept.clone()])
+            .await?;
+        let before = resource_store.reference_state(&author, &id).await?;
 
         let stale = PostDetails {
             content: "an older version's content".into(),
@@ -575,12 +612,14 @@ mod tests {
         )?;
         let event_store = EventStore::process_wide()?;
         let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
-        let result = stage(&stale, vec![refused.clone()]).await;
+        let result = resource_store
+            .stage_references(&stale, vec![refused.clone()])
+            .await;
         assert!(
             matches!(result, Err(ModelError::StaleWrite(_))),
             "{result:?}"
         );
-        let after = state(&author, &id).await?;
+        let after = resource_store.reference_state(&author, &id).await?;
         assert_eq!(after.revision, before.revision);
         assert_eq!(after.outbox, None, "no outbox");
         assert_eq!(
@@ -592,7 +631,10 @@ mod tests {
             [(ResourceChangeKind::Reply, kept.resource_id.clone())],
             "the edges are the graph's"
         );
-        assert!(!exists(&refused.resource_id).await?, "no Resource");
+        assert!(
+            !resource_store.exists(&refused.resource_id).await?,
+            "no Resource"
+        );
         assert_eq!(own_lines_since(&author, cursor).await?, []);
 
         // A post never reconciled stays so when its stage is refused
@@ -607,17 +649,22 @@ mod tests {
             content: "another version's content".into(),
             ..fresh.clone()
         };
-        let result = stage(&stale_fresh, vec![line]).await;
+        let result = resource_store
+            .stage_references(&stale_fresh, vec![line])
+            .await;
         assert!(
             matches!(result, Err(ModelError::StaleWrite(_))),
             "{result:?}"
         );
         assert!(
-            !state(&fresh.author, &fresh.id).await?.reconciled,
+            !resource_store
+                .reference_state(&fresh.author, &fresh.id)
+                .await?
+                .reconciled,
             "a refused stage writes no revision"
         );
 
-        retract(&author, &id).await?;
+        resource_store.retract_references(&author, &id).await?;
         delete_posts_and_author(&author, &[&id]).await?;
         delete_posts_and_author(&fresh.author, &[&fresh.id]).await
     }
@@ -665,7 +712,10 @@ mod tests {
                 .map(|(op, rid, _, _)| (op, rid))
                 .collect::<Vec<_>>()
         };
-        sync(&post, vec![first.clone()]).await?;
+        let resource_store = ResourceStore::process_wide()?;
+        resource_store
+            .sync_references(&post, vec![first.clone()])
+            .await?;
         assert!(matches!(
             read_outbox(UNREADABLE),
             Err(ModelError::UnreadableOutbox(_))
@@ -675,16 +725,21 @@ mod tests {
         set_outbox(&author, &id, UNREADABLE).await?;
         let event_store = EventStore::process_wide()?;
         let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
-        flush(&author, &id).await?;
-        assert_eq!(state(&author, &id).await?.outbox, None);
+        resource_store.flush_references(&author, &id).await?;
+        assert_eq!(
+            resource_store.reference_state(&author, &id).await?.outbox,
+            None
+        );
         assert!(own_lines_since(&author, cursor).await?.is_empty());
 
         // A stage clears it and saves its own changes
         set_outbox(&author, &id, UNREADABLE).await?;
-        stage(&post, vec![second.clone()]).await?;
-        let staged = state(&author, &id).await?.outbox;
+        resource_store
+            .stage_references(&post, vec![second.clone()])
+            .await?;
+        let staged = resource_store.reference_state(&author, &id).await?.outbox;
         assert!(staged.is_some() && staged.as_deref() != Some(UNREADABLE));
-        flush(&author, &id).await?;
+        resource_store.flush_references(&author, &id).await?;
         assert_eq!(
             ops(own_lines_since(&author, cursor).await?),
             [
@@ -701,22 +756,28 @@ mod tests {
         );
         let held = tokio::spawn({
             let (author, id) = (author.clone(), id.clone());
-            async move { flush(&author, &id).await }
+            let resource_store = resource_store.clone();
+            async move { resource_store.flush_references(&author, &id).await }
         });
         reached.await?;
-        stage(&post, vec![first.clone()]).await?;
-        let newer = state(&author, &id).await?.outbox;
+        resource_store
+            .stage_references(&post, vec![first.clone()])
+            .await?;
+        let newer = resource_store.reference_state(&author, &id).await?.outbox;
         assert!(newer.is_some() && newer.as_deref() != Some(UNREADABLE));
         let _ = release.send(());
         held.await??;
         assert_eq!(
-            state(&author, &id).await?.outbox,
+            resource_store.reference_state(&author, &id).await?.outbox,
             newer,
             "the held append cleared only the unreadable outbox"
         );
         let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
-        flush(&author, &id).await?;
-        assert_eq!(state(&author, &id).await?.outbox, None);
+        resource_store.flush_references(&author, &id).await?;
+        assert_eq!(
+            resource_store.reference_state(&author, &id).await?.outbox,
+            None
+        );
         assert_eq!(
             ops(own_lines_since(&author, cursor).await?),
             [
@@ -728,8 +789,11 @@ mod tests {
         // A retract clears it and appends the dels of the post's edges
         set_outbox(&author, &id, UNREADABLE).await?;
         let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
-        retract(&author, &id).await?;
-        assert_eq!(state(&author, &id).await?.outbox, None);
+        resource_store.retract_references(&author, &id).await?;
+        assert_eq!(
+            resource_store.reference_state(&author, &id).await?.outbox,
+            None
+        );
         assert_eq!(
             ops(own_lines_since(&author, cursor).await?),
             [(ResourceChangeOp::Del, first.resource_id.clone())]
@@ -776,18 +840,23 @@ mod tests {
             &format!("https://example.com/{author}/new"),
             ResourceChangeKind::Reply,
         )?;
-        sync(&post, vec![first.clone()]).await?;
+        let resource_store = ResourceStore::process_wide()?;
+        resource_store
+            .sync_references(&post, vec![first.clone()])
+            .await?;
         // An edit commits its edges and outbox, without its append yet
-        stage(&post, vec![second.clone()]).await?;
+        resource_store
+            .stage_references(&post, vec![second.clone()])
+            .await?;
         assert!(
-            !exists(&first.resource_id).await?,
+            !resource_store.exists(&first.resource_id).await?,
             "orphan cleanup commits with edges, before append"
         );
-        assert!(exists(&second.resource_id).await?);
+        assert!(resource_store.exists(&second.resource_id).await?);
         let event_store = EventStore::process_wide()?;
         // A delete retracts what the graph holds now, after the edit's outbox
         let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
-        retract(&author, &id).await?;
+        resource_store.retract_references(&author, &id).await?;
         let lines: Vec<_> = event_store
             .resource_changes(cursor, 1000)
             .await?
@@ -807,16 +876,20 @@ mod tests {
             "the edit's outbox, then the dels of the current edges"
         );
         assert_eq!(
-            posts(&second.resource_id, ResourceChangeKind::Reply, 0, 10).await?,
+            resource_store
+                .referencing_posts(&second.resource_id, ResourceChangeKind::Reply, 0, 10)
+                .await?,
             [(author.clone(), id.clone())],
             "the retraction leaves the graph to the delete"
         );
         // A retry after the committed edit cannot resurrect the removed target.
-        sync(&post, vec![second.clone()]).await?;
-        assert!(!exists(&first.resource_id).await?);
+        resource_store
+            .sync_references(&post, vec![second.clone()])
+            .await?;
+        assert!(!resource_store.exists(&first.resource_id).await?);
         assert!(post_store.is_reply(&author, &id).await?);
-        sync(&post, vec![]).await?;
-        assert!(!exists(&second.resource_id).await?);
+        resource_store.sync_references(&post, vec![]).await?;
+        assert!(!resource_store.exists(&second.resource_id).await?);
         assert!(!post_store.is_reply(&author, &id).await?);
         delete_posts_and_author(&author, &[&id]).await
     }
@@ -859,7 +932,10 @@ mod tests {
                 )
             })
             .collect::<ModelResult<Vec<_>>>()?;
-        stage(&post, lines.clone()).await?;
+        let resource_store = ResourceStore::process_wide()?;
+        resource_store
+            .stage_references(&post, lines.clone())
+            .await?;
         let event_store = EventStore::process_wide()?;
         let epoch = event_store.resource_changes(0, 0).await?.1;
         event_store.reseed_resource_changes(false).await?;
@@ -882,7 +958,7 @@ mod tests {
         }
         // Even after a seed, retrying the committed outbox appends harmless duplicates.
         let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
-        flush(&author, id).await?;
+        resource_store.flush_references(&author, id).await?;
         let replayed = event_store.resource_changes(cursor, 1000).await?.0.lines;
         assert_eq!(replayed.len(), lines.len());
         for expected in &lines {
@@ -890,10 +966,13 @@ mod tests {
                 .iter()
                 .any(|line| same_reference(line, expected) && line.op == ResourceChangeOp::Put));
         }
-        retract(&author, id).await?;
+        resource_store.retract_references(&author, id).await?;
         delete_posts_and_author(&author, &[id]).await?;
         for expected in &lines {
-            assert!(!exists(&expected.resource_id).await?, "no Resource is left");
+            assert!(
+                !resource_store.exists(&expected.resource_id).await?,
+                "no Resource is left"
+            );
         }
         Ok(())
     }
@@ -954,7 +1033,10 @@ mod tests {
             )
         })
         .collect::<ModelResult<Vec<_>>>()?;
-        stage(short, lines.clone()).await?;
+        let resource_store = ResourceStore::process_wide()?;
+        resource_store
+            .stage_references(short, lines.clone())
+            .await?;
         // And more collection items than a seed batch holds
         let collection = &posts[1];
         let items = 1001;
@@ -1008,7 +1090,9 @@ mod tests {
             .collect();
         assert_eq!(collected.len(), items as usize, "each item once");
 
-        retract(&author, &short.id).await?;
+        resource_store
+            .retract_references(&author, &short.id)
+            .await?;
         graph
             .run(
                 Query::new(
@@ -1021,7 +1105,10 @@ mod tests {
         let ids: Vec<&str> = posts.iter().map(|post| post.id.as_str()).collect();
         delete_posts_and_author(&author, &ids).await?;
         for expected in &lines {
-            assert!(!exists(&expected.resource_id).await?, "no Resource is left");
+            assert!(
+                !resource_store.exists(&expected.resource_id).await?,
+                "no Resource is left"
+            );
         }
         event_store.reseed_resource_changes(false).await?;
         Ok(())

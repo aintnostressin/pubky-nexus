@@ -2,8 +2,9 @@ use super::resource_utils::compute_resource_id;
 use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::models::resource::view::ResourceView;
-use nexus_common::models::tag::TagDetails;
+use nexus_common::models::resource::view::ReferenceCounts;
+use nexus_common::models::resource::ResourceStore;
+use nexus_common::models::tag::{TagDetails, TagPage};
 use pubky::Keypair;
 use pubky::ResourcePath;
 use pubky_social_specs::legacy_v0::{PubkyAppTag, PubkyAppUser};
@@ -44,7 +45,15 @@ async fn test_resource_tag_list_follows_puts_and_dels() -> Result<()> {
 
     // The last tag takes the resource with it
     test.del(&alice_kp, &alice_rust).await?;
-    let view = ResourceView::get_by_id(&resource_id, None, None, None, None).await?;
+    let resource_store = ResourceStore::process_wide()?;
+    let view = resource_store
+        .view(
+            &resource_id,
+            TagPage::default(),
+            None,
+            ReferenceCounts::Read,
+        )
+        .await?;
     assert!(view.is_none(), "The untagged resource should be gone");
 
     for user_kp in [&alice_kp, &bob_kp] {
@@ -86,7 +95,9 @@ async fn put_resource_tag(
 }
 
 async fn tag_list(resource_id: &str) -> Result<Vec<TagDetails>> {
-    ResourceView::get_by_id(resource_id, None, None, None, None)
+    let resource_store = ResourceStore::process_wide()?;
+    resource_store
+        .view(resource_id, TagPage::default(), None, ReferenceCounts::Read)
         .await?
         .map(|view| view.tags)
         .ok_or_else(|| anyhow::anyhow!("Resource {resource_id} should have a tag list"))

@@ -1,7 +1,10 @@
 pub mod references;
+mod store;
 pub mod stream;
 pub mod tag;
 pub mod view;
+
+pub use store::ResourceStore;
 
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;

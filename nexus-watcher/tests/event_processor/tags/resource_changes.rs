@@ -8,7 +8,7 @@ use nexus_common::models::event::resource_changes::{
     ResourceChange, ResourceChangeKind, ResourceChangeOp,
 };
 use nexus_common::models::event::EventStore;
-use nexus_common::models::resource::tag::TagResource;
+use nexus_common::models::resource::ResourceStore;
 use nexus_common::universal_tag::normalize::{normalize_uri, resource_id};
 use nexus_watcher::EventProcessorError;
 use pubky::{Keypair, ResourcePath};
@@ -146,19 +146,21 @@ async fn test_resource_changes_recovers_put_after_graph_commit() -> Result<()> {
     let resource_id = resource_id(&uri);
     let indexed_at = Utc::now().timestamp_millis() - 10_000;
 
+    let resource_store = ResourceStore::process_wide()?;
     // Persist exactly the state left by a crash after the graph commit but before
-    // ResourceChange::store. Do not publish a feed line on this first attempt.
-    let (outcome, _) = TagResource::put_to_graph_resource(
-        &author,
-        &resource_id,
-        &uri,
-        &scheme,
-        &tag_id,
-        &tag_uri,
-        &tag.label,
-        indexed_at,
-    )
-    .await?;
+    // EventStore::append_resource_change. Do not publish a feed line on this first attempt.
+    let (outcome, _) = resource_store
+        .put_tag_to_graph(
+            &author,
+            &resource_id,
+            &uri,
+            &scheme,
+            &tag_id,
+            &tag_uri,
+            &tag.label,
+            indexed_at,
+        )
+        .await?;
     assert!(matches!(outcome, OperationOutcome::CreatedOrDeleted));
     assert!(authored_since(&author, start).await?.is_empty());
 

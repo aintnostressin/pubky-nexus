@@ -145,7 +145,7 @@ pub struct PostParents {
     /// incoming post the normalized id of the external target its parent names.
     pub replied_resource: Option<String>,
     /// Whether the post's external references were ever reconciled
-    /// (`references::stage` writes its `resource_ref_revision` with its edges). A post indexed
+    /// (`ResourceStore::stage_references` writes its `resource_ref_revision` with its edges). A post indexed
     /// before posts referenced Resources was not: it has no Resource reply edge yet, and its
     /// next PUT writes the one it names.
     pub references_reconciled: bool,

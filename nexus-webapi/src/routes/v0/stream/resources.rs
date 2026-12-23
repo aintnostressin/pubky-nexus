@@ -10,10 +10,12 @@ use crate::routes::v0::version::{versioned_handlers, ApiVersion, V1};
 use crate::routes::Json as RequestJson;
 use crate::routes::Query;
 use crate::{Error, Result};
+use axum::extract::State;
 use axum::Json;
 use const_format::concatcp;
 use nexus_common::db::kv::SortOrder;
-use nexus_common::models::resource::stream::{ResourceKeyStream, ResourceSorting, ResourceStream};
+use nexus_common::models::resource::stream::{ResourceKeyStream, ResourceSorting};
+use nexus_common::models::resource::ResourceStore;
 use nexus_common::universal_tag::normalize::{normalize_uri, resource_id};
 use serde::Deserialize;
 use tracing::debug;
@@ -60,6 +62,7 @@ impl<V: ApiVersion> ResourceStreamQuery<V> {
 /// The one body behind `stream_resource_ids_handler_v0` and `stream_resource_ids_handler_v1`:
 /// the keys of the page, filtered by the labels as the version folds them.
 pub async fn stream_resource_ids<V: ApiVersion>(
+    State(resource_store): State<ResourceStore>,
     Query(query): Query<ResourceStreamQuery<V>>,
 ) -> Result<Json<ResourceKeyStream>> {
     debug!(
@@ -73,15 +76,15 @@ pub async fn stream_resource_ids<V: ApiVersion>(
     let tags = query.tags.as_ref().map(TagLabels::to_string_vec);
     let pagination = query.pagination.to_pagination(query.start, query.end);
 
-    let keys =
-        ResourceStream::get_resource_keys(pagination, order, &query.sorting, tags.as_deref())
-            .await?;
+    let keys = resource_store
+        .keys(pagination, order, &query.sorting, tags.as_deref())
+        .await?;
 
     Ok(Json(keys))
 }
 
 versioned_handlers! {
-    stream_resource_ids_handler_v0 / stream_resource_ids_handler_v1 => stream_resource_ids(query: Query<shapes::ResourceStreamQuery>) -> ResourceKeyStream;
+    stream_resource_ids_handler_v0 / stream_resource_ids_handler_v1 => stream_resource_ids(resource_store: State<ResourceStore>, query: Query<shapes::ResourceStreamQuery>) -> ResourceKeyStream;
     #[utoipa::path(
         get,
         path = STREAM_RESOURCE_IDS_ROUTE,
@@ -110,6 +113,7 @@ versioned_handlers! {
 /// The one body behind `stream_resources_handler_v0` and `stream_resources_handler_v1`: the
 /// views in the version's shape, filtered by the labels as the version folds them.
 pub async fn stream_resources<V: ApiVersion>(
+    State(resource_store): State<ResourceStore>,
     Query(query): Query<ResourceStreamQuery<V>>,
 ) -> Result<Json<Vec<V::ResourceView>>> {
     debug!(
@@ -123,20 +127,21 @@ pub async fn stream_resources<V: ApiVersion>(
     let tags = query.tags.as_ref().map(TagLabels::to_string_vec);
     let pagination = query.pagination.to_pagination(query.start, query.end);
 
-    let keys =
-        ResourceStream::get_resource_keys(pagination, order, &query.sorting, tags.as_deref())
-            .await?;
+    let keys = resource_store
+        .keys(pagination, order, &query.sorting, tags.as_deref())
+        .await?;
 
     if keys.is_empty() {
         return Ok(Json(vec![]));
     }
 
-    let stream = ResourceStream::from_listed_resource_ids(
-        query.viewer_id.as_deref(),
-        &keys.resource_ids,
-        V::REFERENCE_COUNTS,
-    )
-    .await?;
+    let stream = resource_store
+        .by_ids(
+            query.viewer_id.as_deref(),
+            &keys.resource_ids,
+            V::REFERENCE_COUNTS,
+        )
+        .await?;
 
     let views = stream
         .map(|s| s.0)
@@ -148,7 +153,7 @@ pub async fn stream_resources<V: ApiVersion>(
 }
 
 versioned_handlers! {
-    stream_resources_handler_v0 / stream_resources_handler_v1 => stream_resources(query: Query<shapes::ResourceStreamQuery>) -> Vec<shapes::ResourceView>;
+    stream_resources_handler_v0 / stream_resources_handler_v1 => stream_resources(resource_store: State<ResourceStore>, query: Query<shapes::ResourceStreamQuery>) -> Vec<shapes::ResourceView>;
     #[utoipa::path(
         get,
         path = STREAM_RESOURCES_ROUTE,
@@ -303,20 +308,22 @@ impl ResourceStreamByIdsRequest {
     )
 )]
 pub async fn stream_resources_by_ids_handler(
+    State(resource_store): State<ResourceStore>,
     RequestJson(request): RequestJson<ResourceStreamByIdsRequest>,
 ) -> Result<Json<Vec<v1::ResourceView>>> {
     let (ids, viewer_id) = request.into_ids()?;
-    let views = ResourceStream::from_listed_resource_ids(
-        viewer_id.as_deref(),
-        &ids,
-        <V1 as ApiVersion>::REFERENCE_COUNTS,
-    )
-    .await?
-    .map(|stream| stream.0)
-    .unwrap_or_default()
-    .into_iter()
-    .map(v1::ResourceView::from)
-    .collect();
+    let views = resource_store
+        .by_ids(
+            viewer_id.as_deref(),
+            &ids,
+            <V1 as ApiVersion>::REFERENCE_COUNTS,
+        )
+        .await?
+        .map(|stream| stream.0)
+        .unwrap_or_default()
+        .into_iter()
+        .map(v1::ResourceView::from)
+        .collect();
     Ok(Json(views))
 }
 

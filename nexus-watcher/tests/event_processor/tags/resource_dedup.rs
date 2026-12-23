@@ -2,7 +2,9 @@ use super::resource_utils::{compute_resource_id, count_resource_tags};
 use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::models::resource::view::ResourceView;
+use nexus_common::models::resource::view::ReferenceCounts;
+use nexus_common::models::resource::ResourceStore;
+use nexus_common::models::tag::TagPage;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{PubkyAppTag, PubkyAppUser};
 
@@ -63,8 +65,15 @@ async fn test_resource_tag_multi_user_dedup() -> Result<()> {
         "Should have 2 TAGGED relationships from 2 users"
     );
 
+    let resource_store = ResourceStore::process_wide()?;
     // Verify: Tag aggregation shows 2 taggers
-    let details = ResourceView::get_by_id(&resource_id, None, None, None, None)
+    let details = resource_store
+        .view(
+            &resource_id,
+            TagPage::default(),
+            None,
+            ReferenceCounts::Read,
+        )
         .await?
         .expect("Resource should have a tag list")
         .tags;
