@@ -79,6 +79,26 @@ async fn test_stream_posts_following_with_start_and_end() -> Result<()> {
     Ok(())
 }
 
+/// One followed user wrote the five newest posts, so a page that skipped or cut each author's posts
+/// on its own would differ from this one.
+#[tokio_shared_rt::test(shared)]
+async fn test_stream_posts_following_pages_over_all_authors_together() -> Result<()> {
+    let path = format!("{ROOT_PATH}?observer_id={AMSTERDAM}&source=following&skip=2&limit=4");
+    let body = get_request(&path).await?;
+
+    verify_post_list(
+        vec![
+            "SIJW1TGL5BKG6",
+            "GJMW1TGL5BKG6",
+            "MLOW1TGL5BKH6",
+            "SIJW1TGL5BKG5",
+        ],
+        body,
+    );
+
+    Ok(())
+}
+
 const START_TIME_ERS: usize = 1693824523456;
 const END_TIME_ERS: usize = 1693823567880;
 
