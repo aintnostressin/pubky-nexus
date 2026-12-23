@@ -1,3 +1,4 @@
+use nexus_common::models::event::EventStore;
 use nexus_common::models::user::UserIngestor;
 mod classify;
 mod epoch_metrics;
@@ -274,7 +275,10 @@ impl DefaultEventHandler {
             }
         }?;
 
-        event.to_event_line(homeserver_id).store().await?;
+        let event_store = EventStore::process_wide()?;
+        event_store
+            .append(&event.to_event_line(homeserver_id))
+            .await?;
         Ok(())
     }
 }

@@ -308,3 +308,17 @@ async fn notifications_and_bootstrap_need_no_process_wide_connection() -> Result
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn event_feeds_need_no_process_wide_connection() -> Result<()> {
+    let files_dir = TempDir::new()?;
+    let app = app(&files_dir).await?;
+    for path in ["/v0/events?limit=1", "/v1/resources/changes?limit=1"] {
+        let request = Request::get(path).body(Body::empty())?;
+
+        let response = app.clone().oneshot(request).await?;
+
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+    Ok(())
+}

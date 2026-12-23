@@ -10,7 +10,7 @@ use crate::event_processor::utils::watcher::{
     generate_post_id, retrieve_and_handle_event_line, WatcherTest,
 };
 use anyhow::Result;
-use nexus_common::models::event::EventLine;
+use nexus_common::models::event::{EventLine, EventStore};
 use nexus_common::models::user::Epoch;
 use nexus_watcher::events::retry::{IndexKey, RetryEvent};
 use pubky::{Keypair, ResourcePath};
@@ -19,8 +19,9 @@ use pubky_social_specs::{post_uri_builder as v1_post_uri_builder, PubkyId, Pubky
 
 /// Whether the shared event log holds `line`.
 async fn event_line_stored(line: &str, homeserver_id: &PubkyId) -> Result<bool> {
+    let event_store = EventStore::process_wide()?;
     // Uncapped: the shared event log is append-only and unbounded.
-    let (lines, _) = EventLine::get_from_index(None, usize::MAX).await?;
+    let (lines, _) = event_store.lines(None, usize::MAX).await?;
     // Stored with the key of the homeserver the event was read from
     let stored_line = EventLine::new(line, homeserver_id);
     Ok(lines.iter().any(|stored| stored == stored_line.as_str()))

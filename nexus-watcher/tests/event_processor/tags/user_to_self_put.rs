@@ -5,7 +5,7 @@ use crate::event_processor::{
 };
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::models::event::EventLine;
+use nexus_common::models::event::EventStore;
 use nexus_common::models::tag::{TagPage, TagStore, Tagged};
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{PubkyAppTag, PubkyAppUser};
@@ -37,8 +37,9 @@ async fn test_homeserver_put_tag_user_self() -> Result<()> {
     };
 
     let tag_path = tag.hs_path();
+    let event_store = EventStore::process_wide()?;
     // Uncapped: the shared event log is append-only and unbounded.
-    let (_, events_in_redis_before) = EventLine::get_from_index(None, usize::MAX).await.unwrap();
+    let (_, events_in_redis_before) = event_store.lines(None, usize::MAX).await.unwrap();
 
     // Put tag
     test.put(&user_kp, &tag_path, tag).await?;
@@ -55,7 +56,7 @@ async fn test_homeserver_put_tag_user_self() -> Result<()> {
     assert_eq!(user_tag.taggers[0], user_id);
 
     // CACHE_OP: Check if the tag is correctly cached
-    let (_, events_in_redis_after) = EventLine::get_from_index(None, usize::MAX).await.unwrap();
+    let (_, events_in_redis_after) = event_store.lines(None, usize::MAX).await.unwrap();
     assert!(events_in_redis_after > events_in_redis_before);
     let cache_user_tag = tags
         .cached_tags(Tagged::User(&user_id), TagPage::default())

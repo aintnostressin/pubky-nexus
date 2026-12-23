@@ -7,9 +7,10 @@
 //! `object_path` being the path of the post's address. Rebuilds preserve live appends made
 //! while the graph snapshot is assembled.
 
+use super::EventStore;
 use crate::db::graph::{GraphError, Query};
 use crate::db::kv::{RedisError, RedisResult};
-use crate::db::{get_neo4j_graph, get_redis_conn, release_lock, try_acquire_lock};
+use crate::db::{release_lock, try_acquire_lock};
 use crate::models::error::{ModelError, ModelResult};
 use deadpool_redis::redis::{self, AsyncCommands, Script};
 use futures::TryStreamExt;
@@ -135,118 +136,6 @@ impl ResourceChange {
     fn json(&self) -> RedisResult<String> {
         serde_json::to_string(self).map_err(|e| RedisError::SerializationFailed(Box::new(e)))
     }
-
-    /// Appends the line. A put is appended after its graph write has committed, a del before
-    /// its graph delete: a retry appends either again, and consumers tolerate duplicates.
-    pub async fn store(&self) -> RedisResult<()> {
-        let mut conn = get_redis_conn().await?;
-        APPEND
-            .key(RESOURCE_CHANGES_KEY)
-            .key(EPOCH_KEY)
-            .arg(epoch_seed())
-            .arg(self.json()?)
-            .invoke_async::<()>(&mut conn)
-            .await?;
-        #[cfg(any(test, feature = "test-utils"))]
-        if self.op == ResourceChangeOp::Del {
-            crate::utils::test_utils::feed_del_fault(&self.author)?;
-        }
-        Ok(())
-    }
-
-    /// Append one post's reference changes atomically, in the supplied order.
-    pub async fn store_batch(lines: &[Self]) -> RedisResult<()> {
-        if lines.is_empty() {
-            return Ok(());
-        }
-        static BATCH: LazyLock<Script> = LazyLock::new(|| {
-            Script::new(
-                r"
-            redis.call('SETNX', KEYS[2], ARGV[1])
-            for i = 2, #ARGV do redis.call('RPUSH', KEYS[1], ARGV[i]) end
-        ",
-            )
-        });
-        let raw = lines
-            .iter()
-            .map(Self::json)
-            .collect::<RedisResult<Vec<_>>>()?;
-        BATCH
-            .key(RESOURCE_CHANGES_KEY)
-            .key(EPOCH_KEY)
-            .arg(epoch_seed())
-            .arg(raw)
-            .invoke_async::<()>(&mut get_redis_conn().await?)
-            .await?;
-        #[cfg(any(test, feature = "test-utils"))]
-        if lines.iter().any(|line| line.op == ResourceChangeOp::Del) {
-            crate::utils::test_utils::feed_del_fault(&lines[0].author)?;
-        }
-        Ok(())
-    }
-
-    /// Atomically read the page, epoch and length from one list generation.
-    /// No SETNX or other write occurs here, including on an empty instance.
-    pub async fn get_from_index(
-        cursor: u64,
-        limit: usize,
-    ) -> RedisResult<(ResourceChangesPage, Option<String>, u64)> {
-        let start = cursor.min(i64::MAX as u64);
-        let end = start
-            .saturating_add(limit.saturating_sub(1) as u64)
-            .min(i64::MAX as u64);
-        let mut conn = get_redis_conn().await?;
-        let (epoch, length, raw): (Option<String>, u64, Vec<String>) = READ
-            .key(RESOURCE_CHANGES_KEY)
-            .key(EPOCH_KEY)
-            .arg(if limit == 0 { 1 } else { start })
-            .arg(if limit == 0 { 0 } else { end })
-            .invoke_async(&mut conn)
-            .await?;
-        let lines = raw
-            .into_iter()
-            .map(|line| {
-                serde_json::from_str(&line)
-                    .map_err(|e| RedisError::DeserializationFailed(Box::new(e)))
-            })
-            .collect::<RedisResult<Vec<_>>>()?;
-        let next_cursor = cursor.saturating_add(lines.len() as u64);
-        Ok((ResourceChangesPage { lines, next_cursor }, epoch, length))
-    }
-
-    /// Rebuild from graph edges, then atomically publish with a new epoch.
-    /// The old list's suffix is copied after the snapshot, preserving concurrent
-    /// watcher appends (duplicates are resolved by the consumer's replay key).
-    ///
-    /// A snapshot with no lines does not replace a feed that held lines when the seed started:
-    /// an empty or wrong graph would otherwise reset every consumer. With `allow_empty` it does,
-    /// for a graph whose references were all deleted.
-    pub async fn reseed(allow_empty: bool) -> ModelResult<u64> {
-        let token = pubky::Keypair::random().public_key().to_z32();
-        if !try_acquire_lock(SEED_LOCK, &token, SEED_TTL).await? {
-            return Err(ModelError::from_generic(
-                "Resource changes seed already running",
-            ));
-        }
-        let temp = format!("{RESOURCE_CHANGES_KEY}:Seed:{token}");
-        let result = tokio::time::timeout(
-            Duration::from_secs(3600),
-            seed_inner(&token, &temp, allow_empty),
-        )
-        .await
-        .map_err(ModelError::from_generic)
-        .and_then(|r| r);
-        // Aborted processes leave only expiring temporary data and the old feed.
-        if let Ok(mut conn) = get_redis_conn().await {
-            let _ = conn.del::<_, ()>(&temp).await;
-        }
-        // The lease expires by itself: a failed release must not report a published seed
-        // as failed.
-        if let Err(e) = release_lock(SEED_LOCK, &token).await {
-            warn!(error = %e, "Resource changes seed lease not released; it expires by itself");
-        }
-        result
-    }
 }
 
 /// The put line of one resource tag edge the seed reads, or why it cannot be one: a missing
@@ -266,143 +155,270 @@ fn seed_line(row: &neo4rs::Row) -> ModelResult<ResourceChange> {
     )
 }
 
-async fn seed_inner(token: &str, temp: &str, allow_empty: bool) -> ModelResult<u64> {
-    let mut conn = get_redis_conn().await?;
-    let start: u64 = conn
-        .llen(RESOURCE_CHANGES_KEY)
-        .await
-        .map_err(RedisError::from)?;
-    let graph = get_neo4j_graph()?;
-    let mut rows = graph
-        .execute(Query::new(
-            "resource_changes_seed",
-            r"
-        MATCH (u:User)-[t:TAGGED]->(r:Resource)
-        RETURN elementId(t) AS edge, u.id AS author, r.id AS resource_id, r.uri AS uri,
-               t.label AS label, t.indexed_at AS indexed_at, t.uri AS tag_uri
-        ORDER BY indexed_at, author, tag_uri, resource_id
-    ",
-        ))
-        .await
-        .map_err(GraphError::from)?;
-    let mut batch = Vec::with_capacity(BATCH_SIZE);
-    while let Some(row) = rows.try_next().await.map_err(GraphError::from)? {
-        // One edge that cannot be a line must not stop the seed, which the migration runs
-        let line = match seed_line(&row) {
-            Ok(line) => line,
-            Err(e) => {
-                let edge: Option<String> = row.get("edge").ok();
-                warn!(?edge, error = %e, "Resource changes seed skipped a resource tag edge");
-                continue;
-            }
-        };
-        batch.push(line.json()?);
-        if batch.len() == BATCH_SIZE {
-            write_seed_batch(temp, &batch).await?;
-            batch.clear();
+/// The feed of resource changes.
+impl EventStore {
+    /// Appends the line. A put is appended after its graph write has committed, a del before
+    /// its graph delete: a retry appends either again, and consumers tolerate duplicates.
+    pub async fn append_resource_change(&self, line: &ResourceChange) -> ModelResult<()> {
+        let mut conn = self.cache.connection().await?;
+        APPEND
+            .key(RESOURCE_CHANGES_KEY)
+            .key(EPOCH_KEY)
+            .arg(epoch_seed())
+            .arg(line.json()?)
+            .invoke_async::<()>(&mut conn)
+            .await
+            .map_err(RedisError::from)?;
+        #[cfg(any(test, feature = "test-utils"))]
+        if line.op == ResourceChangeOp::Del {
+            crate::utils::test_utils::feed_del_fault(&line.author)?;
         }
+        Ok(())
     }
-    if !batch.is_empty() {
-        write_seed_batch(temp, &batch).await?;
-    }
-    seed_post_references(temp).await?;
-    publish_seed(token, temp, start, allow_empty)
-        .await
-        .map_err(Into::into)
-}
 
-async fn seed_post_references(temp: &str) -> ModelResult<()> {
-    let mut rows = get_neo4j_graph()?
-        .execute(crate::db::graph::queries::get::resource_changes_post_seed())
-        .await
-        .map_err(GraphError::from)?;
-    let mut batch = Vec::with_capacity(BATCH_SIZE);
-    while let Some(row) = rows.try_next().await.map_err(GraphError::from)? {
-        // As for tags: one reference that cannot be a line must not stop the seed
-        let line: ResourceChange = match row.get("line") {
-            Ok(line) => line,
-            Err(e) => {
-                warn!(error = %e, "Resource changes seed skipped a post reference");
-                continue;
-            }
-        };
-        batch.push(line.json()?);
-        if batch.len() == BATCH_SIZE {
-            write_seed_batch(temp, &batch).await?;
-            batch.clear();
+    /// Append one post's reference changes atomically, in the supplied order.
+    pub async fn append_resource_changes(&self, lines: &[ResourceChange]) -> ModelResult<()> {
+        if lines.is_empty() {
+            return Ok(());
         }
+        static BATCH: LazyLock<Script> = LazyLock::new(|| {
+            Script::new(
+                r"
+            redis.call('SETNX', KEYS[2], ARGV[1])
+            for i = 2, #ARGV do redis.call('RPUSH', KEYS[1], ARGV[i]) end
+        ",
+            )
+        });
+        let raw = lines
+            .iter()
+            .map(ResourceChange::json)
+            .collect::<RedisResult<Vec<_>>>()?;
+        BATCH
+            .key(RESOURCE_CHANGES_KEY)
+            .key(EPOCH_KEY)
+            .arg(epoch_seed())
+            .arg(raw)
+            .invoke_async::<()>(&mut self.cache.connection().await?)
+            .await
+            .map_err(RedisError::from)?;
+        #[cfg(any(test, feature = "test-utils"))]
+        if lines.iter().any(|line| line.op == ResourceChangeOp::Del) {
+            crate::utils::test_utils::feed_del_fault(&lines[0].author)?;
+        }
+        Ok(())
     }
-    if !batch.is_empty() {
-        write_seed_batch(temp, &batch).await?;
+
+    /// Atomically read the page, epoch and length from one list generation.
+    /// No SETNX or other write occurs here, including on an empty instance.
+    pub async fn resource_changes(
+        &self,
+        cursor: u64,
+        limit: usize,
+    ) -> ModelResult<(ResourceChangesPage, Option<String>, u64)> {
+        let start = cursor.min(i64::MAX as u64);
+        let end = start
+            .saturating_add(limit.saturating_sub(1) as u64)
+            .min(i64::MAX as u64);
+        let mut conn = self.cache.connection().await?;
+        let (epoch, length, raw): (Option<String>, u64, Vec<String>) = READ
+            .key(RESOURCE_CHANGES_KEY)
+            .key(EPOCH_KEY)
+            .arg(if limit == 0 { 1 } else { start })
+            .arg(if limit == 0 { 0 } else { end })
+            .invoke_async(&mut conn)
+            .await
+            .map_err(RedisError::from)?;
+        let lines = raw
+            .into_iter()
+            .map(|line| {
+                serde_json::from_str(&line)
+                    .map_err(|e| RedisError::DeserializationFailed(Box::new(e)))
+            })
+            .collect::<RedisResult<Vec<_>>>()?;
+        let next_cursor = cursor.saturating_add(lines.len() as u64);
+        Ok((ResourceChangesPage { lines, next_cursor }, epoch, length))
     }
-    Ok(())
-}
 
-async fn write_seed_batch(temp: &str, batch: &[String]) -> RedisResult<()> {
-    let mut conn = get_redis_conn().await?;
-    redis::pipe()
-        .atomic()
-        .cmd("RPUSH")
-        .arg(temp)
-        .arg(batch)
-        .ignore()
-        .cmd("EXPIRE")
-        .arg(temp)
-        .arg(SEED_TTL)
-        .ignore()
-        .query_async::<()>(&mut conn)
-        .await?;
-    Ok(())
-}
-
-async fn publish_seed(token: &str, temp: &str, start: u64, allow_empty: bool) -> RedisResult<u64> {
-    static PUBLISH: LazyLock<Script> = LazyLock::new(|| {
-        Script::new(
-            r"
-        if redis.call('GET', KEYS[4]) ~= ARGV[1] then
-            return redis.error_reply('Resource changes seed lease expired')
-        end
-        local length = redis.call('LLEN', KEYS[1])
-        if length < tonumber(ARGV[2]) then
-            return redis.error_reply('Resource changes feed was truncated during seed')
-        end
-        if ARGV[4] ~= '1' and tonumber(ARGV[2]) > 0 and redis.call('EXISTS', KEYS[3]) == 0 then
-            return redis.error_reply('Resource changes seed found no references while the feed '
-                .. 'holds ' .. ARGV[2] .. ' lines: run resource-changes-seed-empty to publish it')
-        end
-        for offset = tonumber(ARGV[2]), length - 1, 1000 do
-            local tail = redis.call('LRANGE', KEYS[1], offset, math.min(offset + 999, length - 1))
-            redis.call('RPUSH', KEYS[3], unpack(tail))
-        end
-        if redis.call('EXISTS', KEYS[3]) == 1 then
-            redis.call('RENAME', KEYS[3], KEYS[1])
-            redis.call('PERSIST', KEYS[1])
-        else
-            redis.call('DEL', KEYS[1])
-        end
-        redis.call('SETNX', KEYS[2], ARGV[3])
-        redis.call('INCR', KEYS[2])
-        return redis.call('LLEN', KEYS[1])
-    ",
+    /// Rebuild from graph edges, then atomically publish with a new epoch.
+    /// The old list's suffix is copied after the snapshot, preserving concurrent
+    /// watcher appends (duplicates are resolved by the consumer's replay key).
+    ///
+    /// A snapshot with no lines does not replace a feed that held lines when the seed started:
+    /// an empty or wrong graph would otherwise reset every consumer. With `allow_empty` it does,
+    /// for a graph whose references were all deleted.
+    pub async fn reseed_resource_changes(&self, allow_empty: bool) -> ModelResult<u64> {
+        let token = pubky::Keypair::random().public_key().to_z32();
+        if !try_acquire_lock(&*self.cache, SEED_LOCK, &token, SEED_TTL).await? {
+            return Err(ModelError::from_generic(
+                "Resource changes seed already running",
+            ));
+        }
+        let temp = format!("{RESOURCE_CHANGES_KEY}:Seed:{token}");
+        let result = tokio::time::timeout(
+            Duration::from_secs(3600),
+            self.seed(&token, &temp, allow_empty),
         )
-    });
-    let mut conn = get_redis_conn().await?;
-    Ok(PUBLISH
-        .key(RESOURCE_CHANGES_KEY)
-        .key(EPOCH_KEY)
-        .key(temp)
-        .key(SEED_LOCK)
-        .arg(token)
-        .arg(start)
-        .arg(epoch_seed())
-        .arg(if allow_empty { "1" } else { "0" })
-        .invoke_async(&mut conn)
-        .await?)
+        .await
+        .map_err(ModelError::from_generic)
+        .and_then(|r| r);
+        // Aborted processes leave only expiring temporary data and the old feed.
+        if let Ok(mut conn) = self.cache.connection().await {
+            let _ = conn.del::<_, ()>(&temp).await;
+        }
+        // The lease expires by itself: a failed release must not report a published seed
+        // as failed.
+        if let Err(e) = release_lock(&*self.cache, SEED_LOCK, &token).await {
+            warn!(error = %e, "Resource changes seed lease not released; it expires by itself");
+        }
+        result
+    }
+
+    async fn seed(&self, token: &str, temp: &str, allow_empty: bool) -> ModelResult<u64> {
+        let mut conn = self.cache.connection().await?;
+        let start: u64 = conn
+            .llen(RESOURCE_CHANGES_KEY)
+            .await
+            .map_err(RedisError::from)?;
+        let mut rows = self
+            .graph
+            .execute(Query::new(
+                "resource_changes_seed",
+                r"
+            MATCH (u:User)-[t:TAGGED]->(r:Resource)
+            RETURN elementId(t) AS edge, u.id AS author, r.id AS resource_id, r.uri AS uri,
+                   t.label AS label, t.indexed_at AS indexed_at, t.uri AS tag_uri
+            ORDER BY indexed_at, author, tag_uri, resource_id
+        ",
+            ))
+            .await
+            .map_err(GraphError::from)?;
+        let mut batch = Vec::with_capacity(BATCH_SIZE);
+        while let Some(row) = rows.try_next().await.map_err(GraphError::from)? {
+            // One edge that cannot be a line must not stop the seed, which the migration runs
+            let line = match seed_line(&row) {
+                Ok(line) => line,
+                Err(e) => {
+                    let edge: Option<String> = row.get("edge").ok();
+                    warn!(?edge, error = %e, "Resource changes seed skipped a resource tag edge");
+                    continue;
+                }
+            };
+            batch.push(line.json()?);
+            if batch.len() == BATCH_SIZE {
+                self.write_seed_batch(temp, &batch).await?;
+                batch.clear();
+            }
+        }
+        if !batch.is_empty() {
+            self.write_seed_batch(temp, &batch).await?;
+        }
+        self.seed_post_references(temp).await?;
+        self.publish_seed(token, temp, start, allow_empty)
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn seed_post_references(&self, temp: &str) -> ModelResult<()> {
+        let mut rows = self
+            .graph
+            .execute(crate::db::graph::queries::get::resource_changes_post_seed())
+            .await
+            .map_err(GraphError::from)?;
+        let mut batch = Vec::with_capacity(BATCH_SIZE);
+        while let Some(row) = rows.try_next().await.map_err(GraphError::from)? {
+            // As for tags: one reference that cannot be a line must not stop the seed
+            let line: ResourceChange = match row.get("line") {
+                Ok(line) => line,
+                Err(e) => {
+                    warn!(error = %e, "Resource changes seed skipped a post reference");
+                    continue;
+                }
+            };
+            batch.push(line.json()?);
+            if batch.len() == BATCH_SIZE {
+                self.write_seed_batch(temp, &batch).await?;
+                batch.clear();
+            }
+        }
+        if !batch.is_empty() {
+            self.write_seed_batch(temp, &batch).await?;
+        }
+        Ok(())
+    }
+
+    async fn write_seed_batch(&self, temp: &str, batch: &[String]) -> RedisResult<()> {
+        let mut conn = self.cache.connection().await?;
+        redis::pipe()
+            .atomic()
+            .cmd("RPUSH")
+            .arg(temp)
+            .arg(batch)
+            .ignore()
+            .cmd("EXPIRE")
+            .arg(temp)
+            .arg(SEED_TTL)
+            .ignore()
+            .query_async::<()>(&mut conn)
+            .await?;
+        Ok(())
+    }
+
+    async fn publish_seed(
+        &self,
+        token: &str,
+        temp: &str,
+        start: u64,
+        allow_empty: bool,
+    ) -> RedisResult<u64> {
+        static PUBLISH: LazyLock<Script> = LazyLock::new(|| {
+            Script::new(
+                r"
+            if redis.call('GET', KEYS[4]) ~= ARGV[1] then
+                return redis.error_reply('Resource changes seed lease expired')
+            end
+            local length = redis.call('LLEN', KEYS[1])
+            if length < tonumber(ARGV[2]) then
+                return redis.error_reply('Resource changes feed was truncated during seed')
+            end
+            if ARGV[4] ~= '1' and tonumber(ARGV[2]) > 0 and redis.call('EXISTS', KEYS[3]) == 0 then
+                return redis.error_reply('Resource changes seed found no references while the feed '
+                    .. 'holds ' .. ARGV[2] .. ' lines: run resource-changes-seed-empty to publish it')
+            end
+            for offset = tonumber(ARGV[2]), length - 1, 1000 do
+                local tail = redis.call('LRANGE', KEYS[1], offset, math.min(offset + 999, length - 1))
+                redis.call('RPUSH', KEYS[3], unpack(tail))
+            end
+            if redis.call('EXISTS', KEYS[3]) == 1 then
+                redis.call('RENAME', KEYS[3], KEYS[1])
+                redis.call('PERSIST', KEYS[1])
+            else
+                redis.call('DEL', KEYS[1])
+            end
+            redis.call('SETNX', KEYS[2], ARGV[3])
+            redis.call('INCR', KEYS[2])
+            return redis.call('LLEN', KEYS[1])
+        ",
+            )
+        });
+        let mut conn = self.cache.connection().await?;
+        Ok(PUBLISH
+            .key(RESOURCE_CHANGES_KEY)
+            .key(EPOCH_KEY)
+            .key(temp)
+            .key(SEED_LOCK)
+            .arg(token)
+            .arg(start)
+            .arg(epoch_seed())
+            .arg(if allow_empty { "1" } else { "0" })
+            .invoke_async(&mut conn)
+            .await?)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::{get_neo4j_graph, get_redis_cache, get_redis_conn};
     use crate::{StackConfig, StackManager};
 
     fn tag(author: &str, id: &str, at: i64) -> ResourceChange {
@@ -468,7 +484,8 @@ mod tests {
         StackManager::setup(&StackConfig::default()).await?;
         let mut conn = get_redis_conn().await?;
         let _: () = conn.del(&[RESOURCE_CHANGES_KEY, EPOCH_KEY]).await?;
-        let (page, epoch, length) = ResourceChange::get_from_index(0, 1000).await?;
+        let event_store = EventStore::process_wide()?;
+        let (page, epoch, length) = event_store.resource_changes(0, 1000).await?;
         assert!(page.lines.is_empty());
         assert_eq!(page.next_cursor, 0);
         assert_eq!((epoch, length), (None, 0));
@@ -480,36 +497,34 @@ mod tests {
 
         let author = pubky::Keypair::random().public_key().to_z32();
         let first = tag(&author, "one", 10);
-        first.store().await?;
+        event_store.append_resource_change(&first).await?;
         let mut deleted = first.clone();
         deleted.op = ResourceChangeOp::Del;
         deleted.at = 11;
-        deleted.store().await?;
-        let (page, epoch, length) = ResourceChange::get_from_index(0, 1).await?;
+        event_store.append_resource_change(&deleted).await?;
+        let (page, epoch, length) = event_store.resource_changes(0, 1).await?;
         assert_eq!(page.lines, std::slice::from_ref(&first));
         assert_eq!(page.next_cursor, 1);
         assert_eq!(length, 2);
-        let next = ResourceChange::get_from_index(page.next_cursor, 1).await?;
+        let next = event_store.resource_changes(page.next_cursor, 1).await?;
         assert_eq!(next.0.lines, std::slice::from_ref(&deleted));
         assert_eq!(next.0.next_cursor, 2);
         assert_eq!(next.1, epoch);
-        assert!(ResourceChange::get_from_index(2, 1000)
+        assert!(event_store
+            .resource_changes(2, 1000)
             .await?
             .0
             .lines
             .is_empty());
         assert_eq!(
-            ResourceChange::get_from_index(u64::MAX, 1000)
+            event_store
+                .resource_changes(u64::MAX, 1000)
                 .await?
                 .0
                 .next_cursor,
             u64::MAX
         );
-        assert!(ResourceChange::get_from_index(0, 0)
-            .await?
-            .0
-            .lines
-            .is_empty());
+        assert!(event_store.resource_changes(0, 0).await?.0.lines.is_empty());
 
         let graph = get_neo4j_graph()?;
         let second = tag(&author, "two", 20);
@@ -536,8 +551,8 @@ mod tests {
                 )
                 .await?;
         }
-        ResourceChange::reseed(false).await?;
-        let (seeded, new_epoch, length) = ResourceChange::get_from_index(0, 1000).await?;
+        event_store.reseed_resource_changes(false).await?;
+        let (seeded, new_epoch, length) = event_store.resource_changes(0, 1000).await?;
         assert_ne!(new_epoch, epoch);
         assert_eq!(length as usize, seeded.lines.len());
         // The seed writes the tag lines in edge time order, then the post reference lines in
@@ -553,30 +568,34 @@ mod tests {
         // released before any assertion or error return, so a failure leaves no seed blocked.
         let token = format!("feed-test-{author}");
         let temp = format!("{RESOURCE_CHANGES_KEY}:Seed:{token}");
-        assert!(try_acquire_lock(SEED_LOCK, &token, SEED_TTL).await?);
+        assert!(try_acquire_lock(&*get_redis_cache()?, SEED_LOCK, &token, SEED_TTL).await?);
         let leased = async {
             let start: u64 = conn.llen(RESOURCE_CHANGES_KEY).await?;
-            write_seed_batch(&temp, &[first.json()?]).await?;
-            deleted.store().await?;
-            let before = ResourceChange::get_from_index(0, 1000).await?;
-            let wrong_token = publish_seed("wrong-token", &temp, start, false).await;
-            let after_wrong_token = ResourceChange::get_from_index(0, 1000).await?.0.lines;
-            let published = publish_seed(&token, &temp, start, false).await;
+            event_store
+                .write_seed_batch(&temp, &[first.json()?])
+                .await?;
+            event_store.append_resource_change(&deleted).await?;
+            let before = event_store.resource_changes(0, 1000).await?;
+            let wrong_token = event_store
+                .publish_seed("wrong-token", &temp, start, false)
+                .await;
+            let after_wrong_token = event_store.resource_changes(0, 1000).await?.0.lines;
+            let published = event_store.publish_seed(&token, &temp, start, false).await;
             Ok::<_, crate::types::DynError>((before, wrong_token, after_wrong_token, published))
         }
         .await;
-        release_lock(SEED_LOCK, &token).await?;
+        release_lock(&*get_redis_cache()?, SEED_LOCK, &token).await?;
         let (before, wrong_token, after_wrong_token, published) = leased?;
         assert_eq!(before.1, new_epoch, "staging must not publish early");
         assert!(wrong_token.is_err());
         assert_eq!(after_wrong_token, before.0.lines);
         assert_eq!(published?, 2);
-        let after = ResourceChange::get_from_index(0, 1000).await?;
+        let after = event_store.resource_changes(0, 1000).await?;
         assert_eq!(after.0.lines, [first, deleted]);
         assert_ne!(after.1, before.1);
 
         graph.run(Query::new("cleanup_feed_test", "MATCH (u:User {id: $author}) OPTIONAL MATCH (u)-[:TAGGED]->(r:Resource) DETACH DELETE r, u").param("author", author)).await?;
-        ResourceChange::reseed(false).await?;
+        event_store.reseed_resource_changes(false).await?;
         Ok(())
     }
 
@@ -622,8 +641,9 @@ mod tests {
                 .param("edges", edges as i64),
             )
             .await?;
-        let length = ResourceChange::reseed(false).await?;
-        let (seeded, _, read) = ResourceChange::get_from_index(0, usize::MAX).await?;
+        let event_store = EventStore::process_wide()?;
+        let length = event_store.reseed_resource_changes(false).await?;
+        let (seeded, _, read) = event_store.resource_changes(0, usize::MAX).await?;
         assert_eq!((read, seeded.lines.len() as u64), (length, length));
         let own: Vec<_> = seeded
             .lines
@@ -650,26 +670,30 @@ mod tests {
             .collect();
         // The lease is released before any assertion or error return, so a failure leaves no
         // seed blocked
-        assert!(try_acquire_lock(SEED_LOCK, &token, SEED_TTL).await?);
+        assert!(try_acquire_lock(&*get_redis_cache()?, SEED_LOCK, &token, SEED_TTL).await?);
         let leased = async {
             let start: u64 = conn.llen(RESOURCE_CHANGES_KEY).await?;
-            write_seed_batch(&temp, &[snapshot.json()?]).await?;
+            event_store
+                .write_seed_batch(&temp, &[snapshot.json()?])
+                .await?;
             let json = appended
                 .iter()
                 .map(ResourceChange::json)
                 .collect::<RedisResult<Vec<_>>>()?;
             let _: () = conn.rpush(RESOURCE_CHANGES_KEY, &json).await?;
-            Ok::<_, crate::types::DynError>(publish_seed(&token, &temp, start, false).await)
+            Ok::<_, crate::types::DynError>(
+                event_store.publish_seed(&token, &temp, start, false).await,
+            )
         }
         .await;
-        release_lock(SEED_LOCK, &token).await?;
+        release_lock(&*get_redis_cache()?, SEED_LOCK, &token).await?;
         assert_eq!(leased??, 2501);
-        let (published, _, _) = ResourceChange::get_from_index(0, usize::MAX).await?;
+        let (published, _, _) = event_store.resource_changes(0, usize::MAX).await?;
         assert_eq!(published.lines[0], snapshot);
         assert_eq!(published.lines[1..], appended[..]);
 
         graph.run(Query::new("cleanup_feed_test", "MATCH (u:User {id: $author}) OPTIONAL MATCH (u)-[:TAGGED]->(r:Resource) DETACH DELETE r, u").param("author", author)).await?;
-        ResourceChange::reseed(false).await?;
+        event_store.reseed_resource_changes(false).await?;
         Ok(())
     }
 
@@ -680,25 +704,28 @@ mod tests {
         StackManager::setup(&StackConfig::default()).await?;
         let mut conn = get_redis_conn().await?;
         let author = pubky::Keypair::random().public_key().to_z32();
-        tag(&author, "kept", 1).store().await?;
-        let before = ResourceChange::get_from_index(0, usize::MAX).await?;
+        let event_store = EventStore::process_wide()?;
+        event_store
+            .append_resource_change(&tag(&author, "kept", 1))
+            .await?;
+        let before = event_store.resource_changes(0, usize::MAX).await?;
         let token = format!("feed-test-{author}");
         let temp = format!("{RESOURCE_CHANGES_KEY}:Seed:{token}");
         // The lease is released before any assertion or error return
-        assert!(try_acquire_lock(SEED_LOCK, &token, SEED_TTL).await?);
+        assert!(try_acquire_lock(&*get_redis_cache()?, SEED_LOCK, &token, SEED_TTL).await?);
         let leased = async {
             let start: u64 = conn.llen(RESOURCE_CHANGES_KEY).await?;
             // A snapshot that read no references, as from an empty or wrong graph
-            let refused = publish_seed(&token, &temp, start, false).await;
-            let after_refusal = ResourceChange::get_from_index(0, usize::MAX).await?;
+            let refused = event_store.publish_seed(&token, &temp, start, false).await;
+            let after_refusal = event_store.resource_changes(0, usize::MAX).await?;
             // Allowed explicitly, it publishes the empty feed under a new epoch
-            let allowed = publish_seed(&token, &temp, start, true).await;
-            let after_allowed = ResourceChange::get_from_index(0, usize::MAX).await?;
+            let allowed = event_store.publish_seed(&token, &temp, start, true).await;
+            let after_allowed = event_store.resource_changes(0, usize::MAX).await?;
             Ok::<_, crate::types::DynError>((start, refused, after_refusal, allowed, after_allowed))
         }
         .await;
-        release_lock(SEED_LOCK, &token).await?;
-        ResourceChange::reseed(false).await?;
+        release_lock(&*get_redis_cache()?, SEED_LOCK, &token).await?;
+        event_store.reseed_resource_changes(false).await?;
 
         let (start, refused, after_refusal, allowed, after_allowed) = leased?;
         assert!(start > 0);

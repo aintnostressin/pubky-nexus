@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use nexus_common::db::get_neo4j_graph;
 use nexus_common::db::graph::Query;
-use nexus_common::models::event::EventLine;
+use nexus_common::models::event::{EventLine, EventStore};
 use nexus_common::types::DynError;
 use pubky_social_specs::legacy_v0::{ExtendedParsedUri, Resource};
 use std::collections::BTreeMap;
@@ -189,9 +189,9 @@ impl Migration for UriBackfill1791196997 {
         let mut lines_read: u64 = 0;
         let mut edges_matched: u64 = 0;
         let mut users_matched: u64 = 0;
+        let event_store = EventStore::process_wide()?;
         loop {
-            let (lines, next_cursor) =
-                EventLine::get_from_index(Some(cursor), EVENT_PAGE_SIZE).await?;
+            let (lines, next_cursor) = event_store.lines(Some(cursor), EVENT_PAGE_SIZE).await?;
             if lines.is_empty() {
                 break;
             }

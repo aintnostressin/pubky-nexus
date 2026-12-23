@@ -7,6 +7,7 @@ use nexus_common::db::OperationOutcome;
 use nexus_common::models::event::resource_changes::{
     ResourceChange, ResourceChangeKind, ResourceChangeOp,
 };
+use nexus_common::models::event::EventStore;
 use nexus_common::models::resource::tag::TagResource;
 use nexus_common::universal_tag::normalize::{normalize_uri, resource_id};
 use nexus_watcher::EventProcessorError;
@@ -17,8 +18,9 @@ use pubky_social_specs::legacy_v0::{
 
 async fn authored_since(author: &str, mut cursor: u64) -> Result<Vec<ResourceChange>> {
     let mut lines = Vec::new();
+    let event_store = EventStore::process_wide()?;
     loop {
-        let (page, _, _) = ResourceChange::get_from_index(cursor, 1000).await?;
+        let (page, _, _) = event_store.resource_changes(cursor, 1000).await?;
         if page.lines.is_empty() {
             break;
         }
@@ -59,7 +61,8 @@ async fn test_resource_changes_put_del_and_replay() -> Result<()> {
     let author = test
         .create_user(&key, &test_user("Reference feed", "feed"))
         .await?;
-    let (_, _, start) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, _, start) = event_store.resource_changes(0, 0).await?;
     let handler = test.event_processor_runner.event_handler.clone();
     for target in [
         format!("HTTPS://Example.COM:443/feed/{author}#fragment"),
@@ -127,7 +130,8 @@ async fn test_resource_changes_recovers_put_after_graph_commit() -> Result<()> {
     let author = test
         .create_user(&key, &test_user("Interrupted reference", "feed"))
         .await?;
-    let (_, _, start) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, _, start) = event_store.resource_changes(0, 0).await?;
     test = test.remove_event_processing().await;
     let tag = PubkyAppTag::new(
         format!("https://example.com/interrupted/{author}"),
@@ -212,7 +216,8 @@ async fn test_resource_changes_excludes_posts_and_users() -> Result<()> {
     let (post_id, post_path) = test
         .create_post(&key, &short_post("Known reference"))
         .await?;
-    let (_, _, start) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, _, start) = event_store.resource_changes(0, 0).await?;
     for target in [
         post_uri_builder(author.clone(), post_id),
         user_uri_builder(author.clone()),
@@ -243,7 +248,8 @@ async fn test_resource_changes_equivalent_tag_files_share_one_reference() -> Res
     let author = test
         .create_user(&key, &test_user("Equivalent tags", "feed"))
         .await?;
-    let (_, _, start) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, _, start) = event_store.resource_changes(0, 0).await?;
     let handler = test.event_processor_runner.event_handler.clone();
     // Distinct file IDs, one normalized target: both land on one TAGGED edge.
     let files: Vec<(String, ResourcePath, String)> = ["a", "b"]
@@ -323,7 +329,8 @@ async fn test_resource_changes_a_tag_and_its_v1_copy_share_one_reference() -> Re
     let author = test
         .create_user(&key, &test_user("Tag copies", "feed"))
         .await?;
-    let (_, _, start) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, _, start) = event_store.resource_changes(0, 0).await?;
     let handler = test.event_processor_runner.event_handler.clone();
     let target = format!("https://example.com/copied/{author}");
 
@@ -561,7 +568,8 @@ async fn test_resource_tag_delete_waits_for_the_tagger_lock() -> Result<()> {
     let author = test
         .create_user(&key, &test_user("Tag lock", "feed"))
         .await?;
-    let (_, _, start) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, _, start) = event_store.resource_changes(0, 0).await?;
     let target = format!("https://example.com/tag-lock/{author}");
     let tag = PubkyAppTag::new(target.clone(), "steps".into());
     let id = tag.create_id();
@@ -634,7 +642,8 @@ async fn test_resource_tag_put_waits_for_the_tagger_lock() -> Result<()> {
     let author = test
         .create_user(&key, &test_user("Tag put lock", "feed"))
         .await?;
-    let (_, _, start) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, _, start) = event_store.resource_changes(0, 0).await?;
     let target = format!("https://example.com/tag-put-lock/{author}");
     let id = PubkyAppTag::new(target.clone(), "steps".into()).create_id();
     let input = TagInput {
@@ -683,6 +692,7 @@ async fn test_resource_tag_put_and_delete_agree_in_either_order() -> Result<()> 
     let author = test
         .create_user(&key, &test_user("Tag orders", "feed"))
         .await?;
+    let event_store = EventStore::process_wide()?;
     for (n, (existing, steps)) in [
         (false, [TagStep::Put, TagStep::Del]),
         (false, [TagStep::Del, TagStep::Put]),
@@ -693,7 +703,7 @@ async fn test_resource_tag_put_and_delete_agree_in_either_order() -> Result<()> 
     .enumerate()
     {
         let target = format!("https://example.com/tag-orders/{n}/{author}");
-        let (_, _, start) = ResourceChange::get_from_index(0, 0).await?;
+        let (_, _, start) = event_store.resource_changes(0, 0).await?;
         if existing {
             run_tag_steps(&author, &target, &[TagStep::Put]).await?;
         }
@@ -715,7 +725,8 @@ async fn test_resource_tag_put_delete_put_leaves_the_reference_live() -> Result<
     let author = test
         .create_user(&key, &test_user("Tag three handlers", "feed"))
         .await?;
-    let (_, _, start) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, _, start) = event_store.resource_changes(0, 0).await?;
     let target = format!("https://example.com/tag-three/{author}");
     run_tag_steps(&author, &target, &[TagStep::Put]).await?;
     run_tag_steps(
@@ -746,7 +757,8 @@ async fn test_resource_changes_delete_ignores_a_bad_stored_address() -> Result<(
     let author = test
         .create_user(&key, &test_user("Bad stored address", "feed"))
         .await?;
-    let (_, _, start) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, _, start) = event_store.resource_changes(0, 0).await?;
     let target = format!("https://example.com/bad-stored-address/{author}");
     let tag = PubkyAppTag::new(target.clone(), "steps".into());
     let path = format!("/pub/pubky.app/tags/{}", tag.create_id());
@@ -859,7 +871,8 @@ async fn test_resource_tag_target_over_the_cap_is_rejected() -> Result<()> {
     let author = test
         .create_user(&key, &test_user("Long target", "feed"))
         .await?;
-    let (_, _, start) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, _, start) = event_store.resource_changes(0, 0).await?;
     let handler = test.event_processor_runner.event_handler.clone();
     let prefix = format!("https://example.com/long-target/{author}/");
     let target = |length: usize| format!("{prefix}{}", "a".repeat(length - prefix.len()));
@@ -918,7 +931,8 @@ async fn test_resource_changes_one_taggers_delete_leaves_anothers_tag() -> Resul
     let bob = test
         .create_user(&bob_key, &test_user("Two taggers Bob", "feed"))
         .await?;
-    let (_, _, start) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, _, start) = event_store.resource_changes(0, 0).await?;
     let target = format!("https://example.com/two-taggers/{alice}");
     let tag = PubkyAppTag::new(target.clone(), "steps".into());
     let path = format!("/pub/pubky.app/tags/{}", tag.create_id());
@@ -943,7 +957,7 @@ async fn test_resource_changes_one_taggers_delete_leaves_anothers_tag() -> Resul
     let mut lines = Vec::new();
     let mut cursor = start;
     loop {
-        let (page, _, _) = ResourceChange::get_from_index(cursor, 1000).await?;
+        let (page, _, _) = event_store.resource_changes(cursor, 1000).await?;
         if page.lines.is_empty() {
             break;
         }
@@ -999,7 +1013,8 @@ async fn test_resource_changes_delete_retry_after_its_append_deletes_the_edge() 
     let author = test
         .create_user(&key, &test_user("Delete retry", "feed"))
         .await?;
-    let (_, _, start) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, _, start) = event_store.resource_changes(0, 0).await?;
     let target = format!("https://example.com/delete-retry/{author}");
     run_tag_steps(&author, &target, &[TagStep::Put]).await?;
 
@@ -1059,11 +1074,12 @@ async fn test_resource_changes_reseed_gives_one_put_per_edge() -> Result<()> {
     run_tag_steps(&alice, &gone, &[TagStep::Put, TagStep::Del]).await?;
     run_tag_steps(&alice, &twice, &[TagStep::Put, TagStep::Put]).await?;
     let ours = |line: &ResourceChange| line.author == alice || line.author == bob;
-    let (handled, _, _) = ResourceChange::get_from_index(0, usize::MAX).await?;
+    let event_store = EventStore::process_wide()?;
+    let (handled, _, _) = event_store.resource_changes(0, usize::MAX).await?;
     let handled: Vec<_> = handled.lines.into_iter().filter(ours).collect();
 
-    ResourceChange::reseed(false).await?;
-    let (seeded, _, _) = ResourceChange::get_from_index(0, usize::MAX).await?;
+    event_store.reseed_resource_changes(false).await?;
+    let (seeded, _, _) = event_store.resource_changes(0, usize::MAX).await?;
     let seeded: Vec<_> = seeded.lines.into_iter().filter(ours).collect();
     assert!(seeded.iter().all(|line| line.op == ResourceChangeOp::Put));
     let keys: Vec<_> = seeded

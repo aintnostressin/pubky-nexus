@@ -1,3 +1,4 @@
+use nexus_common::models::event::EventStore;
 use nexus_common::models::notification::NotificationStore;
 use std::ops::Deref;
 use std::path::PathBuf;
@@ -25,6 +26,8 @@ pub trait WebApiContext: Send + Sync {
     fn follow_store(&self) -> &FollowStore;
 
     fn notification_store(&self) -> &NotificationStore;
+
+    fn event_store(&self) -> &EventStore;
 
     fn post_store(&self) -> &PostStore;
 
@@ -59,6 +62,7 @@ struct ApiDependencies {
     file_store: FileStore,
     follow_store: FollowStore,
     notification_store: NotificationStore,
+    event_store: EventStore,
     post_store: PostStore,
     post_stream_store: PostStreamStore,
     tag_store: TagStore,
@@ -82,6 +86,10 @@ impl WebApiContext for ApiDependencies {
 
     fn notification_store(&self) -> &NotificationStore {
         &self.notification_store
+    }
+
+    fn event_store(&self) -> &EventStore {
+        &self.event_store
     }
 
     fn post_store(&self) -> &PostStore {
@@ -143,6 +151,7 @@ impl AppState {
     ) -> Self {
         let file_store = FileStore::new(graph.clone());
         let notification_store = NotificationStore::new(graph.clone(), cache.clone());
+        let event_store = EventStore::new(graph.clone(), cache.clone());
         let post_stream_store = PostStreamStore::new(graph.clone(), cache.clone());
         let tag_store = TagStore::new(graph.clone(), cache.clone());
         let user_store = UserStore::new(graph.clone(), cache.clone());
@@ -159,6 +168,7 @@ impl AppState {
             file_store,
             follow_store: FollowStore::new(graph.clone(), cache.clone()),
             notification_store,
+            event_store,
             post_store: PostStore::new(graph, cache),
             post_stream_store,
             tag_store,
@@ -207,6 +217,12 @@ impl FromRef<AppState> for FollowStore {
 impl FromRef<AppState> for NotificationStore {
     fn from_ref(state: &AppState) -> Self {
         state.notification_store().clone()
+    }
+}
+
+impl FromRef<AppState> for EventStore {
+    fn from_ref(state: &AppState) -> Self {
+        state.event_store().clone()
     }
 }
 

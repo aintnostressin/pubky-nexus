@@ -1,7 +1,8 @@
 use crate::migrations::manager::Migration;
 use async_trait::async_trait;
 use nexus_common::db::graph::Query;
-use nexus_common::db::{fetch_all_rows_from_graph, get_redis_conn, RedisOps};
+use nexus_common::db::kv::lists as redis_lists;
+use nexus_common::db::{fetch_all_rows_from_graph, get_redis_cache, get_redis_conn};
 use nexus_common::models::event::EventLine;
 use nexus_common::types::DynError;
 use pubky_social_specs::PubkyId;
@@ -81,8 +82,8 @@ const EVENT_LISTS: Lists<'static> = Lists {
 };
 
 /// The Redis key of `list`.
-async fn list_key(list: &str) -> String {
-    format!("{}:{list}", EventLine::prefix().await)
+fn list_key(list: &str) -> String {
+    format!("{}:{list}", EventLine::PREFIX)
 }
 
 /// The user in the address of a stored `METHOD pubky://<user_id>/<path>` line, keyed or not.
@@ -175,7 +176,7 @@ async fn append_if_length(list: &str, length: usize, lines: &[String]) -> Result
     );
 
     let mut invocation = script.prepare_invoke();
-    invocation.key(list_key(list).await).arg(length);
+    invocation.key(list_key(list)).arg(length);
     for line in lines {
         invocation.arg(line);
     }
@@ -228,9 +229,9 @@ async fn swap_if_caught_up(lists: &Lists<'_>) -> Result<Swap, DynError> {
 
     let mut conn = get_redis_conn().await?;
     let outcome: String = script
-        .key(list_key(lists.live).await)
-        .key(list_key(lists.copy).await)
-        .key(list_key(lists.original).await)
+        .key(list_key(lists.live))
+        .key(list_key(lists.copy))
+        .key(list_key(lists.original))
         .invoke_async(&mut conn)
         .await?;
     match outcome.as_str() {
@@ -305,7 +306,7 @@ impl Swap {
 async fn list_length(list: &str) -> Result<usize, DynError> {
     let mut conn = get_redis_conn().await?;
     Ok(redis::cmd("LLEN")
-        .arg(list_key(list).await)
+        .arg(list_key(list))
         .query_async(&mut conn)
         .await?)
 }
@@ -314,9 +315,15 @@ async fn list_length(list: &str) -> Result<usize, DynError> {
 /// start at: the length of the copy.
 async fn uncopied_page(lists: &Lists<'_>) -> Result<(usize, Vec<String>), DynError> {
     let copied = list_length(lists.copy).await?;
-    let lines = EventLine::try_from_index_list(&[lists.live], Some(copied), Some(EVENT_PAGE_SIZE))
-        .await?
-        .unwrap_or_default();
+    let lines = redis_lists::get_range(
+        &*get_redis_cache()?,
+        EventLine::PREFIX,
+        lists.live,
+        Some(copied),
+        Some(EVENT_PAGE_SIZE),
+    )
+    .await?
+    .unwrap_or_default();
     Ok((copied, lines))
 }
 
@@ -397,11 +404,11 @@ impl Migration for EventLineHomeserverBackfill1794005092 {
                 "EventLineHomeserverBackfill migration: complete — {read} event lines copied, \
                  {keyed} given a homeserver, {left} left without one. The list as it was is \
                  kept in {}",
-                list_key(EVENT_LISTS.original).await
+                list_key(EVENT_LISTS.original)
             ),
             Rebuild::AlreadySwapped => info!(
                 "EventLineHomeserverBackfill migration: {} exists, the list was rebuilt before",
-                list_key(EVENT_LISTS.original).await
+                list_key(EVENT_LISTS.original)
             ),
             Rebuild::NothingStored => {
                 info!("EventLineHomeserverBackfill migration: no event line is stored")
@@ -627,7 +634,7 @@ mod tests {
             let mut conn = get_redis_conn().await?;
             for list in [&self.live, &self.copy, &self.original] {
                 redis::cmd("DEL")
-                    .arg(list_key(list).await)
+                    .arg(list_key(list))
                     .query_async::<()>(&mut conn)
                     .await?;
             }
@@ -638,7 +645,7 @@ mod tests {
     async fn push(list: &str, lines: &[String]) -> Result<(), DynError> {
         let mut conn = get_redis_conn().await?;
         redis::cmd("RPUSH")
-            .arg(list_key(list).await)
+            .arg(list_key(list))
             .arg(lines)
             .query_async::<()>(&mut conn)
             .await?;
@@ -648,7 +655,7 @@ mod tests {
     /// The lines of `list`, or `None` when the list doesn't exist.
     async fn stored(list: &str) -> Result<Option<Vec<String>>, DynError> {
         let mut conn = get_redis_conn().await?;
-        let key = list_key(list).await;
+        let key = list_key(list);
         let exists: bool = redis::cmd("EXISTS")
             .arg(&key)
             .query_async(&mut conn)

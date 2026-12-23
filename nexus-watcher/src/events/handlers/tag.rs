@@ -3,6 +3,7 @@ use chrono::Utc;
 use nexus_common::db::kv::ScoreAction;
 use nexus_common::db::OperationOutcome;
 use nexus_common::models::event::resource_changes::{ResourceChange, ResourceChangeOp};
+use nexus_common::models::event::EventStore;
 use nexus_common::models::notification::NotificationStore;
 use nexus_common::models::post::{PostStore, PostStreamStore};
 use nexus_common::models::resource::tag::{TagResource, RESOURCE_TAG_TARGET_MAX_LENGTH};
@@ -155,22 +156,23 @@ async fn put_sync_resource(
         indexed_at,
     )
     .await?;
+    let event_store = EventStore::process_wide()?;
     if let Some(at) = edge_indexed_at {
         // Created or Updated: a retry still publishes, so a graph commit followed by a Redis
         // failure cannot lose the reference. Consumers upsert by (author, uri, label): a file
         // that lands on an edge another file created (an equivalent tag, or the other folder's
         // copy of the same tag) publishes the same reference again, with the edge's time.
-        ResourceChange::tag(
-            ResourceChangeOp::Put,
-            resource_id.to_owned(),
-            uri.to_owned(),
-            tagger_id.to_string(),
-            tag_label.to_owned(),
-            tag_uri,
-            at,
-        )?
-        .store()
-        .await?;
+        event_store
+            .append_resource_change(&ResourceChange::tag(
+                ResourceChangeOp::Put,
+                resource_id.to_owned(),
+                uri.to_owned(),
+                tagger_id.to_string(),
+                tag_label.to_owned(),
+                tag_uri,
+                at,
+            )?)
+            .await?;
     }
     match outcome {
         OperationOutcome::MissingDependency => {
@@ -432,6 +434,7 @@ pub async fn del_at(key: ResourceKey, tag_uri: &str) -> Result<(), EventProcesso
     // Post-count cache to invalidate AFTER the graph edge is deleted (invalidating
     // before it is gone lets a concurrent read recache the pre-delete tag count).
     let mut post_counts_to_invalidate: Option<[String; 2]> = None;
+    let event_store = EventStore::process_wide()?;
     match (tagged_user_id, post_id, author_id, resource_id) {
         (Some(tagged_id), None, None, None) => {
             let tagged = Tagged::User(&tagged_id);
@@ -484,17 +487,17 @@ pub async fn del_at(key: ResourceKey, tag_uri: &str) -> Result<(), EventProcesso
                     "Resource {res_id} tagged by {arg_user_id} (tag {arg_tag_id}) has no uri"
                 )));
             };
-            ResourceChange::tag(
-                ResourceChangeOp::Del,
-                res_id,
-                uri,
-                arg_user_id.to_string(),
-                label.clone(),
-                tag_uri,
-                Utc::now().timestamp_millis(),
-            )?
-            .store()
-            .await?;
+            event_store
+                .append_resource_change(&ResourceChange::tag(
+                    ResourceChangeOp::Del,
+                    res_id,
+                    uri,
+                    arg_user_id.to_string(),
+                    label.clone(),
+                    tag_uri,
+                    Utc::now().timestamp_millis(),
+                )?)
+                .await?;
         }
         _ => {
             debug!("DEL-Tag: Unexpected combination of tag details");

@@ -5,9 +5,11 @@ use super::endpoints::RESOURCE_CHANGES_ROUTE;
 use crate::models::BoundedLimit;
 use crate::routes::{AppState, Query};
 use crate::Result;
+use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue};
 use axum::{routing::get, Json, Router};
-use nexus_common::models::event::resource_changes::{ResourceChange, ResourceChangesPage};
+use nexus_common::models::event::resource_changes::ResourceChangesPage;
+use nexus_common::models::event::EventStore;
 use serde::Deserialize;
 
 /// The feed's generation, a response header: see [`resource_changes_handler`].
@@ -42,13 +44,15 @@ pub struct ResourceChangesQuery {
     )
 )]
 pub async fn resource_changes_handler(
+    State(event_store): State<EventStore>,
     Query(query): Query<ResourceChangesQuery>,
 ) -> Result<(HeaderMap, Json<ResourceChangesPage>)> {
-    let (page, epoch, length) = ResourceChange::get_from_index(
-        query.cursor.unwrap_or(0),
-        query.limit.map_or(500, |limit| limit.value()),
-    )
-    .await?;
+    let (page, epoch, length) = event_store
+        .resource_changes(
+            query.cursor.unwrap_or(0),
+            query.limit.map_or(500, |limit| limit.value()),
+        )
+        .await?;
     let mut headers = HeaderMap::new();
     headers.insert(EVENTS_LENGTH_HEADER, HeaderValue::from(length));
     if let Some(epoch) = epoch {

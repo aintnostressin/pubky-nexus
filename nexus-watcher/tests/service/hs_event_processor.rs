@@ -3,7 +3,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use chrono::Utc;
 use nexus_common::db::{exec_single_row, queries, PubkyClientError};
-use nexus_common::models::event::EventLine;
+use nexus_common::models::event::{EventLine, EventStore};
 use nexus_common::models::homeserver::Homeserver;
 use nexus_common::models::user::{Epoch, UserDetails, UserStore};
 use nexus_common::utils::test_utils::{default_ingestor_tests, random_pk, random_pubky_id};
@@ -1076,8 +1076,9 @@ async fn test_run_polls_and_fetches_through_the_client() -> Result<()> {
 
     let user = users.details(&user_id).await?;
     let cursor = stored_cursor(&hs_id).await?;
+    let event_store = EventStore::process_wide()?;
     // Uncapped: the shared event log is append-only and unbounded.
-    let (event_lines, _) = EventLine::get_from_index(None, usize::MAX).await?;
+    let (event_lines, _) = event_store.lines(None, usize::MAX).await?;
     // The cleanup's DEL, read from a homeserver that holds the profile no more: one that
     // still held it would have the DEL acknowledged and not applied.
     let holding_nothing: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(

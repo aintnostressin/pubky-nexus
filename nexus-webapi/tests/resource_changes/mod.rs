@@ -6,6 +6,7 @@ use nexus_common::db::get_redis_conn;
 use nexus_common::models::event::resource_changes::{
     ResourceChange, ResourceChangeOp, RESOURCE_CHANGES_KEY,
 };
+use nexus_common::models::event::EventStore;
 use serde_json::json;
 
 // Exclusive in nextest because this test replaces the feed list/epoch.
@@ -33,22 +34,25 @@ async fn pages_headers_bounds_and_read_only_empty_feed() -> Result<()> {
     assert!(!conn.exists::<_, bool>(RESOURCE_CHANGES_KEY).await?);
 
     let author = "emq37ky6fbnaun7q1ris6rx3mqmw3a33so1txfesg9jj3ak9ryoy";
+    let event_store = EventStore::process_wide()?;
     for (index, op) in [ResourceChangeOp::Put, ResourceChangeOp::Del]
         .into_iter()
         .enumerate()
     {
-        ResourceChange::tag(
-            op,
-            "19f876713c227a568d939946496a0d30".into(),
-            "https://example.com/".into(),
-            author.into(),
-            "example".into(),
-            &format!("pubky://{author}/pub/pubky.app/tags/example"),
-            index as i64,
-        )
-        .unwrap()
-        .store()
-        .await?;
+        event_store
+            .append_resource_change(
+                &ResourceChange::tag(
+                    op,
+                    "19f876713c227a568d939946496a0d30".into(),
+                    "https://example.com/".into(),
+                    author.into(),
+                    "example".into(),
+                    &format!("pubky://{author}/pub/pubky.app/tags/example"),
+                    index as i64,
+                )
+                .unwrap(),
+            )
+            .await?;
     }
     let first = client.do_get(&format!("{path}?limit=1")).await?;
     assert_eq!(first.status(), 200);
@@ -87,7 +91,7 @@ async fn pages_headers_bounds_and_read_only_empty_feed() -> Result<()> {
         )
         .await?;
     }
-    ResourceChange::reseed(false).await?;
+    event_store.reseed_resource_changes(false).await?;
     let rebuilt = client.do_get(&path).await?;
     assert_ne!(
         rebuilt.header("x-events-epoch").as_deref(),

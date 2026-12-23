@@ -4,6 +4,7 @@ use nexus_common::db::get_redis_conn;
 use nexus_common::models::event::resource_changes::{
     ResourceChange, ResourceChangeOp, RESOURCE_CHANGES_KEY,
 };
+use nexus_common::models::event::EventStore;
 use setup::run_setup;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -21,8 +22,9 @@ const SEEDED_LINES: usize = 3000;
 async fn read_feed(limit: usize) -> usize {
     let mut cursor = 0;
     let mut read = 0;
+    let event_store = EventStore::process_wide().unwrap();
     loop {
-        let (page, _, _) = ResourceChange::get_from_index(cursor, limit).await.unwrap();
+        let (page, _, _) = event_store.resource_changes(cursor, limit).await.unwrap();
         if page.lines.is_empty() {
             return read;
         }
@@ -221,7 +223,8 @@ fn bench_resource_changes(c: &mut Criterion) {
 
     let rt = Runtime::new().unwrap();
     let seeded = SeededFeed::seed(&rt);
-    let (_, _, length) = rt.block_on(ResourceChange::get_from_index(0, 0)).unwrap();
+    let event_store = EventStore::process_wide().unwrap();
+    let (_, _, length) = rt.block_on(event_store.resource_changes(0, 0)).unwrap();
     println!(
         "The feed holds {length} lines, {} of them seeded by the bench.",
         seeded.lines.len()

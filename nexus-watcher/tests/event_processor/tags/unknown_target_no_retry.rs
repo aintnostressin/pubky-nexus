@@ -6,7 +6,7 @@ use anyhow::Result;
 use chrono::Utc;
 use nexus_common::db::exec_single_row;
 use nexus_common::db::graph::Query;
-use nexus_common::models::event::resource_changes::ResourceChange;
+use nexus_common::models::event::EventStore;
 use nexus_common::universal_tag::normalize::normalize_uri;
 use nexus_watcher::events::retry::RetryScheduler;
 use nexus_watcher::EventProcessorError;
@@ -165,7 +165,8 @@ async fn test_tag_del_of_a_resource_without_uri_is_not_retried() -> Result<()> {
     };
     exec_single_row(set_uri(None)).await?;
 
-    let (_, _, start) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, _, start) = event_store.resource_changes(0, 0).await?;
     let tag_event = format!("DEL pubky://{user_id}{tag_path}");
     let event_handler = test.event_processor_runner.event_handler.clone();
     let err = test
@@ -182,7 +183,7 @@ async fn test_tag_del_of_a_resource_without_uri_is_not_retried() -> Result<()> {
         "a Resource with no uri must not be retried, got {err:?}"
     );
     assert!(!err.should_not_retry_now(), "the batch goes on: {err:?}");
-    let (page, _, _) = ResourceChange::get_from_index(start, 1000).await?;
+    let (page, _, _) = event_store.resource_changes(start, 1000).await?;
     assert!(
         page.lines.iter().all(|line| line.author != user_id),
         "no feed line without a uri: {:?}",

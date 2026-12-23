@@ -4,7 +4,7 @@ use crate::event_processor::users::utils::find_user_counts;
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::models::event::EventLine;
+use nexus_common::models::event::EventStore;
 use nexus_watcher::events::retry::event::RetryEvent;
 use nexus_watcher::events::retry::IndexKey;
 use pubky::Keypair;
@@ -23,7 +23,8 @@ async fn test_homeserver_epochless_social_tag_is_not_indexed() -> Result<()> {
     let tagger = test_user("Watcher:ReservedSocial:Tagger", "test_epochless_social_tag");
     let tagger_id = test.create_user(&user_kp, &tagger).await?;
     let counts_before = find_user_counts(&tagger_id).await;
-    let (_, log_cursor_before) = EventLine::get_from_index(None, usize::MAX).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, log_cursor_before) = event_store.lines(None, usize::MAX).await?;
 
     let target_uri = "https://example.com/reserved-social-namespace";
     let label = "reserved";
@@ -59,7 +60,9 @@ async fn test_homeserver_epochless_social_tag_is_not_indexed() -> Result<()> {
         !RetryEvent::check_index_key(&IndexKey::for_uri(&tag_uri)).await?,
         "a skipped event must not reach the retry queue"
     );
-    let (new_lines, _) = EventLine::get_from_index(Some(log_cursor_before), usize::MAX).await?;
+    let (new_lines, _) = event_store
+        .lines(Some(log_cursor_before), usize::MAX)
+        .await?;
     assert!(
         !new_lines.iter().any(|line| line.ends_with(&tag_uri)),
         "a skipped event must not be stored in the event log"

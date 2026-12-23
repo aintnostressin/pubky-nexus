@@ -1,6 +1,6 @@
 use crate::jobs::Job;
 use async_trait::async_trait;
-use nexus_common::models::event::resource_changes::ResourceChange;
+use nexus_common::models::event::EventStore;
 use nexus_common::types::DynError;
 
 /// Regenerates the reference feed from current graph edges, retaining live appends.
@@ -27,7 +27,10 @@ impl Job for ResourceChangesSeedJob {
     }
 
     async fn run(&self) -> Result<(), DynError> {
-        let lines = ResourceChange::reseed(self.allow_empty).await?;
+        let event_store = EventStore::process_wide()?;
+        let lines = event_store
+            .reseed_resource_changes(self.allow_empty)
+            .await?;
         tracing::info!(lines, "Resource changes feed seeded; epoch advanced");
         Ok(())
     }

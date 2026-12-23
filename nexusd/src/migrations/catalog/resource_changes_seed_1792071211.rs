@@ -1,6 +1,6 @@
 use crate::migrations::manager::Migration;
 use async_trait::async_trait;
-use nexus_common::models::event::resource_changes::ResourceChange;
+use nexus_common::models::event::EventStore;
 use nexus_common::types::DynError;
 
 /// Run after upgrading all writers to append resource changes. The seed retains
@@ -21,7 +21,8 @@ impl Migration for ResourceChangesSeed1792071211 {
         Ok(())
     }
     async fn backfill(&self) -> Result<(), DynError> {
-        let lines = ResourceChange::reseed(false).await?;
+        let event_store = EventStore::process_wide()?;
+        let lines = event_store.reseed_resource_changes(false).await?;
         tracing::info!(lines, "Seeded resource changes feed");
         Ok(())
     }

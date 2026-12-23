@@ -4,7 +4,7 @@ use crate::event_processor::{
     users::utils::find_user_counts, utils::watcher::HomeserverHashIdPath,
 };
 use anyhow::Result;
-use nexus_common::models::event::EventLine;
+use nexus_common::models::event::EventStore;
 use nexus_common::models::post::{PostStore, PostStreamStore};
 use nexus_common::types::Pagination;
 use pubky::Keypair;
@@ -26,8 +26,9 @@ async fn test_homeserver_bookmark() -> Result<()> {
         status: None,
     };
     let user_id = test.create_user(&user_kp, &user).await?;
+    let event_store = EventStore::process_wide()?;
     // Uncapped: the shared event log is append-only and unbounded.
-    let (_, events_in_redis_before) = EventLine::get_from_index(None, usize::MAX).await.unwrap();
+    let (_, events_in_redis_before) = event_store.lines(None, usize::MAX).await.unwrap();
 
     // Step 2: Create a post under that user
     let post = PubkyAppPost {
@@ -63,7 +64,7 @@ async fn test_homeserver_bookmark() -> Result<()> {
     assert_eq!(user_counts.bookmarks, 1);
 
     // INDEX_OP: Assert if the event writes the indexes
-    let (_, events_in_redis_after) = EventLine::get_from_index(None, usize::MAX).await.unwrap();
+    let (_, events_in_redis_after) = event_store.lines(None, usize::MAX).await.unwrap();
     assert!(events_in_redis_after > events_in_redis_before);
 
     let post_stream_store = PostStreamStore::process_wide()?;

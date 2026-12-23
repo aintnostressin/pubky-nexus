@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use nexus_common::db::{release_lock, try_acquire_lock, RedisError};
+use nexus_common::db::{get_redis_cache, release_lock, try_acquire_lock, RedisError};
 use nexus_common::utils::ms;
 use opentelemetry::metrics::{Counter, Histogram, Meter};
 use opentelemetry::{global, KeyValue};
@@ -100,11 +100,11 @@ impl RunLock for RedisRunLock {
     }
 
     async fn acquire(&self, job: &str, token: &str) -> LockResult<bool> {
-        Ok(try_acquire_lock(&key(job), token, LOCK_TTL_SECS).await?)
+        Ok(try_acquire_lock(&*get_redis_cache()?, &key(job), token, LOCK_TTL_SECS).await?)
     }
 
     async fn unlock(&self, job: &str, token: &str) -> LockResult<()> {
-        Ok(release_lock(&key(job), token).await?)
+        Ok(release_lock(&*get_redis_cache()?, &key(job), token).await?)
     }
 }
 

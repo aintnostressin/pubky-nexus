@@ -7,6 +7,7 @@ use crate::event_processor::utils::watcher::{
 };
 use anyhow::Result;
 use chrono::Utc;
+use nexus_common::models::event::EventStore;
 use pubky::{recovery_file, Keypair, ResourcePath};
 use pubky_social_specs::legacy_v0::traits::HashId;
 use pubky_social_specs::legacy_v0::{
@@ -292,8 +293,9 @@ async fn test_moderation_of_a_social_v1_resource_tag_retracts_its_feed_line() ->
 
     async fn authored_since(author: &str, mut cursor: u64) -> Result<Vec<ResourceChange>> {
         let mut lines = Vec::new();
+        let event_store = EventStore::process_wide()?;
         loop {
-            let (page, _, _) = ResourceChange::get_from_index(cursor, 1000).await?;
+            let (page, _, _) = event_store.resource_changes(cursor, 1000).await?;
             if page.lines.is_empty() {
                 break;
             }
@@ -313,7 +315,8 @@ async fn test_moderation_of_a_social_v1_resource_tag_retracts_its_feed_line() ->
         &serde_json::json!({"name":"V1 feed tagger"}),
     )
     .await?;
-    let (_, _, start) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, _, start) = event_store.resource_changes(0, 0).await?;
 
     let target_uri = format!("https://example.com/moderate-v1-feed/{tagger_id}");
     let label = "mod_v1_feed";

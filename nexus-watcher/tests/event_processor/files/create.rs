@@ -1,7 +1,7 @@
 use crate::event_processor::utils::watcher::{assert_file_details, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::models::event::EventLine;
+use nexus_common::models::event::EventStore;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::traits::{HasIdPath, HashId};
 use pubky_social_specs::legacy_v0::{blob_uri_builder, PubkyAppBlob, PubkyAppFile, PubkyAppUser};
@@ -28,8 +28,9 @@ async fn test_put_pubkyapp_file() -> Result<()> {
     let blob_relative_url = PubkyAppBlob::create_path(&blob_id);
     let blob_absolute_url = blob_uri_builder(user_id.clone(), blob_id);
 
+    let event_store = EventStore::process_wide()?;
     // Uncapped: the shared event log is append-only and unbounded.
-    let (_, events_in_redis_before) = EventLine::get_from_index(None, usize::MAX).await.unwrap();
+    let (_, events_in_redis_before) = event_store.lines(None, usize::MAX).await.unwrap();
 
     test.create_file_from_body(&user_kp, blob_relative_url.as_str(), blob.0.clone())
         .await?;
@@ -53,7 +54,7 @@ async fn test_put_pubkyapp_file() -> Result<()> {
         blob_static_path.exists(),
         "File have to exist after PUT event"
     );
-    let (_, events_in_redis_after) = EventLine::get_from_index(None, usize::MAX).await.unwrap();
+    let (_, events_in_redis_after) = event_store.lines(None, usize::MAX).await.unwrap();
     assert!(events_in_redis_after > events_in_redis_before);
 
     Ok(())

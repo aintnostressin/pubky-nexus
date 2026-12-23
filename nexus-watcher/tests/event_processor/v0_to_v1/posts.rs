@@ -15,7 +15,7 @@ use chrono::Utc;
 use nexus_common::db::graph::Query;
 use nexus_common::db::kv::AuthorFilter;
 use nexus_common::db::{exec_single_row, fetch_key_from_graph};
-use nexus_common::models::event::EventLine;
+use nexus_common::models::event::{EventLine, EventStore};
 use nexus_common::models::notification::{NotificationBody, NotificationStore, PostChangedSource};
 use nexus_common::models::post::{PostStore, PostStreamStore};
 use nexus_common::models::user::{Epoch, UserStore};
@@ -31,7 +31,8 @@ use pubky_social_specs::PubkyId;
 
 /// Whether the shared event log holds `line`.
 async fn event_line_stored(line: &str, homeserver_id: &PubkyId) -> Result<bool> {
-    let (lines, _) = EventLine::get_from_index(None, usize::MAX).await?;
+    let event_store = EventStore::process_wide()?;
+    let (lines, _) = event_store.lines(None, usize::MAX).await?;
     // Stored with the key of the homeserver the event was read from
     let stored_line = EventLine::new(line, homeserver_id);
     Ok(lines.iter().any(|stored| stored == stored_line.as_str()))

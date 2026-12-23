@@ -1,5 +1,5 @@
 use criterion::{criterion_group, criterion_main, Criterion};
-use nexus_common::models::event::EventLine;
+use nexus_common::models::event::EventStore;
 use setup::run_setup;
 use std::time::Duration;
 use tokio::runtime::Runtime;
@@ -15,15 +15,15 @@ fn bench_events(c: &mut Criterion) {
 
     let rt = Runtime::new().unwrap();
 
+    let event_store = EventStore::process_wide().unwrap();
     c.bench_function("events", |b| {
         b.to_async(&rt).iter(|| async {
-            let (mut total_result, mut cursor) =
-                EventLine::get_from_index(None, 500).await.unwrap();
+            let (mut total_result, mut cursor) = event_store.lines(None, 500).await.unwrap();
             let mut current_result = total_result.clone();
 
             while !current_result.is_empty() {
                 let (next_result, next_cursor) =
-                    EventLine::get_from_index(Some(cursor), 500).await.unwrap();
+                    event_store.lines(Some(cursor), 500).await.unwrap();
                 cursor = next_cursor;
                 total_result.extend(next_result.iter().cloned());
                 current_result = next_result;

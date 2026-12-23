@@ -1,7 +1,7 @@
 //! Redis primitives for a TTL-based distributed lock. The TTL frees the lock if
 //! a holder dies without releasing it.
 
-use crate::db::get_redis_conn;
+use super::Cache;
 use crate::db::kv::error::RedisResult;
 use deadpool_redis::redis::{self, Script};
 use std::sync::LazyLock;
@@ -20,8 +20,13 @@ static RELEASE: LazyLock<Script> = LazyLock::new(|| {
 
 /// Tries to claim `key` with `token` for `ttl_secs`. `Ok(false)` when another
 /// holder has it. `SET NX EX` acquires and arms the expiry atomically.
-pub async fn try_acquire_lock(key: &str, token: &str, ttl_secs: u64) -> RedisResult<bool> {
-    let mut conn = get_redis_conn().await?;
+pub async fn try_acquire_lock(
+    cache: &dyn Cache,
+    key: &str,
+    token: &str,
+    ttl_secs: u64,
+) -> RedisResult<bool> {
+    let mut conn = cache.connection().await?;
     // SET returns Some when NX succeeds, None when the key exists.
     let acquired: Option<String> = redis::cmd("SET")
         .arg(key)
@@ -35,8 +40,8 @@ pub async fn try_acquire_lock(key: &str, token: &str, ttl_secs: u64) -> RedisRes
 }
 
 /// Releases `key` only if still held by `token` (see [`RELEASE`]).
-pub async fn release_lock(key: &str, token: &str) -> RedisResult<()> {
-    let mut conn = get_redis_conn().await?;
+pub async fn release_lock(cache: &dyn Cache, key: &str, token: &str) -> RedisResult<()> {
+    let mut conn = cache.connection().await?;
     let _: i64 = RELEASE.key(key).arg(token).invoke_async(&mut conn).await?;
     Ok(())
 }

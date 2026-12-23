@@ -1,6 +1,7 @@
 use crate::models::BoundedLimit;
 use crate::routes::AppState;
-use nexus_common::models::event::EventLine;
+use axum::extract::State;
+use nexus_common::models::event::{EventLine, EventStore};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -60,10 +61,13 @@ pub struct EventsQuery {
 
     )
 )]
-pub async fn get_events_handler(Query(q): Query<EventsQuery>) -> Result<Response, Error> {
+pub async fn get_events_handler(
+    State(event_store): State<EventStore>,
+    Query(q): Query<EventsQuery>,
+) -> Result<Response, Error> {
     let limit = q.limit.as_ref().map_or(500, |l| l.value());
     let cursor = q.cursor;
-    let (mut events, next_cursor) = EventLine::get_from_index(cursor, limit).await?;
+    let (mut events, next_cursor) = event_store.lines(cursor, limit).await?;
     if !q.homeserver.unwrap_or(false) {
         // The line as the homeserver sent it: what this endpoint served before the key was
         // stored. A line without a key is unchanged.

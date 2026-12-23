@@ -7,6 +7,7 @@ use nexus_common::db::{fetch_row_from_graph, get_neo4j_graph, queries};
 use nexus_common::models::event::resource_changes::{
     ResourceChange, ResourceChangeKind, ResourceChangeOp,
 };
+use nexus_common::models::event::{EventLine, EventStore};
 use nexus_common::models::post::{KindFilter, PostKind, PostStore, StreamSource};
 use nexus_common::models::resource::{references, view::ResourceView};
 use nexus_common::models::user::UserStore;
@@ -37,7 +38,8 @@ async fn replies_embeds_and_collections_share_resources_and_replay_keys() -> Res
     let target = format!("https://example.com/references/{author}");
     let second_target = format!("https://example.com/second/{author}");
     let rid = resource_id(&target);
-    let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
     let tag = PubkySocialTag::new(
         target.replace("example.com", "EXAMPLE.com"),
         "shared".into(),
@@ -121,7 +123,7 @@ async fn replies_embeds_and_collections_share_resources_and_replay_keys() -> Res
     // is refused, never retried, and changes nothing.
     let handler = test.event_processor_runner.event_handler.clone();
     let second_rid = resource_id(&second_target);
-    let (_, _, edit_cursor) = ResourceChange::get_from_index(0, 0).await?;
+    let (_, _, edit_cursor) = event_store.resource_changes(0, 0).await?;
     for (case, body) in [
         (
             "moved to another URL",
@@ -187,7 +189,8 @@ async fn replies_embeds_and_collections_share_resources_and_replay_keys() -> Res
         );
     }
     assert_eq!(
-        ResourceChange::get_from_index(edit_cursor, 1000)
+        event_store
+            .resource_changes(edit_cursor, 1000)
             .await?
             .0
             .lines
@@ -252,7 +255,7 @@ async fn replies_embeds_and_collections_share_resources_and_replay_keys() -> Res
             .await?
             .is_none()
     );
-    let page = ResourceChange::get_from_index(cursor, 1000).await?.0;
+    let page = event_store.resource_changes(cursor, 1000).await?.0;
     let own: Vec<_> = page
         .lines
         .iter()
@@ -370,7 +373,8 @@ async fn an_external_reply_parent_is_fixed_once_reconciled() -> Result<()> {
     let root: ResourcePath = format!("/pub/social/v1/posts/{root_id}/{root_id}.json").parse()?;
     test.put(&key, &root, &json!({"kind":"note","content":"a root post"}))
         .await?;
-    let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = &EventStore::process_wide()?;
+    let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
     let version: ResourcePath =
         format!("/pub/social/v1/posts/{root_id}/{}.json", generate_post_id()).parse()?;
     test.put(
@@ -409,7 +413,8 @@ async fn an_external_reply_parent_is_fixed_once_reconciled() -> Result<()> {
         let author = author.clone();
         async move {
             anyhow::Ok(
-                ResourceChange::get_from_index(cursor, 1000)
+                event_store
+                    .resource_changes(cursor, 1000)
                     .await?
                     .0
                     .lines
@@ -434,7 +439,7 @@ async fn an_external_reply_parent_is_fixed_once_reconciled() -> Result<()> {
     as_indexed_before_references(&author, &id).await?;
     assert!(!post_store.is_reply(&author, &id).await?);
     assert_eq!(root_lists_and_replies(&author, &id).await?, ROOT);
-    let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+    let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
     retrieve_and_handle_event_line(
         &format!("PUT pubky://{author}{path}"),
         &test.homeserver_id,
@@ -703,9 +708,11 @@ async fn graph_commit_before_append_replays_put_and_a_delete_retry_replays_del()
     .collect::<Result<Vec<_>, _>>()?;
     let post_store = PostStore::process_wide()?;
     let post = post_store.details(&author, &id).await?.unwrap();
-    let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
     references::stage(&post, lines).await?; // committed graph and outbox, no append
-    assert!(ResourceChange::get_from_index(cursor, 1000)
+    assert!(event_store
+        .resource_changes(cursor, 1000)
         .await?
         .0
         .lines
@@ -718,7 +725,7 @@ async fn graph_commit_before_append_replays_put_and_a_delete_retry_replays_del()
         handler.clone(),
     )
     .await?;
-    let lines = ResourceChange::get_from_index(cursor, 1000).await?.0.lines;
+    let lines = event_store.resource_changes(cursor, 1000).await?.0.lines;
     let puts: Vec<_> = lines
         .iter()
         .filter(|line| {
@@ -739,7 +746,7 @@ async fn graph_commit_before_append_replays_put_and_a_delete_retry_replays_del()
     // A DEL that appended its dels and stopped before the graph delete: the post stays. The
     // version file it tells of is gone from the homeserver.
     test.del(&key, &version).await?;
-    let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+    let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
     references::retract(&author, &id).await?;
     assert!(post_store.stored_details(&author, &id).await?.is_some());
     // Its retry appends them again and deletes the post; a replay finds nothing to retract
@@ -755,7 +762,7 @@ async fn graph_commit_before_append_replays_put_and_a_delete_retry_replays_del()
         handler,
     )
     .await?;
-    let lines = ResourceChange::get_from_index(cursor, 1000).await?.0.lines;
+    let lines = event_store.resource_changes(cursor, 1000).await?.0.lines;
     let deletes: Vec<_> = lines
         .iter()
         .filter(|line| line.author == author && line.op == ResourceChangeOp::Del)
@@ -831,6 +838,7 @@ async fn version_files_of_one_post_naming_the_same_targets_append_nothing() -> R
     let handler = test.event_processor_runner.event_handler.clone();
     let mut last = Vec::new();
     let post_store = PostStore::process_wide()?;
+    let event_store = EventStore::process_wide()?;
     for (id, a_body, b_body, references) in [
         (
             &collection_id,
@@ -843,7 +851,7 @@ async fn version_files_of_one_post_naming_the_same_targets_append_nothing() -> R
         let post_path = format!("/pub/social/v1/posts/{id}");
         let a: ResourcePath = format!("{post_path}/{id}.json").parse()?;
         let b: ResourcePath = format!("{post_path}/{}.json", generate_post_id()).parse()?;
-        let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+        let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
         test.put(&key, &a, &a_body).await?;
         let first = own_ops_since(&author, cursor).await?;
         assert_eq!(first.len(), references, "{id}: {first:?}");
@@ -853,7 +861,7 @@ async fn version_files_of_one_post_naming_the_same_targets_append_nothing() -> R
         assert!(first_edges.iter().all(|(_, _, path, _)| *path == post_path));
 
         // B is an edit (its content differs) with the same targets; then A and B again
-        let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+        let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
         test.put(&key, &b, &b_body).await?;
         for path in [&a, &b] {
             retrieve_and_handle_event_line(
@@ -892,7 +900,7 @@ async fn version_files_of_one_post_naming_the_same_targets_append_nothing() -> R
         generate_post_id()
     )
     .parse()?;
-    let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+    let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
     test.put(&key, &c, &collection("C", &items[1..])).await?;
     assert_eq!(
         own_ops_since(&author, cursor).await?,
@@ -913,8 +921,6 @@ async fn version_files_of_one_post_naming_the_same_targets_append_nothing() -> R
 /// `Events`. A DEL that deletes a post stores its line.
 #[tokio_shared_rt::test(shared)]
 async fn a_social_post_del_that_finds_no_post_is_acknowledged_and_not_stored() -> Result<()> {
-    use nexus_common::models::event::EventLine;
-
     let mut test = WatcherTest::setup(None).await?;
     let key = Keypair::random();
     test.register_user(&key).await?;
@@ -924,9 +930,10 @@ async fn a_social_post_del_that_finds_no_post_is_acknowledged_and_not_stored() -
         .await?;
     test = test.remove_event_processing().await;
     let handler = test.event_processor_runner.event_handler.clone();
+    let event_store = &EventStore::process_wide()?;
     // The lines stored since `since`, as the homeserver sent them: without their key
     let stored_since = |since: u64| async move {
-        let (lines, _) = EventLine::get_from_index(Some(since), usize::MAX).await?;
+        let (lines, _) = event_store.lines(Some(since), usize::MAX).await?;
         anyhow::Ok(
             lines
                 .iter()
@@ -941,7 +948,7 @@ async fn a_social_post_del_that_finds_no_post_is_acknowledged_and_not_stored() -
     let del = |path: &ResourcePath| format!("DEL pubky://{author}{path}");
 
     // Never indexed
-    let (_, since) = EventLine::get_from_index(None, usize::MAX).await?;
+    let (_, since) = event_store.lines(None, usize::MAX).await?;
     retrieve_and_handle_event_line(&del(&path), &test.homeserver_id, handler.clone()).await?;
     let post_store = PostStore::process_wide()?;
     assert!(post_store.stored_details(&author, &id).await?.is_none());
@@ -956,7 +963,7 @@ async fn a_social_post_del_that_finds_no_post_is_acknowledged_and_not_stored() -
         handler.clone(),
     )
     .await?;
-    let (_, since) = EventLine::get_from_index(None, usize::MAX).await?;
+    let (_, since) = event_store.lines(None, usize::MAX).await?;
     test.del_and_handle(&key, &path).await??;
     assert!(post_store.stored_details(&author, &id).await?.is_none());
     retrieve_and_handle_event_line(&del(&edit), &test.homeserver_id, handler.clone()).await?;
@@ -994,7 +1001,8 @@ async fn put_after_an_interrupted_delete_publishes_its_references_again() -> Res
         &json!({"kind":"note","content":"retracted","parent":target}),
     )
     .await?;
-    let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
     // The DEL's append, without its graph delete
     references::retract(&author, &id).await?;
 
@@ -1004,7 +1012,8 @@ async fn put_after_an_interrupted_delete_publishes_its_references_again() -> Res
         test.event_processor_runner.event_handler.clone(),
     )
     .await?;
-    let ops: Vec<_> = ResourceChange::get_from_index(cursor, 1000)
+    let ops: Vec<_> = event_store
+        .resource_changes(cursor, 1000)
         .await?
         .0
         .lines
@@ -1088,7 +1097,8 @@ async fn concurrent_delete_is_not_overtaken_by_an_outbox_append() -> Result<()> 
     let post_store = PostStore::process_wide()?;
     let post = post_store.details(&author, &id).await?.unwrap();
     references::stage(&post, lines).await?;
-    let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
 
     let handler = test.event_processor_runner.event_handler.clone();
     let (reached, release) = pause_references(ReferencePause::Flush, &author);
@@ -1111,7 +1121,8 @@ async fn concurrent_delete_is_not_overtaken_by_an_outbox_append() -> Result<()> 
     // Unordered, the DEL runs to its end while the PUT is held.
     let early = tokio::time::timeout(Duration::from_secs(3), &mut del).await;
     // The DEL waits for the lock before it reads the post's references: it appends nothing
-    let appended_early = ResourceChange::get_from_index(cursor, 1000)
+    let appended_early = event_store
+        .resource_changes(cursor, 1000)
         .await?
         .0
         .lines
@@ -1126,7 +1137,7 @@ async fn concurrent_delete_is_not_overtaken_by_an_outbox_append() -> Result<()> 
     put.await??;
     del.await??;
 
-    let lines = ResourceChange::get_from_index(cursor, 1000).await?.0.lines;
+    let lines = event_store.resource_changes(cursor, 1000).await?.0.lines;
     for (rid, name) in [
         (&rid, "the reply's target"),
         (&new_rid, "the newer embed's target"),
@@ -1365,7 +1376,8 @@ async fn tombstones_keep_external_edges_and_retract_them_once() -> Result<()> {
     let child_id = generate_post_id();
     let child: ResourcePath = format!("/pub/social/v1/posts/{child_id}/{child_id}.json").parse()?;
     test.put(&key, &child, &json!({"kind":"note","content":"keep the parent tombstone","parent":format!("pubky://{author}/pub/social/v1/posts/{id}")})).await?;
-    let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
     let ours = |lines: Vec<ResourceChange>| -> Vec<ResourceChange> {
         lines
             .into_iter()
@@ -1376,7 +1388,7 @@ async fn tombstones_keep_external_edges_and_retract_them_once() -> Result<()> {
     test.del(&key, &path).await?;
     let post_store = PostStore::process_wide()?;
     assert!(post_store.details(&author, &id).await?.unwrap().deleted);
-    let lines = ours(ResourceChange::get_from_index(cursor, 1000).await?.0.lines);
+    let lines = ours(event_store.resource_changes(cursor, 1000).await?.0.lines);
     assert_eq!(
         lines.iter().map(|line| line.op).collect::<Vec<_>>(),
         [ResourceChangeOp::Del],
@@ -1434,7 +1446,7 @@ async fn tombstones_keep_external_edges_and_retract_them_once() -> Result<()> {
     )
     .await?;
     assert!(post_store.stored_details(&author, &id).await?.is_none());
-    let lines = ours(ResourceChange::get_from_index(cursor, 1000).await?.0.lines);
+    let lines = ours(event_store.resource_changes(cursor, 1000).await?.0.lines);
     assert_eq!(
         lines.iter().map(|line| line.op).collect::<Vec<_>>(),
         [ResourceChangeOp::Del],
@@ -1674,8 +1686,9 @@ async fn bookmarks_and_private_paths_never_become_resources() -> Result<()> {
 
     async fn authored_since(authors: &[&str], mut cursor: u64) -> Result<Vec<ResourceChange>> {
         let mut lines = Vec::new();
+        let event_store = EventStore::process_wide()?;
         loop {
-            let (page, _, _) = ResourceChange::get_from_index(cursor, 1000).await?;
+            let (page, _, _) = event_store.resource_changes(cursor, 1000).await?;
             if page.lines.is_empty() {
                 return Ok(lines);
             }
@@ -1689,7 +1702,8 @@ async fn bookmarks_and_private_paths_never_become_resources() -> Result<()> {
     }
 
     let mut test = WatcherTest::setup(None).await?;
-    let (_, _, start) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, _, start) = event_store.resource_changes(0, 0).await?;
 
     // A legacy author: a v0 post takes any URL as its parent or embed
     let legacy = Keypair::random();
@@ -1793,7 +1807,9 @@ async fn bookmarks_and_private_paths_never_become_resources() -> Result<()> {
 
 /// `author`'s lines since `cursor`, as (op, resource id).
 async fn own_ops_since(author: &str, cursor: u64) -> Result<Vec<(ResourceChangeOp, String)>> {
-    Ok(ResourceChange::get_from_index(cursor, 10_000)
+    let event_store = EventStore::process_wide()?;
+    Ok(event_store
+        .resource_changes(cursor, 10_000)
         .await?
         .0
         .lines
@@ -1870,7 +1886,8 @@ async fn one_authors_delete_or_edit_leaves_another_authors_references() -> Resul
     assert_eq!(reference_counts(&replied_id).await?, (2, 0, 0));
     assert_eq!(reference_counts(&embedded_id).await?, (0, 3, 0));
     assert_eq!(reference_counts(&tagged_id).await?, (0, 1, 0));
-    let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
 
     // A deletes its post with B's id
     test.del(&a_key, &path).await?;
@@ -1989,7 +2006,8 @@ async fn a_tombstone_is_off_every_count_and_a_put_brings_its_references_back() -
             "{kind:?}"
         );
     }
-    let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
 
     // The PUT that brings the reply back
     test.put(&key, &path, &post("back again")).await?;
@@ -2059,7 +2077,8 @@ async fn a_put_after_a_delete_that_stopped_after_its_append_puts_the_references_
         handler.clone(),
     )
     .await?;
-    let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
 
     fail_feed_dels_after_append(&author, true);
     let failed = test.del_and_handle(&key, &path).await?;
@@ -2336,7 +2355,8 @@ async fn an_unreadable_outbox_blocks_no_put_delete_or_takedown_of_its_post() -> 
 
     // A DEL clears it and retracts the post's reference
     set_unreadable_outbox(&author, &deleted).await?;
-    let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+    let event_store = EventStore::process_wide()?;
+    let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
     test.del_and_handle(&author_kp, &deleted_path).await??;
     assert!(find_post_details(&author, &deleted).await.is_err());
     assert_eq!(

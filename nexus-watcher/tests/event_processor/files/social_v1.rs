@@ -11,7 +11,7 @@ use crate::service::utils::{new_in_memory_store, MockHomeserverClient};
 use anyhow::Result;
 use nexus_common::db::get_neo4j_graph;
 use nexus_common::media::file_folder;
-use nexus_common::models::event::EventLine;
+use nexus_common::models::event::{EventLine, EventStore};
 use nexus_common::models::file::FileStore;
 use nexus_common::models::user::UserIngestor;
 use nexus_common::utils::test_utils::default_ingestor_tests;
@@ -125,8 +125,9 @@ pub(super) async fn cleanup_v1_user(
 
 /// Whether the shared event log holds `line`.
 async fn event_line_stored(line: &str, homeserver_id: &PubkyId) -> Result<bool> {
+    let event_store = EventStore::process_wide()?;
     // Uncapped: the shared event log is append-only and unbounded.
-    let (lines, _) = EventLine::get_from_index(None, usize::MAX).await?;
+    let (lines, _) = event_store.lines(None, usize::MAX).await?;
     // Stored with the key of the homeserver the event was read from
     let stored_line = EventLine::new(line, homeserver_id);
     Ok(lines.iter().any(|stored| stored == stored_line.as_str()))

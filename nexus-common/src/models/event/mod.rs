@@ -1,9 +1,10 @@
 pub mod resource_changes;
+mod store;
 
-use crate::db::{kv::RedisResult, RedisOps};
+pub use store::EventStore;
+
 use pubky_social_specs::PubkyId;
 use serde::{Deserialize, Serialize};
-use tracing::error;
 
 /// An event line as Nexus stores it in the `Event:Events` list: the public key of the
 /// homeserver the event was read from, then the line the homeserver sent, after a space.
@@ -38,7 +39,10 @@ use tracing::error;
 pub struct EventLine(String);
 
 impl EventLine {
-    /// The list event lines are stored in, under this type's prefix: `Event:Events`.
+    /// The prefix of the keys that hold event lines.
+    pub const PREFIX: &'static str = "Event";
+
+    /// The list event lines are stored in, under [`Self::PREFIX`]: `Event:Events`.
     pub const LIST: &'static str = "Events";
 
     /// The line stored for `line`, as the homeserver sent it, read from `homeserver_id`.
@@ -57,47 +61,6 @@ impl EventLine {
             Some((key, received)) if PubkyId::try_from(key).is_ok() => (received, Some(key)),
             _ => (line, None),
         }
-    }
-}
-
-#[async_trait::async_trait]
-impl RedisOps for EventLine {
-    async fn prefix() -> String {
-        "Event".to_string()
-    }
-}
-
-impl AsRef<[String]> for EventLine {
-    fn as_ref(&self) -> &[String] {
-        std::slice::from_ref(&self.0)
-    }
-}
-
-impl EventLine {
-    #[tracing::instrument(name = "event.index.write", skip_all)]
-    pub async fn store(&self) -> RedisResult<()> {
-        self.put_index_list(&[Self::LIST]).await
-    }
-
-    pub async fn get_from_index(
-        cursor: Option<u64>,
-        limit: usize,
-    ) -> RedisResult<(Vec<String>, u64)> {
-        let start = cursor.unwrap_or(0);
-        let start_u = usize::try_from(start).unwrap_or(usize::MAX);
-        let result =
-            EventLine::try_from_index_list(&[Self::LIST], Some(start_u), Some(limit)).await;
-
-        let events = match result {
-            Ok(r) => r.unwrap_or_default(),
-            Err(error) => {
-                error!("IndexReadFailed: Failed to read from list due to Redis error: {error}");
-                return Err(error);
-            }
-        };
-
-        let next_cursor = start + events.len() as u64;
-        Ok((events, next_cursor))
     }
 }
 

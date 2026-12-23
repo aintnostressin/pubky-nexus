@@ -20,7 +20,7 @@ use nexus_common::config::EventRetryConfig;
 use nexus_common::db::get_neo4j_graph;
 use nexus_common::db::kv::RedisOps;
 use nexus_common::db::{exec_single_row, queries};
-use nexus_common::models::event::EventLine;
+use nexus_common::models::event::{EventLine, EventStore};
 use nexus_common::models::file::FileStore;
 use nexus_common::models::homeserver::Homeserver;
 use nexus_common::models::post::PostStore;
@@ -3628,6 +3628,7 @@ async fn test_del_is_applied_unless_a_put_indexes_what_its_path_holds() -> Resul
     ];
 
     let posts = PostStore::process_wide()?;
+    let event_store = EventStore::process_wide()?;
     for (held, answer, is_handled, is_kept) in cases {
         let user = random_pubky_id();
         let user_id = user.to_string();
@@ -3665,7 +3666,7 @@ async fn test_del_is_applied_unless_a_put_indexes_what_its_path_holds() -> Resul
             !fetches.is_empty() && fetches.iter().all(|fetch| *fetch == from_the_deliverer),
             "{held}: asked of the homeserver that delivered the DEL, got {fetches:?}"
         );
-        let (lines, _) = EventLine::get_from_index(None, usize::MAX).await?;
+        let (lines, _) = event_store.lines(None, usize::MAX).await?;
         let stored_line = EventLine::new(&del, &hs_id);
         let line_stored = lines.iter().any(|line| line == stored_line.as_str());
         let applied = is_handled && !is_kept;
@@ -3737,7 +3738,8 @@ async fn test_del_fails_while_the_put_of_what_its_path_holds_is_tried_again() ->
     let file_store = FileStore::new(get_neo4j_graph()?);
     let indexed = file_store.get(user_id.as_str(), file_id.as_str()).await?;
     assert!(indexed.is_some(), "the file stays indexed");
-    let (lines, _) = EventLine::get_from_index(None, usize::MAX).await?;
+    let event_store = EventStore::process_wide()?;
+    let (lines, _) = event_store.lines(None, usize::MAX).await?;
     let stored_line = EventLine::new(&del, &hs_id);
     assert!(!lines.iter().any(|line| line == stored_line.as_str()));
 
@@ -3783,6 +3785,7 @@ async fn test_del_whose_homeserver_cannot_say_is_applied_at_its_retry_limit() ->
     ];
 
     let posts = PostStore::process_wide()?;
+    let event_store = EventStore::process_wide()?;
     for (retry_count, is_kept, queued_at) in cases {
         let user = random_pubky_id();
         let user_id = user.to_string();
@@ -3828,7 +3831,7 @@ async fn test_del_whose_homeserver_cannot_say_is_applied_at_its_retry_limit() ->
             queued_at,
             "after {retry_count} attempts"
         );
-        let (lines, _) = EventLine::get_from_index(None, usize::MAX).await?;
+        let (lines, _) = event_store.lines(None, usize::MAX).await?;
         let stored_line = EventLine::new(&format!("DEL {post_uri}"), &hs_id);
         let line_stored = lines.iter().any(|line| line == stored_line.as_str());
         assert_eq!(

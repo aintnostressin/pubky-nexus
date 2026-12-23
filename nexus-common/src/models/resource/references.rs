@@ -7,6 +7,7 @@ use crate::models::error::{ModelError, ModelResult};
 use crate::models::event::resource_changes::{
     ResourceChange, ResourceChangeKind, ResourceChangeOp,
 };
+use crate::models::event::EventStore;
 use crate::models::post::PostDetails;
 use crate::universal_tag::normalize::{normalize_uri, resource_id};
 use futures::TryStreamExt;
@@ -118,8 +119,9 @@ async fn publish(author: &str, id: &str, raw: String) -> ModelResult<()> {
         author,
     )
     .await;
+    let event_store = EventStore::process_wide()?;
     match read_outbox(&raw) {
-        Ok(lines) => ResourceChange::store_batch(&lines).await?,
+        Ok(lines) => event_store.append_resource_changes(&lines).await?,
         Err(e @ ModelError::UnreadableOutbox(_)) => error!(
             author_id = author,
             post_id = id,
@@ -317,7 +319,8 @@ pub async fn retract(author: &str, id: &str) -> ModelResult<()> {
         line.op = ResourceChangeOp::Del;
         line.at = at;
     }
-    ResourceChange::store_batch(&lines).await?;
+    let event_store = EventStore::process_wide()?;
+    event_store.append_resource_changes(&lines).await?;
     Ok(())
 }
 
@@ -412,7 +415,9 @@ mod tests {
         author: &str,
         cursor: u64,
     ) -> Result<Vec<(ResourceChangeOp, String, String, i64)>, crate::types::DynError> {
-        Ok(ResourceChange::get_from_index(cursor, 100_000)
+        let event_store = EventStore::process_wide()?;
+        Ok(event_store
+            .resource_changes(cursor, 100_000)
             .await?
             .0
             .lines
@@ -439,14 +444,15 @@ mod tests {
             .strip_prefix(&format!("pubky://{author}"))
             .unwrap()
             .to_string();
-        let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+        let event_store = EventStore::process_wide()?;
+        let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
         sync(&post, vec![line()?]).await?;
         let first = own_lines_since(&author, cursor).await?;
         assert_eq!(first.len(), 1, "{first:?}");
         assert_eq!(first[0].2, path, "the line names the post's address");
         let first_at = state(&author, &id).await?.lines[0].at;
 
-        let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+        let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
         let revision = state(&author, &id).await?.revision;
         sync(&post, vec![line()?]).await?;
         assert_eq!(
@@ -468,7 +474,7 @@ mod tests {
         };
         let post_store = PostStore::process_wide()?;
         post_store.put_to_graph(&later, None, None).await?;
-        let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+        let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
         sync(&later, vec![line()?]).await?;
         assert_eq!(
             own_lines_since(&author, cursor).await?,
@@ -505,7 +511,8 @@ mod tests {
         let first_at = state(&author, &id).await?.lines[0].at;
 
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+        let event_store = EventStore::process_wide()?;
+        let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
         sync(&post, vec![line(&post.uri)?]).await?;
         let moved = own_lines_since(&author, cursor).await?;
         assert_eq!(
@@ -529,7 +536,7 @@ mod tests {
             (path(&post.uri), first_at)
         );
 
-        let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+        let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
         sync(&post, vec![line(&post.uri)?]).await?;
         assert_eq!(own_lines_since(&author, cursor).await?, [], "a replay");
 
@@ -566,7 +573,8 @@ mod tests {
             &format!("https://example.com/{author}/refused"),
             ResourceChangeKind::Embed,
         )?;
-        let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+        let event_store = EventStore::process_wide()?;
+        let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
         let result = stage(&stale, vec![refused.clone()]).await;
         assert!(
             matches!(result, Err(ModelError::StaleWrite(_))),
@@ -665,7 +673,8 @@ mod tests {
 
         // A flush clears it and appends nothing
         set_outbox(&author, &id, UNREADABLE).await?;
-        let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+        let event_store = EventStore::process_wide()?;
+        let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
         flush(&author, &id).await?;
         assert_eq!(state(&author, &id).await?.outbox, None);
         assert!(own_lines_since(&author, cursor).await?.is_empty());
@@ -705,7 +714,7 @@ mod tests {
             newer,
             "the held append cleared only the unreadable outbox"
         );
-        let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+        let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
         flush(&author, &id).await?;
         assert_eq!(state(&author, &id).await?.outbox, None);
         assert_eq!(
@@ -718,7 +727,7 @@ mod tests {
 
         // A retract clears it and appends the dels of the post's edges
         set_outbox(&author, &id, UNREADABLE).await?;
-        let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+        let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
         retract(&author, &id).await?;
         assert_eq!(state(&author, &id).await?.outbox, None);
         assert_eq!(
@@ -775,10 +784,12 @@ mod tests {
             "orphan cleanup commits with edges, before append"
         );
         assert!(exists(&second.resource_id).await?);
+        let event_store = EventStore::process_wide()?;
         // A delete retracts what the graph holds now, after the edit's outbox
-        let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+        let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
         retract(&author, &id).await?;
-        let lines: Vec<_> = ResourceChange::get_from_index(cursor, 1000)
+        let lines: Vec<_> = event_store
+            .resource_changes(cursor, 1000)
             .await?
             .0
             .lines
@@ -849,9 +860,10 @@ mod tests {
             })
             .collect::<ModelResult<Vec<_>>>()?;
         stage(&post, lines.clone()).await?;
-        let epoch = ResourceChange::get_from_index(0, 0).await?.1;
-        ResourceChange::reseed(false).await?;
-        let (page, next_epoch, _) = ResourceChange::get_from_index(0, 1000).await?;
+        let event_store = EventStore::process_wide()?;
+        let epoch = event_store.resource_changes(0, 0).await?.1;
+        event_store.reseed_resource_changes(false).await?;
+        let (page, next_epoch, _) = event_store.resource_changes(0, 1000).await?;
         assert_ne!(epoch, next_epoch);
         let own: Vec<_> = page
             .lines
@@ -869,9 +881,9 @@ mod tests {
                 .any(|line| line.resource_id == expected.resource_id));
         }
         // Even after a seed, retrying the committed outbox appends harmless duplicates.
-        let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
+        let (_, _, cursor) = event_store.resource_changes(0, 0).await?;
         flush(&author, id).await?;
-        let replayed = ResourceChange::get_from_index(cursor, 1000).await?.0.lines;
+        let replayed = event_store.resource_changes(cursor, 1000).await?.0.lines;
         assert_eq!(replayed.len(), lines.len());
         for expected in &lines {
             assert!(replayed
@@ -970,8 +982,9 @@ mod tests {
             )
             .await?;
 
-        ResourceChange::reseed(false).await?;
-        let (page, _, _) = ResourceChange::get_from_index(0, usize::MAX).await?;
+        let event_store = EventStore::process_wide()?;
+        event_store.reseed_resource_changes(false).await?;
+        let (page, _, _) = event_store.resource_changes(0, usize::MAX).await?;
         let own: Vec<_> = page
             .lines
             .iter()
@@ -1010,7 +1023,7 @@ mod tests {
         for expected in &lines {
             assert!(!exists(&expected.resource_id).await?, "no Resource is left");
         }
-        ResourceChange::reseed(false).await?;
+        event_store.reseed_resource_changes(false).await?;
         Ok(())
     }
 }

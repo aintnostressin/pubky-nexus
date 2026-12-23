@@ -3,7 +3,7 @@ use crate::{
     event_processor::utils::watcher::WatcherTest,
 };
 use anyhow::Result;
-use nexus_common::models::event::EventLine;
+use nexus_common::models::event::EventStore;
 use nexus_common::models::user::USER_NAME_KEY_PARTS;
 use nexus_common::utils::test_utils::sorted_set_score;
 use pubky::Keypair;
@@ -28,8 +28,9 @@ async fn test_homeserver_user_put_event() -> Result<()> {
         name: "Watcher:UserEvent:User".to_string(),
         status: Some("Running Nexus Watcher".to_string()),
     };
+    let event_store = EventStore::process_wide()?;
     // Uncapped: the shared event log is append-only and unbounded.
-    let (_, events_in_redis_before) = EventLine::get_from_index(None, usize::MAX).await.unwrap();
+    let (_, events_in_redis_before) = event_store.lines(None, usize::MAX).await.unwrap();
 
     let user_id = test.create_user(&user_kp, &user).await?;
 
@@ -62,7 +63,7 @@ async fn test_homeserver_user_put_event() -> Result<()> {
     }
 
     // CACHE_OP: Check if the event writes in the graph
-    let (_, events_in_redis_after) = EventLine::get_from_index(None, usize::MAX).await.unwrap();
+    let (_, events_in_redis_after) = event_store.lines(None, usize::MAX).await.unwrap();
     assert!(events_in_redis_after > events_in_redis_before);
 
     // Sorted:Users:Name
