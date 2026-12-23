@@ -5,6 +5,7 @@ use axum::http::Method;
 
 mod middleware;
 mod openapi;
+mod own_connection;
 mod versions;
 
 /// The three documents the Swagger UI offers, each at the address it is served from.

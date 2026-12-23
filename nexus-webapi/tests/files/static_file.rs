@@ -6,7 +6,9 @@ use anyhow::Result;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use nexus_common::models::file::FileStore;
-use nexus_common::utils::test_utils::{default_graph_tests, default_ingestor_tests};
+use nexus_common::utils::test_utils::{
+    default_cache_tests, default_graph_tests, default_ingestor_tests,
+};
 use nexus_common::RateLimitConfig;
 use nexus_webapi::media::test_utils::default_subprocess_tests;
 use nexus_webapi::media::MediaPermits;
@@ -145,6 +147,7 @@ async fn test_static_serving_at_capacity_returns_503() -> Result<()> {
     // Zero permits: a pool that can never grant one sheds with AtCapacity immediately.
     let state = AppState::new(
         default_graph_tests().await,
+        default_cache_tests().await,
         files_dir.path().to_path_buf(),
         default_ingestor_tests(),
         MediaPermits::new(0),

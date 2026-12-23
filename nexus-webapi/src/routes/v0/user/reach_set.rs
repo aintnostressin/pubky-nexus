@@ -7,11 +7,12 @@ use crate::routes::v0::endpoints::USER_REACH_SET_ROUTE;
 use crate::routes::v0::stream::posts::resolve_wot_depth;
 use crate::routes::{Path, Query};
 use crate::{Error, Result};
+use axum::extract::State;
 use axum::http::header::{ETAG, IF_NONE_MATCH};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use nexus_common::models::follow::reach::{reach_set, ReachSet};
+use nexus_common::models::follow::{reach::ReachSet, FollowStore};
 use serde::Deserialize;
 use tracing::debug;
 
@@ -45,6 +46,7 @@ pub struct ReachSetQuery {
     )
 )]
 pub async fn user_reach_set_handler(
+    State(follow_store): State<FollowStore>,
     Path(user_id): Path<PubkyId>,
     Query(query): Query<ReachSetQuery>,
     headers: HeaderMap,
@@ -54,7 +56,10 @@ pub async fn user_reach_set_handler(
         user_id, query.depth
     );
     let depth = resolve_wot_depth(query.depth)?;
-    let Some(set) = reach_set(&user_id, depth, REACH_SET_MAX_USERS).await? else {
+    let Some(set) = follow_store
+        .reach_set(&user_id, depth, REACH_SET_MAX_USERS)
+        .await?
+    else {
         return Err(Error::user_not_found(user_id));
     };
     let digest = set.digest();

@@ -2,19 +2,14 @@ use super::utils::find_follow_relationship;
 use crate::event_processor::users::utils::{check_member_most_followed, find_user_counts};
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
-use nexus_common::{
-    db::RedisOps,
-    models::{
-        follow::{Followers, Following},
-        user::Relationship,
-    },
-};
+use nexus_common::models::{follow::FollowStore, user::Relationship};
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::PubkyAppUser;
 
 #[tokio_shared_rt::test(shared)]
 async fn test_homeserver_put_follow() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let follows = FollowStore::process_wide()?;
 
     // Create first user (follower)
     let follower_kp = Keypair::random();
@@ -58,12 +53,14 @@ async fn test_homeserver_put_follow() -> Result<()> {
     );
 
     // CACHE_OP: Assert the new follower relationship exists in Nexus
-    let (_exist, member) = Followers::check_set_member(&[&followee_id], &follower_id)
+    let member = follows
+        .has_follower(&followee_id, &follower_id)
         .await
         .unwrap();
     assert!(member);
 
-    let (_exist, member) = Following::check_set_member(&[&follower_id], &followee_id)
+    let member = follows
+        .is_following(&follower_id, &followee_id)
         .await
         .unwrap();
     assert!(member);
@@ -102,6 +99,7 @@ async fn test_homeserver_put_follow() -> Result<()> {
 #[tokio_shared_rt::test(shared)]
 async fn test_homeserver_ignores_self_follow() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let follows = FollowStore::process_wide()?;
     let user_kp = Keypair::random();
     let user = PubkyAppUser {
         bio: Some("test_homeserver_self_follow".to_string()),
@@ -118,12 +116,12 @@ async fn test_homeserver_ignores_self_follow() -> Result<()> {
         !find_follow_relationship(&user_id, &user_id).await?,
         "Self-follow should not be created in the graph"
     );
-    let (_, is_follower) = Followers::check_set_member(&[&user_id], &user_id).await?;
+    let is_follower = follows.has_follower(&user_id, &user_id).await?;
     assert!(
         !is_follower,
         "Self-follow should not be added to the followers index"
     );
-    let (_, is_following) = Following::check_set_member(&[&user_id], &user_id).await?;
+    let is_following = follows.is_following(&user_id, &user_id).await?;
     assert!(
         !is_following,
         "Self-follow should not be added to the following index"

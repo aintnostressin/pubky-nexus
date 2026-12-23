@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::FromRef;
-use nexus_common::db::Graph;
+use nexus_common::db::{Cache, Graph};
 use nexus_common::models::file::FileStore;
+use nexus_common::models::follow::FollowStore;
 use nexus_common::models::user::UserIngestor;
 use nexus_common::services::BootstrapService;
 
@@ -17,6 +18,8 @@ use crate::media::{FailFastGate, MediaPermits, MediaSubprocess, QueuedGate, Vari
 /// connections.
 pub trait WebApiContext: Send + Sync {
     fn file_store(&self) -> &FileStore;
+
+    fn follow_store(&self) -> &FollowStore;
 
     fn bootstrap_service(&self) -> &BootstrapService;
 
@@ -37,8 +40,9 @@ pub trait WebApiContext: Send + Sync {
 
 /// The context the API runs on outside of tests.
 struct ApiDependencies {
-    /// Over the API's own connections, not the process-wide ones the watcher uses.
+    // The stores are over the API's own connections, not the process-wide ones the watcher uses.
     file_store: FileStore,
+    follow_store: FollowStore,
     bootstrap_service: BootstrapService,
     files_path: PathBuf,
     ingestor: Arc<UserIngestor>,
@@ -49,6 +53,10 @@ struct ApiDependencies {
 impl WebApiContext for ApiDependencies {
     fn file_store(&self) -> &FileStore {
         &self.file_store
+    }
+
+    fn follow_store(&self) -> &FollowStore {
+        &self.follow_store
     }
 
     fn bootstrap_service(&self) -> &BootstrapService {
@@ -82,15 +90,17 @@ impl AppState {
     /// let each gate run `max_concurrency` subprocesses of its own.
     pub fn new(
         graph: Arc<dyn Graph>,
+        cache: Arc<dyn Cache>,
         files_path: PathBuf,
         ingestor: Arc<UserIngestor>,
         permits: MediaPermits,
         subprocess: MediaSubprocess,
     ) -> Self {
-        let file_store = FileStore::new(graph);
+        let file_store = FileStore::new(graph.clone());
         Self::from_context(Arc::new(ApiDependencies {
             bootstrap_service: BootstrapService::new(file_store.clone()),
             file_store,
+            follow_store: FollowStore::new(graph, cache),
             files_path,
             ingestor,
             queued_variant_controller: VariantController::new(
@@ -122,6 +132,12 @@ impl Deref for AppState {
 impl FromRef<AppState> for FileStore {
     fn from_ref(state: &AppState) -> Self {
         state.file_store().clone()
+    }
+}
+
+impl FromRef<AppState> for FollowStore {
+    fn from_ref(state: &AppState) -> Self {
+        state.follow_store().clone()
     }
 }
 

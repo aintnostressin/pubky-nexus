@@ -7,7 +7,7 @@ use crate::db::kv::{sets, RedisError, RedisResult, SortOrder};
 use crate::db::{fetch_all_rows_from_graph, get_redis_cache, queries, RedisOps};
 use crate::models::error::ModelError;
 use crate::models::error::ModelResult;
-use crate::models::follow::{Followers, Following, Friends, UserFollows};
+use crate::models::follow::FollowStore;
 use crate::models::post::{PostStream, POST_REPLIES_PER_POST_KEY_PARTS};
 use crate::types::{StreamReach, Timeframe, WotDepth};
 
@@ -417,36 +417,43 @@ impl UserStream {
             tags,
         } = input;
         let user_ids = match source {
-            UserStreamSource::Followers => Followers::get_by_id(
-                user_id
-                    .ok_or("User ID should be provided for user streams with source 'followers'")
-                    .map_err(ModelError::from_generic)?
-                    .as_str(),
-                skip,
-                limit,
-            )
-            .await?
-            .map(|u| u.0),
-            UserStreamSource::Following => Following::get_by_id(
-                user_id
-                    .ok_or("User ID should be provided for user streams with source 'following'")
-                    .map_err(ModelError::from_generic)?
-                    .as_str(),
-                skip,
-                limit,
-            )
-            .await?
-            .map(|u| u.0),
-            UserStreamSource::Friends => Friends::get_by_id(
-                user_id
-                    .ok_or("User ID should be provided for user streams with source 'friends'")
-                    .map_err(ModelError::from_generic)?
-                    .as_str(),
-                skip,
-                limit,
-            )
-            .await?
-            .map(|u| u.0),
+            UserStreamSource::Followers => FollowStore::process_wide()?
+                .followers(
+                    user_id
+                        .ok_or(
+                            "User ID should be provided for user streams with source 'followers'",
+                        )
+                        .map_err(ModelError::from_generic)?
+                        .as_str(),
+                    skip,
+                    limit,
+                )
+                .await?
+                .map(|u| u.0),
+            UserStreamSource::Following => FollowStore::process_wide()?
+                .following(
+                    user_id
+                        .ok_or(
+                            "User ID should be provided for user streams with source 'following'",
+                        )
+                        .map_err(ModelError::from_generic)?
+                        .as_str(),
+                    skip,
+                    limit,
+                )
+                .await?
+                .map(|u| u.0),
+            UserStreamSource::Friends => FollowStore::process_wide()?
+                .friends(
+                    user_id
+                        .ok_or("User ID should be provided for user streams with source 'friends'")
+                        .map_err(ModelError::from_generic)?
+                        .as_str(),
+                    skip,
+                    limit,
+                )
+                .await?
+                .map(|u| u.0),
             UserStreamSource::MostFollowed => Self::get_most_followed(skip, limit).await?,
             UserStreamSource::Influencers => Influencers::get_influencers(
                 user_id.as_deref(),

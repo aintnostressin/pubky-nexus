@@ -1,6 +1,5 @@
-use crate::db::kv::RedisResult;
 use crate::models::error::ModelResult;
-use crate::models::follow::{Followers, UserFollows};
+use crate::models::follow::FollowStore;
 
 use super::users_exist;
 use serde::{Deserialize, Serialize};
@@ -27,10 +26,11 @@ impl Relationship {
 
     /// Follow membership from the Followers sets. Callers settle that both
     /// users exist first; a page does that once, not per row.
-    pub async fn from_follow_sets(user_id: &str, viewer_id: &str) -> RedisResult<Self> {
+    pub async fn from_follow_sets(user_id: &str, viewer_id: &str) -> ModelResult<Self> {
+        let follows = FollowStore::process_wide()?;
         let (following, followed_by) = tokio::try_join!(
-            Followers::check_in_index(user_id, viewer_id),
-            Followers::check_in_index(viewer_id, user_id),
+            follows.has_follower(user_id, viewer_id),
+            follows.has_follower(viewer_id, user_id),
         )?;
         Ok(Self {
             followed_by,

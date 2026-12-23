@@ -7,10 +7,7 @@ use crate::db::queries::get::TrustRule;
 use crate::db::{get_neo4j_graph, queries, GraphError, GraphResult, RedisOps};
 use crate::models::error::ModelError;
 use crate::models::error::ModelResult;
-use crate::models::{
-    follow::{Followers, Following, Friends, UserFollows},
-    post::search::PostsByTagSearch,
-};
+use crate::models::{follow::FollowStore, post::search::PostsByTagSearch};
 use crate::types::{DomainTrust, Pagination, StreamReach, StreamSorting, WotDepth};
 use futures::stream::{self, StreamExt};
 use futures::TryStreamExt;
@@ -710,19 +707,22 @@ impl PostStream {
         let observer_id = source.get_observer();
         let user_ids = match &source {
             StreamSource::Following { observer_id } => {
-                Following::get_by_id(observer_id, None, custom_limit)
+                FollowStore::process_wide()?
+                    .following(observer_id, None, custom_limit)
                     .await?
                     .unwrap_or_default()
                     .0
             }
             StreamSource::Followers { observer_id } => {
-                Followers::get_by_id(observer_id, None, custom_limit)
+                FollowStore::process_wide()?
+                    .followers(observer_id, None, custom_limit)
                     .await?
                     .unwrap_or_default()
                     .0
             }
             StreamSource::Friends { observer_id } => {
-                Friends::get_by_id(observer_id, None, custom_limit)
+                FollowStore::process_wide()?
+                    .friends(observer_id, None, custom_limit)
                     .await?
                     .unwrap_or_default()
                     .0

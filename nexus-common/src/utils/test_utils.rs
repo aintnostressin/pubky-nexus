@@ -13,7 +13,7 @@ use pubky::{Keypair, PublicKey};
 use pubky_social_specs::PubkyId;
 
 use crate::db::kv::{RedisError, RedisResult};
-use crate::db::{Graph, Neo4JConfig, Neo4jConnector};
+use crate::db::{Cache, DatabaseConfig, Graph, Neo4JConfig, Neo4jConnector, RedisConnector};
 use crate::models::error::{ModelError, ModelResult};
 use crate::models::user::{PubkyConnectorResolver, UserIngestor};
 
@@ -167,6 +167,14 @@ pub async fn default_graph_tests() -> Arc<dyn Graph> {
         .await
         .expect("the test Neo4j answers")
         .graph()
+}
+
+/// A [`Cache`] for tests, with a pool of its own on the default stack's Redis.
+pub async fn default_cache_tests() -> Arc<dyn Cache> {
+    let connector = RedisConnector::connect(&DatabaseConfig::default().redis)
+        .await
+        .expect("the test Redis answers");
+    Arc::new(connector)
 }
 
 /// Default user ingestor for tests: empty HS blacklist (ingest everything).

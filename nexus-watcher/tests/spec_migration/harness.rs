@@ -11,7 +11,7 @@ use chrono::Utc;
 use nexus_common::config::EventRetryConfig;
 use nexus_common::db::PubkyConnector;
 use nexus_common::media::file_folder;
-use nexus_common::models::follow::{Followers, Following, UserFollows};
+use nexus_common::models::follow::FollowStore;
 use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
 use nexus_common::models::notification::Notification;
 use nexus_common::models::post::{PostStream, PostView};
@@ -526,7 +526,8 @@ pub async fn author_posts(author: &User) -> Result<Vec<String>> {
 }
 
 pub async fn followers(user: &User) -> Result<Vec<String>> {
-    Ok(Followers::get_by_id(&user.id(), None, Some(100))
+    Ok(FollowStore::process_wide()?
+        .followers(&user.id(), None, Some(100))
         .await
         .map_err(|e| anyhow!("{e}"))?
         .map(|f| f.0)
@@ -534,7 +535,8 @@ pub async fn followers(user: &User) -> Result<Vec<String>> {
 }
 
 pub async fn following(user: &User) -> Result<Vec<String>> {
-    Ok(Following::get_by_id(&user.id(), None, Some(100))
+    Ok(FollowStore::process_wide()?
+        .following(&user.id(), None, Some(100))
         .await
         .map_err(|e| anyhow!("{e}"))?
         .map(|f| f.0)

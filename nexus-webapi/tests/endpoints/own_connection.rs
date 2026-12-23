@@ -1,4 +1,4 @@
-//! The file routes read through the API's own graph connections, not the process-wide ones the
+//! The routes on a store read through the API's own connections, not the process-wide ones the
 //! watcher and the jobs use. No test here starts the shared server or sets the stack up, so a
 //! read that reached for the process-wide connection would find none and answer 500. That
 //! needs a process per test, which nextest gives.
@@ -7,7 +7,9 @@ use anyhow::Result;
 use axum::body::{to_bytes, Body};
 use axum::http::{header::CONTENT_TYPE, Request, StatusCode};
 use axum::Router;
-use nexus_common::utils::test_utils::{default_graph_tests, default_ingestor_tests};
+use nexus_common::utils::test_utils::{
+    default_cache_tests, default_graph_tests, default_ingestor_tests,
+};
 use nexus_common::RateLimitConfig;
 use nexus_webapi::media::test_utils::default_subprocess_tests;
 use nexus_webapi::media::MediaPermits;
@@ -25,6 +27,7 @@ const FILE_ID: &str = "2ZK2H8P2T5NG0";
 async fn app(files_dir: &TempDir) -> Result<Router> {
     let state = AppState::new(
         default_graph_tests().await,
+        default_cache_tests().await,
         files_dir.path().to_path_buf(),
         default_ingestor_tests(),
         MediaPermits::new(1),
@@ -68,5 +71,37 @@ async fn files_by_uris_need_no_process_wide_connection() -> Result<()> {
 
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body[0]["id"], FILE_ID);
+    Ok(())
+}
+
+// From docker/test-graph/mocks/search-reach.cypher
+const OBSERVER: &str = "wnhrmj3b1tt3n6fr7fhedgak4q11e9i1uxm4dmiactgeobyu9wpy";
+const FRIEND: &str = "x4rt7xeww7k48jwoomu8gwhsa3t775okm9onhc9dzmwpm8mzupay";
+
+#[tokio::test]
+async fn follow_lists_need_no_process_wide_connection() -> Result<()> {
+    let files_dir = TempDir::new()?;
+    for list in ["followers", "following", "friends"] {
+        let request = Request::get(format!("/v0/user/{OBSERVER}/{list}")).body(Body::empty())?;
+
+        let (status, body) = json_response(app(&files_dir).await?, request).await?;
+
+        assert_eq!(status, StatusCode::OK, "{list}: {body}");
+        let ids = body.as_array().expect("a list of ids");
+        assert!(ids.contains(&json!(FRIEND)), "{list}: {body}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reach_set_needs_no_process_wide_connection() -> Result<()> {
+    let files_dir = TempDir::new()?;
+    let request = Request::get(format!("/v1/user/{OBSERVER}/reach-set")).body(Body::empty())?;
+
+    let (status, body) = json_response(app(&files_dir).await?, request).await?;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let authors = body["authors"].as_array().expect("a list of ids");
+    assert!(authors.contains(&json!(FRIEND)), "{body}");
     Ok(())
 }

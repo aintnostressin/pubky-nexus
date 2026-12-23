@@ -1,6 +1,5 @@
 use super::query::Query;
 use crate::db::{get_neo4j_graph, graph::error::GraphResult};
-use futures::TryStreamExt;
 use neo4rs::Row;
 use serde::de::DeserializeOwned;
 
@@ -17,22 +16,10 @@ pub enum OperationOutcome {
     MissingDependency,
 }
 
-/// Executes a graph query expected to return exactly one row containing a boolean column named
-/// "flag". Interprets the boolean as follows:
-///
-/// - `true` => Returns [`OperationOutcome::Updated`]
-/// - `false` => Returns [`OperationOutcome::CreatedOrDeleted`]
-///
-/// If no rows are returned, this function returns [`OperationOutcome::MissingDependency`], typically
-/// indicating a missing dependency or an unmatched query condition.
+/// Runs a query whose one row says what it did, on the process-wide graph: see `run_operation`
+/// of [`Graph`](crate::db::Graph).
 pub async fn execute_graph_operation(query: Query) -> GraphResult<OperationOutcome> {
-    // The "flag" field indicates a specific condition in the query
-    let maybe_flag = fetch_key_from_graph(query, "flag").await?;
-    match maybe_flag {
-        Some(true) => Ok(OperationOutcome::Updated),
-        Some(false) => Ok(OperationOutcome::CreatedOrDeleted),
-        None => Ok(OperationOutcome::MissingDependency),
-    }
+    get_neo4j_graph()?.run_operation(query).await
 }
 
 /// Exec a fire-and-forget graph query (no rows needed).
@@ -41,11 +28,7 @@ pub async fn exec_single_row(query: Query) -> GraphResult<()> {
 }
 
 pub async fn fetch_row_from_graph(query: Query) -> GraphResult<Option<Row>> {
-    let graph = get_neo4j_graph()?;
-
-    let mut result = graph.execute(query).await?;
-
-    result.try_next().await.map_err(Into::into)
+    get_neo4j_graph()?.fetch_row(query).await
 }
 
 pub async fn fetch_all_rows_from_graph(query: Query) -> GraphResult<Vec<Row>> {
@@ -55,17 +38,7 @@ pub async fn fetch_all_rows_from_graph(query: Query) -> GraphResult<Vec<Row>> {
 /// Fetch the value of type T mapped to a specific key from the first row of a graph query's result
 pub async fn fetch_key_from_graph<T>(query: Query, key: &str) -> GraphResult<Option<T>>
 where
-    // Key point: DeserializeOwned ensures we can deserialize into any type that implements it
     T: DeserializeOwned + Send + Sync,
 {
-    let maybe_row = fetch_row_from_graph(query).await?;
-
-    let Some(row) = maybe_row else {
-        return Ok(None);
-    };
-
-    row.get(key)
-        .map(Some)
-        .map_err(Into::into)
-        .inspect_err(|e| tracing::error!("Failed to get {key} from query result: {e}"))
+    get_neo4j_graph()?.fetch_key(query, key).await
 }

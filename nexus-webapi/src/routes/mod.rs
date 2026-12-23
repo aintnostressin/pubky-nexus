@@ -9,7 +9,7 @@ use axum::http::request::Parts;
 use axum::http::{header::ETAG, HeaderName, Request, StatusCode};
 use axum::Json as AxumJson;
 use axum::Router;
-use nexus_common::db::Graph;
+use nexus_common::db::{Cache, Graph};
 use nexus_common::RateLimitConfig;
 use tokio::sync::watch::Receiver;
 use tower_http::compression::CompressionLayer;
@@ -80,9 +80,15 @@ where
     }
 }
 
-pub fn routes(ctx: &ApiContext, graph: Arc<dyn Graph>, shutdown_rx: Receiver<bool>) -> Router {
+pub fn routes(
+    ctx: &ApiContext,
+    graph: Arc<dyn Graph>,
+    cache: Arc<dyn Cache>,
+    shutdown_rx: Receiver<bool>,
+) -> Router {
     let state = AppState::new(
         graph,
+        cache,
         ctx.api_config.stack.files_path.clone(),
         ctx.ingestor.clone(),
         MediaPermits::new(ctx.api_config.stack.media.max_concurrency),

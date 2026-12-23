@@ -1,4 +1,5 @@
-use crate::db::{fetch_all_rows_from_graph, fetch_key_from_graph, queries, GraphError};
+use super::FollowStore;
+use crate::db::{queries, GraphError};
 use crate::models::error::ModelResult;
 use crate::types::{StreamReach, WotDepth};
 use pubky_social_specs::PubkyId;
@@ -9,42 +10,13 @@ use utoipa::ToSchema;
 
 const REACH_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Authors resolved from a reach by [`reach_authors`].
+/// Authors resolved from a reach by [`FollowStore::reach_authors`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ReachAuthors {
     /// At most `limit` authors, the most prolific first.
     pub author_ids: Vec<PubkyId>,
     /// The reach held more than `limit` authors, so `author_ids` is a subset.
     pub met_limit: bool,
-}
-
-/// Resolves up to `limit` users in `observer_id`'s `reach` who authored at
-/// least one post, never including the observer. Users without posts are left
-/// out: they cannot match a post search, so neither `limit` nor `met_limit`
-/// counts them. A larger reach is trimmed to the authors with the most posts,
-/// so a scoped search keeps the ones most likely to match, and the result is
-/// flagged with `met_limit`. An unknown observer has an empty reach.
-///
-/// # Errors
-/// Returns an error when the graph read fails, including
-/// `GraphError::QueryTimeout` for a traversal over its budget.
-pub async fn reach_authors(
-    observer_id: &str,
-    reach: &StreamReach,
-    limit: usize,
-) -> ModelResult<ReachAuthors> {
-    // One extra row tells a reach of exactly `limit` authors from a larger one
-    let query =
-        queries::get::get_reach_authors_by_posts(observer_id, reach, limit.saturating_add(1));
-    let rows = timeout(REACH_QUERY_TIMEOUT, fetch_all_rows_from_graph(query))
-        .await
-        .map_err(|_| GraphError::QueryTimeout)??;
-    let ids = rows
-        .iter()
-        .map(|row| row.get::<String>("author_id"))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(GraphError::from)?;
-    Ok(trim_to_limit(ids, limit))
 }
 
 /// Keeps the first `limit` of `ids`, flagging with `met_limit` that there were
@@ -69,7 +41,7 @@ fn trim_to_limit(ids: Vec<String>, limit: usize) -> ReachAuthors {
     }
 }
 
-/// The users a Web of Trust reaches, as [`reach_set`] reads them.
+/// The users a Web of Trust reaches, as [`FollowStore::reach_set`] reads them.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, ToSchema)]
 pub struct ReachSet {
     /// The reached users' ids, at most the limit asked: the users the observer follows first,
@@ -95,68 +67,102 @@ impl ReachSet {
     }
 }
 
-/// Resolves up to `limit` users in `observer_id`'s Web of Trust at `depth`: every user
-/// `source=wot` reads posts from, never the observer, whether or not they posted. The users the
-/// observer follows come first, so a reach over `limit` keeps them, then the rest. Within each,
-/// users with a profile come before key-discovery stubs, then those more of the observer's follows
-/// follow, then by id: a stub has no profile, so the stubs the observer does not follow itself,
-/// such as keys made in bulk and followed by an account it follows, rank after every user with
-/// one and cannot crowd them out at the limit. A longer reach is flagged `truncated`. `None` for
-/// an unknown observer.
-///
-/// # Errors
-/// Returns an error when the graph read fails, including
-/// `GraphError::QueryTimeout` for a traversal over its budget.
-pub async fn reach_set(
-    observer_id: &str,
-    depth: WotDepth,
-    limit: usize,
-) -> ModelResult<Option<ReachSet>> {
-    // One extra row tells a reach of exactly `limit` users from a larger one
-    let query = queries::get::get_reach_set(observer_id, depth, limit.saturating_add(1));
-    let rows = timeout(REACH_QUERY_TIMEOUT, fetch_all_rows_from_graph(query))
-        .await
-        .map_err(|_| GraphError::QueryTimeout)??;
-    if rows.is_empty() {
-        return Ok(None);
+impl FollowStore {
+    /// Resolves up to `limit` users in `observer_id`'s `reach` who authored at
+    /// least one post, never including the observer. Users without posts are left
+    /// out: they cannot match a post search, so neither `limit` nor `met_limit`
+    /// counts them. A larger reach is trimmed to the authors with the most posts,
+    /// so a scoped search keeps the ones most likely to match, and the result is
+    /// flagged with `met_limit`. An unknown observer has an empty reach.
+    ///
+    /// # Errors
+    /// Returns an error when the graph read fails, including
+    /// `GraphError::QueryTimeout` for a traversal over its budget.
+    pub async fn reach_authors(
+        &self,
+        observer_id: &str,
+        reach: &StreamReach,
+        limit: usize,
+    ) -> ModelResult<ReachAuthors> {
+        // One extra row tells a reach of exactly `limit` authors from a larger one
+        let query =
+            queries::get::get_reach_authors_by_posts(observer_id, reach, limit.saturating_add(1));
+        let rows = timeout(REACH_QUERY_TIMEOUT, self.graph.fetch_all_rows(query))
+            .await
+            .map_err(|_| GraphError::QueryTimeout)??;
+        let ids = rows
+            .iter()
+            .map(|row| row.get::<String>("author_id"))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(GraphError::from)?;
+        Ok(trim_to_limit(ids, limit))
     }
-    let ids = rows
-        .iter()
-        .map(|row| row.get::<Option<String>>("id"))
-        .filter_map(Result::transpose)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(GraphError::from)?;
-    let ReachAuthors {
-        author_ids,
-        met_limit,
-    } = trim_to_limit(ids, limit);
-    Ok(Some(ReachSet {
-        authors: author_ids.iter().map(ToString::to_string).collect(),
-        truncated: met_limit,
-    }))
-}
 
-/// Whether `user_id` is in `observer_id`'s `reach`, asked of the graph like
-/// [`reach_authors`], so the two cannot disagree on membership; a user in the
-/// reach who never posted is reached here but absent from [`reach_authors`].
-/// The observer is never in their own reach, and unknown users are in nobody's.
-///
-/// # Errors
-/// Returns an error when the graph read fails, including
-/// `GraphError::QueryTimeout`.
-pub async fn reach_contains(
-    observer_id: &str,
-    reach: &StreamReach,
-    user_id: &str,
-) -> ModelResult<bool> {
-    if user_id == observer_id {
-        return Ok(false);
+    /// Resolves up to `limit` users in `observer_id`'s Web of Trust at `depth`: every user
+    /// `source=wot` reads posts from, never the observer, whether or not they posted. The users the
+    /// observer follows come first, so a reach over `limit` keeps them, then the rest. Within each,
+    /// users with a profile come before key-discovery stubs, then those more of the observer's follows
+    /// follow, then by id: a stub has no profile, so the stubs the observer does not follow itself,
+    /// such as keys made in bulk and followed by an account it follows, rank after every user with
+    /// one and cannot crowd them out at the limit. A longer reach is flagged `truncated`. `None` for
+    /// an unknown observer.
+    ///
+    /// # Errors
+    /// Returns an error when the graph read fails, including
+    /// `GraphError::QueryTimeout` for a traversal over its budget.
+    pub async fn reach_set(
+        &self,
+        observer_id: &str,
+        depth: WotDepth,
+        limit: usize,
+    ) -> ModelResult<Option<ReachSet>> {
+        // One extra row tells a reach of exactly `limit` users from a larger one
+        let query = queries::get::get_reach_set(observer_id, depth, limit.saturating_add(1));
+        let rows = timeout(REACH_QUERY_TIMEOUT, self.graph.fetch_all_rows(query))
+            .await
+            .map_err(|_| GraphError::QueryTimeout)??;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let ids = rows
+            .iter()
+            .map(|row| row.get::<Option<String>>("id"))
+            .filter_map(Result::transpose)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(GraphError::from)?;
+        let ReachAuthors {
+            author_ids,
+            met_limit,
+        } = trim_to_limit(ids, limit);
+        Ok(Some(ReachSet {
+            authors: author_ids.iter().map(ToString::to_string).collect(),
+            truncated: met_limit,
+        }))
     }
-    let query = queries::get::reach_contains_user(observer_id, user_id, reach);
-    let reached = timeout(REACH_QUERY_TIMEOUT, fetch_key_from_graph(query, "reached"))
-        .await
-        .map_err(|_| GraphError::QueryTimeout)??;
-    Ok(reached.unwrap_or(false))
+
+    /// Whether `user_id` is in `observer_id`'s `reach`, asked of the graph like
+    /// [`Self::reach_authors`], so the two cannot disagree on membership; a user in the
+    /// reach who never posted is reached here but absent from [`Self::reach_authors`].
+    /// The observer is never in their own reach, and unknown users are in nobody's.
+    ///
+    /// # Errors
+    /// Returns an error when the graph read fails, including
+    /// `GraphError::QueryTimeout`.
+    pub async fn reach_contains(
+        &self,
+        observer_id: &str,
+        reach: &StreamReach,
+        user_id: &str,
+    ) -> ModelResult<bool> {
+        if user_id == observer_id {
+            return Ok(false);
+        }
+        let query = queries::get::reach_contains_user(observer_id, user_id, reach);
+        let reached = timeout(REACH_QUERY_TIMEOUT, self.graph.fetch_key(query, "reached"))
+            .await
+            .map_err(|_| GraphError::QueryTimeout)??;
+        Ok(reached.unwrap_or(false))
+    }
 }
 
 #[cfg(test)]
@@ -227,6 +233,7 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn reach_authors_resolves_every_reach_without_the_observer() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let store = FollowStore::process_wide()?;
 
         // FRIEND authored a post and a reply, FOLLOWED and D2 one post each;
         // equal counts break ties by id descending. LURKER is in every reach of
@@ -241,7 +248,7 @@ mod tests {
             (wot(3), vec![FRIEND, D2, FOLLOWED]),
         ];
         for (reach, expected) in cases {
-            let authors = reach_authors(OBS, &reach, 1_000).await?;
+            let authors = store.reach_authors(OBS, &reach, 1_000).await?;
             assert_eq!(as_strs(&authors.author_ids), expected, "{reach:?}");
             assert!(!authors.met_limit, "{reach:?}");
         }
@@ -251,6 +258,7 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn reach_authors_skips_users_without_posts() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let store = FollowStore::process_wide()?;
 
         // An id that does not parse would be dropped as invalid, which would
         // pass the assertions below for the wrong reason
@@ -266,18 +274,21 @@ mod tests {
             wot(1),
             wot(3),
         ] {
-            let authors = reach_authors(OBS, &reach, 1_000).await?;
+            let authors = store.reach_authors(OBS, &reach, 1_000).await?;
             assert!(
                 !as_strs(&authors.author_ids).contains(&LURKER),
                 "{reach:?} must not list a user without posts"
             );
             // It is in the reach; it just has nothing a post search can find
-            assert!(reach_contains(OBS, &reach, LURKER).await?, "{reach:?}");
+            assert!(
+                store.reach_contains(OBS, &reach, LURKER).await?,
+                "{reach:?}"
+            );
         }
 
         // FRIEND and FOLLOWED are the only authors OBS follows, so a limit of
         // two is not met even though the reach holds LURKER too
-        let authors = reach_authors(OBS, &StreamReach::Following, 2).await?;
+        let authors = store.reach_authors(OBS, &StreamReach::Following, 2).await?;
         assert_eq!(as_strs(&authors.author_ids), vec![FRIEND, FOLLOWED]);
         assert!(
             !authors.met_limit,
@@ -289,6 +300,7 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn reach_authors_trims_to_the_most_prolific_authors() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let store = FollowStore::process_wide()?;
 
         // The wot_2 reach holds exactly three authors
         let trimmed = |ids: &[&str]| ReachAuthors {
@@ -299,13 +311,16 @@ mod tests {
             met_limit: true,
         };
         assert_eq!(
-            reach_authors(OBS, &wot(2), 2).await?,
+            store.reach_authors(OBS, &wot(2), 2).await?,
             trimmed(&[FRIEND, D2])
         );
-        assert_eq!(reach_authors(OBS, &wot(2), 1).await?, trimmed(&[FRIEND]));
-        assert_eq!(reach_authors(OBS, &wot(2), 0).await?, trimmed(&[]));
+        assert_eq!(
+            store.reach_authors(OBS, &wot(2), 1).await?,
+            trimmed(&[FRIEND])
+        );
+        assert_eq!(store.reach_authors(OBS, &wot(2), 0).await?, trimmed(&[]));
 
-        let exact = reach_authors(OBS, &wot(2), 3).await?;
+        let exact = store.reach_authors(OBS, &wot(2), 3).await?;
         assert_eq!(as_strs(&exact.author_ids), vec![FRIEND, D2, FOLLOWED]);
         assert!(
             !exact.met_limit,
@@ -317,15 +332,16 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn reach_authors_is_empty_for_unknown_or_isolated_observers() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let store = FollowStore::process_wide()?;
 
         assert_eq!(
-            reach_authors(UNKNOWN, &wot(3), 1_000).await?,
+            store.reach_authors(UNKNOWN, &wot(3), 1_000).await?,
             ReachAuthors::default()
         );
         // STRANGER follows nobody and has no followers
         for reach in [StreamReach::Following, StreamReach::Followers, wot(3)] {
             assert_eq!(
-                reach_authors(STRANGER, &reach, 1_000).await?,
+                store.reach_authors(STRANGER, &reach, 1_000).await?,
                 ReachAuthors::default()
             );
         }
@@ -335,6 +351,7 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn reach_set_lists_every_reached_user_without_the_observer() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let store = FollowStore::process_wide()?;
 
         let set = |ids: &[&str], truncated| ReachSet {
             authors: owned(ids),
@@ -347,32 +364,38 @@ mod tests {
         let direct = [FRIEND, FOLLOWED, LURKER];
         let two_steps = [FRIEND, FOLLOWED, LURKER, D2];
         assert_eq!(
-            reach_set(OBS, depth(1), 1_000).await?,
+            store.reach_set(OBS, depth(1), 1_000).await?,
             Some(set(&direct, false))
         );
         for d in [2, 3] {
             assert_eq!(
-                reach_set(OBS, depth(d), 1_000).await?,
+                store.reach_set(OBS, depth(d), 1_000).await?,
                 Some(set(&two_steps, false)),
                 "depth {d}"
             );
         }
 
         // A longer reach keeps the followed users first
-        assert_eq!(reach_set(OBS, depth(2), 3).await?, Some(set(&direct, true)));
         assert_eq!(
-            reach_set(OBS, depth(2), 4).await?,
+            store.reach_set(OBS, depth(2), 3).await?,
+            Some(set(&direct, true))
+        );
+        assert_eq!(
+            store.reach_set(OBS, depth(2), 4).await?,
             Some(set(&two_steps, false)),
             "a reach of exactly `limit` users is complete"
         );
-        assert_eq!(reach_set(OBS, depth(2), 0).await?, Some(set(&[], true)));
+        assert_eq!(
+            store.reach_set(OBS, depth(2), 0).await?,
+            Some(set(&[], true))
+        );
 
         // A known user reaching nobody has an empty set, an unknown one none
         assert_eq!(
-            reach_set(STRANGER, depth(3), 1_000).await?,
+            store.reach_set(STRANGER, depth(3), 1_000).await?,
             Some(ReachSet::default())
         );
-        assert_eq!(reach_set(UNKNOWN, depth(3), 1_000).await?, None);
+        assert_eq!(store.reach_set(UNKNOWN, depth(3), 1_000).await?, None);
         Ok(())
     }
 
@@ -433,6 +456,7 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn reach_set_cuts_discovery_stubs_before_users_with_a_profile() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let store = FollowStore::process_wide()?;
         let ids = sorted_ids(8);
         let [followed_stub, s1, s2, s3, account, h1, h2, obs] =
             <[&str; 8]>::try_from(ids.iter().map(String::as_str).collect::<Vec<_>>())
@@ -457,11 +481,11 @@ mod tests {
             &follows,
             async {
                 assert_eq!(
-                    reach_set(obs, depth, 1_000).await?,
+                    store.reach_set(obs, depth, 1_000).await?,
                     Some(set(&[account, followed_stub, h1, h2, s1, s2, s3], false))
                 );
                 assert_eq!(
-                    reach_set(obs, depth, 4).await?,
+                    store.reach_set(obs, depth, 4).await?,
                     Some(set(&[account, followed_stub, h1, h2], true)),
                     "the stubs two follows away are cut, the users with a profile stay"
                 );
@@ -476,6 +500,7 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn reach_set_ranks_users_more_follows_follow_first() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let store = FollowStore::process_wide()?;
         let ids = sorted_ids(5);
         // `once` and `b` sort before `twice` and `a`, so an order by id alone puts them first
         let [once, twice, b, a, obs] =
@@ -496,11 +521,11 @@ mod tests {
         let depth = WotDepth::new(2).expect("valid depth");
         with_users(&[obs, a, b, once, twice], &[], &follows, async {
             assert_eq!(
-                reach_set(obs, depth, 1_000).await?,
+                store.reach_set(obs, depth, 1_000).await?,
                 Some(set(&[a, b, twice, once], false))
             );
             assert_eq!(
-                reach_set(obs, depth, 3).await?,
+                store.reach_set(obs, depth, 3).await?,
                 Some(set(&[a, b, twice], true)),
                 "the user one follow follows is cut first"
             );
@@ -537,6 +562,7 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn reach_contains_matches_reach_authors_for_users_with_posts() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let store = FollowStore::process_wide()?;
 
         for reach in [
             StreamReach::Following,
@@ -545,11 +571,11 @@ mod tests {
             wot(1),
             wot(2),
         ] {
-            let ids = reach_authors(OBS, &reach, 1_000).await?.author_ids;
+            let ids = store.reach_authors(OBS, &reach, 1_000).await?.author_ids;
             // LURKER is left out: it is in the reach without being an author
             for user in [OBS, FRIEND, FOLLOWED, FOLLOWER, D2, STRANGER, UNKNOWN] {
                 assert_eq!(
-                    reach_contains(OBS, &reach, user).await?,
+                    store.reach_contains(OBS, &reach, user).await?,
                     ids.iter().any(|id| id.as_ref() == user),
                     "{reach:?} {user}"
                 );

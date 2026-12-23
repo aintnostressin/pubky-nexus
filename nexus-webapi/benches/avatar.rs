@@ -8,7 +8,9 @@ use axum::{
 };
 use criterion::{criterion_group, criterion_main, Criterion};
 use http_body_util::BodyExt;
-use nexus_common::utils::test_utils::{default_graph_tests, default_ingestor_tests};
+use nexus_common::utils::test_utils::{
+    default_cache_tests, default_graph_tests, default_ingestor_tests,
+};
 use nexus_webapi::media::test_utils::default_subprocess_tests;
 use nexus_webapi::media::MediaPermits;
 use nexus_webapi::{
@@ -51,6 +53,7 @@ impl AvatarBenchSetup {
             _temp_dir: temp_dir,
             app_state: AppState::new(
                 default_graph_tests().await,
+                default_cache_tests().await,
                 files_path,
                 default_ingestor_tests(),
                 MediaPermits::new(1),

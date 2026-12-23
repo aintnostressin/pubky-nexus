@@ -1,5 +1,6 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
-use nexus_common::models::follow::{Followers, Following, UserFollows};
+use nexus_common::db::{fetch_row_from_graph, queries};
+use nexus_common::models::follow::FollowStore;
 use nexus_common::models::user::UserDetails;
 use setup::run_setup;
 use std::time::Duration;
@@ -16,13 +17,14 @@ fn bench_get_followers_by_id(c: &mut Criterion) {
 
     let user_id = "4snwyct86m383rsduhw5xgcxpw7c63j3pq8x4ycqikxgik8y64ro";
     let rt = Runtime::new().unwrap();
+    let follows = FollowStore::process_wide().unwrap();
 
     c.bench_with_input(
         BenchmarkId::new("get_followers_by_id", user_id),
         &user_id,
         |b, &id| {
             b.to_async(&rt).iter(|| async {
-                let followers = Followers::get_by_id(id, None, None).await.unwrap();
+                let followers = follows.followers(id, None, None).await.unwrap();
                 std::hint::black_box(followers);
             });
         },
@@ -44,7 +46,9 @@ fn bench_get_followers_from_graph(c: &mut Criterion) {
         &user_id,
         |b, &id| {
             b.to_async(&rt).iter(|| async {
-                let followers = Followers::get_from_graph(id).await.unwrap();
+                let followers = fetch_row_from_graph(queries::get::get_user_followers(id))
+                    .await
+                    .unwrap();
                 std::hint::black_box(followers);
             });
         },
@@ -60,13 +64,14 @@ fn bench_get_following_by_id(c: &mut Criterion) {
 
     let user_id = "4snwyct86m383rsduhw5xgcxpw7c63j3pq8x4ycqikxgik8y64ro";
     let rt = Runtime::new().unwrap();
+    let follows = FollowStore::process_wide().unwrap();
 
     c.bench_with_input(
         BenchmarkId::new("get_following_by_id", user_id),
         &user_id,
         |b, &id| {
             b.to_async(&rt).iter(|| async {
-                let following = Following::get_by_id(id, None, None).await.unwrap();
+                let following = follows.following(id, None, None).await.unwrap();
                 std::hint::black_box(following);
             });
         },
@@ -88,7 +93,9 @@ fn bench_get_following_from_graph(c: &mut Criterion) {
         &user_id,
         |b, &id| {
             b.to_async(&rt).iter(|| async {
-                let following = Following::get_from_graph(id).await.unwrap();
+                let following = fetch_row_from_graph(queries::get::get_user_following(id))
+                    .await
+                    .unwrap();
                 std::hint::black_box(following);
             });
         },
@@ -104,13 +111,15 @@ fn bench_get_following_details(c: &mut Criterion) {
 
     let user_id = "4snwyct86m383rsduhw5xgcxpw7c63j3pq8x4ycqikxgik8y64ro";
     let rt = Runtime::new().unwrap();
+    let follows = FollowStore::process_wide().unwrap();
 
     c.bench_with_input(
         BenchmarkId::new("get_following_details", user_id),
         &user_id,
         |b, &id| {
             b.to_async(&rt).iter(|| async {
-                let following = Following::get_by_id(id, None, Some(50))
+                let following = follows
+                    .following(id, None, Some(50))
                     .await
                     .unwrap()
                     .unwrap();

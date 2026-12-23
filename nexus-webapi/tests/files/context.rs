@@ -7,6 +7,7 @@ use anyhow::Result;
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use nexus_common::models::file::FileStore;
+use nexus_common::models::follow::FollowStore;
 use nexus_common::models::user::UserIngestor;
 use nexus_common::services::BootstrapService;
 use nexus_common::utils::test_utils::default_graph_tests;
@@ -28,6 +29,9 @@ struct OnlyFiles(FileStore);
 impl WebApiContext for OnlyFiles {
     fn file_store(&self) -> &FileStore {
         &self.0
+    }
+    fn follow_store(&self) -> &FollowStore {
+        unimplemented!()
     }
     fn bootstrap_service(&self) -> &BootstrapService {
         unimplemented!()

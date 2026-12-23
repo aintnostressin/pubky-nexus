@@ -2,8 +2,10 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use neo4rs::Row;
+use serde::de::DeserializeOwned;
 
 use super::error::GraphResult;
+use super::exec::OperationOutcome;
 use super::query::Query;
 
 /// The graph database, over one connection pool.
@@ -27,6 +29,47 @@ pub trait Graph: Send + Sync {
     async fn fetch_all_rows(&self, query: Query) -> GraphResult<Vec<Row>> {
         let rows = self.execute(query).await?;
         rows.try_collect().await.map_err(Into::into)
+    }
+
+    /// Executes a query and returns its first row.
+    async fn fetch_row(&self, query: Query) -> GraphResult<Option<Row>> {
+        let mut rows = self.execute(query).await?;
+        rows.try_next().await.map_err(Into::into)
+    }
+}
+
+impl dyn Graph {
+    /// The value of type T under `key` in the first row of a query's result.
+    pub async fn fetch_key<T>(&self, query: Query, key: &str) -> GraphResult<Option<T>>
+    where
+        // Key point: DeserializeOwned ensures we can deserialize into any type that implements it
+        T: DeserializeOwned + Send + Sync,
+    {
+        let Some(row) = self.fetch_row(query).await? else {
+            return Ok(None);
+        };
+
+        row.get(key)
+            .map(Some)
+            .map_err(Into::into)
+            .inspect_err(|e| tracing::error!("Failed to get {key} from query result: {e}"))
+    }
+
+    /// Executes a graph query expected to return exactly one row containing a boolean column named
+    /// "flag". Interprets the boolean as follows:
+    ///
+    /// - `true` => Returns [`OperationOutcome::Updated`]
+    /// - `false` => Returns [`OperationOutcome::CreatedOrDeleted`]
+    ///
+    /// If no rows are returned, this function returns [`OperationOutcome::MissingDependency`], typically
+    /// indicating a missing dependency or an unmatched query condition.
+    pub async fn run_operation(&self, query: Query) -> GraphResult<OperationOutcome> {
+        // The "flag" field indicates a specific condition in the query
+        match self.fetch_key(query, "flag").await? {
+            Some(true) => Ok(OperationOutcome::Updated),
+            Some(false) => Ok(OperationOutcome::CreatedOrDeleted),
+            None => Ok(OperationOutcome::MissingDependency),
+        }
     }
 }
 

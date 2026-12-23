@@ -17,7 +17,7 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use nexus_common::{
     db::kv::AuthorFilter,
     models::{
-        follow::reach::{reach_authors, reach_set},
+        follow::FollowStore,
         post::search::{PostsByContentSearch, MAX_REACH_AUTHORS_FT},
     },
     types::{StreamReach, WotDepth},
@@ -87,12 +87,15 @@ fn reach_cases() -> Vec<(String, StreamReach)> {
 /// Prints how many authors each benched reach resolves to, so the timings can
 /// be read against the reach size. A reach that fails to resolve is reported
 /// and does not stop the run.
-async fn print_reach_sizes(observers: &[String]) {
+async fn print_reach_sizes(follows: &FollowStore, observers: &[String]) {
     println!("Reach sizes, counted up to {MAX_REACH_AUTHORS_FT}:");
     for observer in observers {
         let mut sizes = Vec::new();
         for (name, reach) in reach_cases() {
-            match reach_authors(observer, &reach, MAX_REACH_AUTHORS_FT).await {
+            match follows
+                .reach_authors(observer, &reach, MAX_REACH_AUTHORS_FT)
+                .await
+            {
                 Ok(authors) if authors.met_limit => sizes.push(format!("{name}=over")),
                 Ok(authors) => sizes.push(format!("{name}={}", authors.author_ids.len())),
                 Err(e) => sizes.push(format!("{name}=failed ({e})")),
@@ -111,9 +114,10 @@ async fn print_reach_sizes(observers: &[String]) {
 ///
 /// When the reach fails to resolve: an author list of unstored ids alone would
 /// time a different workload.
-async fn author_set(observer: &str, size: usize) -> Vec<PubkyId> {
+async fn author_set(follows: &FollowStore, observer: &str, size: usize) -> Vec<PubkyId> {
     let widest = StreamReach::Wot(WotDepth::new(3).unwrap());
-    let mut authors = reach_authors(observer, &widest, size)
+    let mut authors = follows
+        .reach_authors(observer, &widest, size)
         .await
         .unwrap_or_else(|e| {
             panic!("Could not resolve the reach of {observer} for the author sets: {e}")
@@ -131,15 +135,17 @@ async fn author_set(observer: &str, size: usize) -> Vec<PubkyId> {
 fn bench_resolve_reach(c: &mut Criterion) {
     run_setup();
     let rt = Runtime::new().unwrap();
+    let follows = FollowStore::process_wide().unwrap();
     let observers = observers();
-    rt.block_on(print_reach_sizes(&observers));
+    rt.block_on(print_reach_sizes(&follows, &observers));
 
     let mut group = c.benchmark_group("search_reach/resolve");
     for observer in &observers {
         for (name, reach) in reach_cases() {
             group.bench_function(BenchmarkId::new(name, label(observer)), |b| {
                 b.to_async(&rt).iter(|| async {
-                    let ids = reach_authors(observer, &reach, MAX_REACH_AUTHORS_FT)
+                    let ids = follows
+                        .reach_authors(observer, &reach, MAX_REACH_AUTHORS_FT)
                         .await
                         .unwrap();
                     std::hint::black_box(ids);
@@ -156,6 +162,7 @@ fn bench_resolve_reach(c: &mut Criterion) {
 fn bench_reach_set(c: &mut Criterion) {
     run_setup();
     let rt = Runtime::new().unwrap();
+    let follows = FollowStore::process_wide().unwrap();
     let observers = observers();
 
     let mut group = c.benchmark_group("search_reach/reach_set");
@@ -166,7 +173,8 @@ fn bench_reach_set(c: &mut Criterion) {
                 BenchmarkId::new(format!("wot_{depth}"), label(observer)),
                 |b| {
                     b.to_async(&rt).iter(|| async {
-                        let set = reach_set(observer, depth, REACH_SET_MAX_USERS)
+                        let set = follows
+                            .reach_set(observer, depth, REACH_SET_MAX_USERS)
                             .await
                             .unwrap()
                             .expect("the bench observer is stored");
@@ -184,12 +192,13 @@ fn bench_reach_set(c: &mut Criterion) {
 fn bench_ft_author_set(c: &mut Criterion) {
     run_setup();
     let rt = Runtime::new().unwrap();
+    let follows = FollowStore::process_wide().unwrap();
     let Some(observer) = observers().into_iter().next() else {
         println!("No observer to take the author sets from");
         return;
     };
     let largest = AUTHOR_SET_SIZES.into_iter().max().unwrap_or_default();
-    let authors = rt.block_on(author_set(&observer, largest));
+    let authors = rt.block_on(author_set(&follows, &observer, largest));
 
     for term in terms() {
         let term = term.as_str();
@@ -241,6 +250,7 @@ fn bench_ft_author_set(c: &mut Criterion) {
 fn bench_end_to_end(c: &mut Criterion) {
     run_setup();
     let rt = Runtime::new().unwrap();
+    let follows = FollowStore::process_wide().unwrap();
     let observers = observers();
 
     for term in terms() {
@@ -250,7 +260,8 @@ fn bench_end_to_end(c: &mut Criterion) {
             for (name, reach) in reach_cases() {
                 group.bench_function(BenchmarkId::new(&name, label(observer)), |b| {
                     b.to_async(&rt).iter(|| async {
-                        let ids = reach_authors(observer, &reach, MAX_REACH_AUTHORS_FT)
+                        let ids = follows
+                            .reach_authors(observer, &reach, MAX_REACH_AUTHORS_FT)
                             .await
                             .unwrap()
                             .author_ids;

@@ -4,10 +4,7 @@
 use super::utils::find_follow_relationship;
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
-use nexus_common::{
-    db::RedisOps,
-    models::follow::{Followers, Following, UserFollows},
-};
+use nexus_common::models::follow::FollowStore;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::PubkyAppUser;
 
@@ -27,6 +24,7 @@ fn test_user(name: &str) -> PubkyAppUser {
 #[tokio_shared_rt::test(shared)]
 async fn test_follow_read_during_delete_does_not_recache() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let follows = FollowStore::process_wide()?;
 
     let follower_kp = Keypair::random();
     let follower_id = test
@@ -45,28 +43,23 @@ async fn test_follow_read_during_delete_does_not_recache() -> Result<()> {
     test.create_follow(&follower_kp, &followee_id).await?;
 
     // The delete window: sync_del's index cleanup, graph edge still there.
-    Followers(vec![follower_id.clone()])
-        .del_from_index(&followee_id)
-        .await?;
-    Following(vec![followee_id.clone()])
-        .del_from_index(&follower_id)
-        .await?;
+    follows.del_from_index(&follower_id, &followee_id).await?;
     assert!(find_follow_relationship(&follower_id, &followee_id).await?);
 
     // A read in the window still answers from the graph...
-    let following = Following::get_by_id(&follower_id, None, Some(10)).await?;
+    let following = follows.following(&follower_id, None, Some(10)).await?;
     assert!(following.is_some_and(|f| f.0.contains(&followee_id)));
-    let followers = Followers::get_by_id(&followee_id, None, Some(50)).await?;
+    let followers = follows.followers(&followee_id, None, Some(50)).await?;
     assert!(followers.is_some_and(|f| f.0.contains(&follower_id)));
 
     // ...and sync_del finishes with its last step, the graph delete...
-    Followers::del_from_graph(&follower_id, &followee_id).await?;
+    follows.del_from_graph(&follower_id, &followee_id).await?;
     assert!(!find_follow_relationship(&follower_id, &followee_id).await?);
 
     // ...and the follow is not left in Redis.
-    let (_, cached) = Following::check_set_member(&[&follower_id], &followee_id).await?;
+    let cached = follows.is_following(&follower_id, &followee_id).await?;
     assert!(!cached, "Following:{follower_id} still lists {followee_id}");
-    let (_, cached) = Followers::check_set_member(&[&followee_id], &follower_id).await?;
+    let cached = follows.has_follower(&followee_id, &follower_id).await?;
     assert!(!cached, "Followers:{followee_id} still lists {follower_id}");
 
     test.cleanup_user(&follower_kp).await?;

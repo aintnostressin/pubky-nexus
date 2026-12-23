@@ -8,7 +8,9 @@ use axum::http::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_LENGTH, ORIGIN};
 use axum::http::{Method, Request, StatusCode};
 use axum::routing::{get, post};
 use axum::Router;
-use nexus_common::utils::test_utils::{default_graph_tests, default_ingestor_tests};
+use nexus_common::utils::test_utils::{
+    default_cache_tests, default_graph_tests, default_ingestor_tests,
+};
 use nexus_common::{RateLimitBucketConfig, RateLimitConfig};
 use nexus_webapi::media::test_utils::default_subprocess_tests;
 use nexus_webapi::media::MediaPermits;
@@ -26,6 +28,7 @@ async fn test_request_body_size_limit() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let state = AppState::new(
         default_graph_tests().await,
+        default_cache_tests().await,
         temp_dir.path().to_path_buf(),
         default_ingestor_tests(),
         MediaPermits::new(1),
@@ -69,6 +72,7 @@ async fn test_both_versions_share_the_expensive_bucket() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let state = AppState::new(
         default_graph_tests().await,
+        default_cache_tests().await,
         temp_dir.path().to_path_buf(),
         default_ingestor_tests(),
         MediaPermits::new(1),
@@ -132,6 +136,7 @@ async fn test_request_body_size_limit_without_content_length() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let state = AppState::new(
         default_graph_tests().await,
+        default_cache_tests().await,
         temp_dir.path().to_path_buf(),
         default_ingestor_tests(),
         MediaPermits::new(1),
@@ -169,16 +174,17 @@ async fn sleep_handler(Path(millis): Path<u64>) -> StatusCode {
 /// Time is paused so the test doesn't wait a real second.
 #[tokio::test]
 async fn test_request_timeout_returns_408() -> Result<()> {
-    tokio::time::pause();
-
     let temp_dir = TempDir::new()?;
     let state = AppState::new(
         default_graph_tests().await,
+        default_cache_tests().await,
         temp_dir.path().to_path_buf(),
         default_ingestor_tests(),
         MediaPermits::new(1),
         default_subprocess_tests(),
     );
+    // Only now: on a paused clock, connecting to Redis would time out at once.
+    tokio::time::pause();
     let routes = Router::new().route("/sleep/{millis}", get(sleep_handler));
 
     // 1-second timeout; handler sleeps far longer (time is paused, so no real wait).
@@ -215,6 +221,7 @@ async fn test_body_size_limit_response_has_cors_header() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let state = AppState::new(
         default_graph_tests().await,
+        default_cache_tests().await,
         temp_dir.path().to_path_buf(),
         default_ingestor_tests(),
         MediaPermits::new(1),
@@ -248,16 +255,17 @@ async fn test_body_size_limit_response_has_cors_header() -> Result<()> {
 /// status/body. This test guards the layer ordering that prevents that.
 #[tokio::test]
 async fn test_request_timeout_response_has_cors_header() -> Result<()> {
-    tokio::time::pause();
-
     let temp_dir = TempDir::new()?;
     let state = AppState::new(
         default_graph_tests().await,
+        default_cache_tests().await,
         temp_dir.path().to_path_buf(),
         default_ingestor_tests(),
         MediaPermits::new(1),
         default_subprocess_tests(),
     );
+    // Only now: on a paused clock, connecting to Redis would time out at once.
+    tokio::time::pause();
     let routes = Router::new().route("/sleep/{millis}", get(sleep_handler));
 
     // 1-second timeout; handler sleeps far longer (time is paused, so no real wait).

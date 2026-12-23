@@ -3,11 +3,7 @@ use crate::event_processor::users::utils::find_user_counts;
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
 use nexus_common::{
-    db::RedisOps,
-    models::{
-        follow::{Followers, Following, UserFollows},
-        notification::Notification,
-    },
+    models::{follow::FollowStore, notification::Notification},
     types::Pagination,
     utils::test_utils::default_ingestor_tests,
 };
@@ -21,6 +17,7 @@ use pubky_social_specs::PubkyId;
 #[tokio_shared_rt::test(shared)]
 async fn test_follow_put_idempotent() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let follows = FollowStore::process_wide()?;
 
     // Create follower
     let follower_kp = Keypair::random();
@@ -60,9 +57,9 @@ async fn test_follow_put_idempotent() -> Result<()> {
     );
 
     // Verify index membership
-    let (_, is_follower) = Followers::check_set_member(&[&followee_id], &follower_id).await?;
+    let is_follower = follows.has_follower(&followee_id, &follower_id).await?;
     assert!(is_follower, "Follower should be in followee's follower set");
-    let (_, is_following) = Following::check_set_member(&[&follower_id], &followee_id).await?;
+    let is_following = follows.is_following(&follower_id, &followee_id).await?;
     assert!(
         is_following,
         "Followee should be in follower's following set"
@@ -90,12 +87,12 @@ async fn test_follow_put_idempotent() -> Result<()> {
     );
 
     // Verify index membership is unchanged
-    let (_, is_follower) = Followers::check_set_member(&[&followee_id], &follower_id).await?;
+    let is_follower = follows.has_follower(&followee_id, &follower_id).await?;
     assert!(
         is_follower,
         "Follower should still be in followee's follower set after retry"
     );
-    let (_, is_following) = Following::check_set_member(&[&follower_id], &followee_id).await?;
+    let is_following = follows.is_following(&follower_id, &followee_id).await?;
     assert!(
         is_following,
         "Followee should still be in follower's following set after retry"
@@ -172,6 +169,7 @@ async fn test_follow_put_again_keeps_indexed_at() -> Result<()> {
 #[tokio_shared_rt::test(shared)]
 async fn test_follow_put_recovers_missing_indexes() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let follows = FollowStore::process_wide()?;
 
     // Create follower
     let follower_kp = Keypair::random();
@@ -199,15 +197,12 @@ async fn test_follow_put_recovers_missing_indexes() -> Result<()> {
     test.create_follow(&follower_kp, &followee_id).await?;
 
     // Simulate partial failure: remove both index entries as if they were never written
-    let followers = Followers(vec![follower_id.to_string()]);
-    let following = Following(vec![followee_id.to_string()]);
-    followers.del_from_index(&followee_id).await?;
-    following.del_from_index(&follower_id).await?;
+    follows.del_from_index(&follower_id, &followee_id).await?;
 
     // Verify indexes are gone
-    let (_, is_follower) = Followers::check_set_member(&[&followee_id], &follower_id).await?;
+    let is_follower = follows.has_follower(&followee_id, &follower_id).await?;
     assert!(!is_follower, "Follower index should be missing");
-    let (_, is_following) = Following::check_set_member(&[&follower_id], &followee_id).await?;
+    let is_following = follows.is_following(&follower_id, &followee_id).await?;
     assert!(!is_following, "Following index should be missing");
 
     // Record counters and notifications before recovery
@@ -220,12 +215,12 @@ async fn test_follow_put_recovers_missing_indexes() -> Result<()> {
     follow::sync_put(follower_pubky, followee_pubky, &default_ingestor_tests()).await?;
 
     // Verify both indexes are recovered
-    let (_, is_follower) = Followers::check_set_member(&[&followee_id], &follower_id).await?;
+    let is_follower = follows.has_follower(&followee_id, &follower_id).await?;
     assert!(
         is_follower,
         "Follower index should be recovered after retry"
     );
-    let (_, is_following) = Following::check_set_member(&[&follower_id], &followee_id).await?;
+    let is_following = follows.is_following(&follower_id, &followee_id).await?;
     assert!(
         is_following,
         "Following index should be recovered after retry"

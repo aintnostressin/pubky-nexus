@@ -2,19 +2,14 @@ use super::utils::find_follow_relationship;
 use crate::event_processor::users::utils::{check_member_most_followed, find_user_counts};
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
-use nexus_common::{
-    db::RedisOps,
-    models::{
-        follow::{Followers, Following, UserFollows},
-        user::Relationship,
-    },
-};
+use nexus_common::models::{follow::FollowStore, user::Relationship};
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::PubkyAppUser;
 
 #[tokio_shared_rt::test(shared)]
 async fn test_homeserver_unfollow() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let follows = FollowStore::process_wide()?;
 
     // Create first user (follower)
     let follower_kp = Keypair::random();
@@ -56,7 +51,8 @@ async fn test_homeserver_unfollow() -> Result<()> {
     assert!(!exist, "The follow edge not removed");
 
     // CACHE_OP: Assert the new follower relationship does not exist in the index
-    let (_exist, member) = Followers::check_set_member(&[&followee_id], &follower_id)
+    let member = follows
+        .has_follower(&followee_id, &follower_id)
         .await
         .unwrap();
     assert!(
@@ -64,7 +60,8 @@ async fn test_homeserver_unfollow() -> Result<()> {
         "Followee user index cannot have Follower user in the followers list"
     );
 
-    let (_exist, member) = Following::check_set_member(&[&follower_id], &followee_id)
+    let member = follows
+        .is_following(&follower_id, &followee_id)
         .await
         .unwrap();
     assert!(
@@ -98,18 +95,14 @@ async fn test_homeserver_unfollow() -> Result<()> {
     assert_eq!(check_member_most_followed(&followee_id).await?, None);
 
     // GRAPH_OP: Verify the follower relationship no longer exists in Nexus
-    let result_followers = Followers::get_by_id(&followee_id, None, None)
-        .await
-        .unwrap();
+    let result_followers = follows.followers(&followee_id, None, None).await.unwrap();
 
     assert!(
         result_followers.is_none() || result_followers.unwrap().0.is_empty(),
         "The followee should have no followers"
     );
 
-    let result_following = Following::get_by_id(&follower_id, None, None)
-        .await
-        .unwrap();
+    let result_following = follows.following(&follower_id, None, None).await.unwrap();
     assert!(
         result_following.is_none() || result_following.unwrap().0.is_empty(),
         "The follower should not be following anyone"

@@ -2,10 +2,7 @@ use super::utils::find_follow_relationship;
 use crate::event_processor::users::utils::find_user_counts;
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
-use nexus_common::{
-    db::RedisOps,
-    models::follow::{Followers, Following, UserFollows},
-};
+use nexus_common::models::follow::FollowStore;
 use nexus_watcher::events::handlers::follow;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::PubkyAppUser;
@@ -16,6 +13,7 @@ use pubky_social_specs::PubkyId;
 #[tokio_shared_rt::test(shared)]
 async fn test_follow_del_idempotent() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let follows = FollowStore::process_wide()?;
 
     // Create follower
     let follower_kp = Keypair::random();
@@ -56,12 +54,12 @@ async fn test_follow_del_idempotent() -> Result<()> {
     );
 
     // Verify index membership cleared
-    let (_, is_follower) = Followers::check_set_member(&[&followee_id], &follower_id).await?;
+    let is_follower = follows.has_follower(&followee_id, &follower_id).await?;
     assert!(
         !is_follower,
         "Follower should not be in followee's follower set"
     );
-    let (_, is_following) = Following::check_set_member(&[&follower_id], &followee_id).await?;
+    let is_following = follows.is_following(&follower_id, &followee_id).await?;
     assert!(
         !is_following,
         "Followee should not be in follower's following set"
@@ -89,12 +87,12 @@ async fn test_follow_del_idempotent() -> Result<()> {
     );
 
     // Verify index membership still cleared
-    let (_, is_follower) = Followers::check_set_member(&[&followee_id], &follower_id).await?;
+    let is_follower = follows.has_follower(&followee_id, &follower_id).await?;
     assert!(
         !is_follower,
         "Follower should still not be in followee's follower set after retry"
     );
-    let (_, is_following) = Following::check_set_member(&[&follower_id], &followee_id).await?;
+    let is_following = follows.is_following(&follower_id, &followee_id).await?;
     assert!(
         !is_following,
         "Followee should still not be in follower's following set after retry"
@@ -114,6 +112,7 @@ async fn test_follow_del_idempotent() -> Result<()> {
 #[tokio_shared_rt::test(shared)]
 async fn test_follow_del_recovers_stale_indexes() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let follows = FollowStore::process_wide()?;
 
     // Create follower
     let follower_kp = Keypair::random();
@@ -149,20 +148,17 @@ async fn test_follow_del_recovers_stale_indexes() -> Result<()> {
 
     // Simulate partial failure: restore the graph edge and the follow sets to
     // their PUT state as if the original DEL never ran SREM.
-    Followers::put_to_graph(&follower_id, &followee_id).await?;
-    let followers = Followers(vec![follower_id.to_string()]);
-    let following = Following(vec![followee_id.to_string()]);
-    followers.put_to_index(&followee_id).await?;
-    following.put_to_index(&follower_id).await?;
+    follows.put_to_graph(&follower_id, &followee_id).await?;
+    follows.put_to_index(&follower_id, &followee_id).await?;
 
     // Verify stale state: graph edge and indexes present
     assert!(
         find_follow_relationship(&follower_id, &followee_id).await?,
         "Graph edge should still exist (simulated failure)"
     );
-    let (_, is_follower) = Followers::check_set_member(&[&followee_id], &follower_id).await?;
+    let is_follower = follows.has_follower(&followee_id, &follower_id).await?;
     assert!(is_follower, "Stale follower index should be present");
-    let (_, is_following) = Following::check_set_member(&[&follower_id], &followee_id).await?;
+    let is_following = follows.is_following(&follower_id, &followee_id).await?;
     assert!(is_following, "Stale following index should be present");
 
     // Simulate retry: sync_del sees stale indexes and cleans up
@@ -171,12 +167,12 @@ async fn test_follow_del_recovers_stale_indexes() -> Result<()> {
     follow::sync_del(follower_pubky, followee_pubky).await?;
 
     // Verify both stale indexes are cleaned up
-    let (_, is_follower) = Followers::check_set_member(&[&followee_id], &follower_id).await?;
+    let is_follower = follows.has_follower(&followee_id, &follower_id).await?;
     assert!(
         !is_follower,
         "Stale follower index should be cleaned up after retry"
     );
-    let (_, is_following) = Following::check_set_member(&[&follower_id], &followee_id).await?;
+    let is_following = follows.is_following(&follower_id, &followee_id).await?;
     assert!(
         !is_following,
         "Stale following index should be cleaned up after retry"

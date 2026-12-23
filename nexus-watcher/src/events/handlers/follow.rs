@@ -1,11 +1,11 @@
 use crate::events::EventProcessorError;
 
 use nexus_common::db::OperationOutcome;
-use nexus_common::models::follow::{Followers, Following, Friends, UserFollows};
+use nexus_common::models::follow::FollowStore;
 use nexus_common::models::notification::Notification;
 use nexus_common::models::user::UserIngestor;
 use pubky_social_specs::PubkyId;
-use tracing::debug;
+use tracing::{debug, Instrument};
 
 use super::utils::fail_on_permanent_ingest_error;
 
@@ -23,21 +23,17 @@ pub async fn sync_put(
     debug!("Indexing follow");
     // SAVE TO GRAPH
     // (follower_id)-[:FOLLOWS]->(followee_id)
-    match Followers::put_to_graph(&follower_id, &followee_id).await? {
+    let follows = FollowStore::process_wide()?;
+    match follows.put_to_graph(&follower_id, &followee_id).await? {
         OperationOutcome::Updated => {
             // Retry / duplicate: graph edge already exists.
             // Re-run idempotent index writes (SADD is a no-op for existing members)
             // to recover from partial failures where graph wrote but indexes didn't.
             // Skip the notification (prefer 0 over N).
-            let followers = Followers(vec![follower_id.to_string()]);
-            let following = Following(vec![followee_id.to_string()]);
-            let indexing_results = nexus_common::traced_join!(
-                tracing::info_span!("index.write");
-                followers.put_to_index(&followee_id),
-                following.put_to_index(&follower_id)
-            );
-            indexing_results.0?;
-            indexing_results.1?;
+            follows
+                .put_to_index(&follower_id, &followee_id)
+                .instrument(tracing::info_span!("index.write"))
+                .await?;
             return Ok(());
         }
         OperationOutcome::MissingDependency => {
@@ -51,25 +47,19 @@ pub async fn sync_put(
         OperationOutcome::CreatedOrDeleted => {
             // Checks whether the followee was following the follower (Is this a new friendship?)
             let will_be_friends =
-                is_followee_following_follower(&follower_id, &followee_id).await?;
-
-            let followers = Followers(vec![follower_id.to_string()]);
-            let following = Following(vec![followee_id.to_string()]);
+                is_followee_following_follower(&follows, &follower_id, &followee_id).await?;
 
             // SAVE TO INDEX
             let indexing_results = nexus_common::traced_join!(
                 tracing::info_span!("index.write");
-                // Add new follower to the followee index
-                followers.put_to_index(&followee_id),
-                // Add in the Following:follower_id index a followee user
-                following.put_to_index(&follower_id),
+                // Add the follow to the followee's followers and the follower's following
+                follows.put_to_index(&follower_id, &followee_id),
                 // Notify the followee
                 Notification::new_follow(&follower_id, &followee_id, will_be_friends)
             );
 
             indexing_results.0?;
             indexing_results.1?;
-            indexing_results.2?;
         }
     };
 
@@ -87,24 +77,19 @@ pub async fn sync_del(
     follower_id: PubkyId,
     followee_id: PubkyId,
 ) -> Result<(), EventProcessorError> {
+    let follows = FollowStore::process_wide()?;
     // Check friendship while Redis follow sets are still populated
-    let were_friends = Friends::check(&follower_id, &followee_id).await?;
+    let were_friends = follows.are_friends(&follower_id, &followee_id).await?;
 
     // Guard the notification: only send it if still in Redis index (first attempt).
     // On retry (Redis already cleaned, graph edge still present), skip it.
-    let still_indexed = Followers::check_in_index(&followee_id, &follower_id).await?;
-
-    let followers = Followers(vec![follower_id.to_string()]);
-    let following = Following(vec![followee_id.to_string()]);
+    let still_indexed = follows.has_follower(&followee_id, &follower_id).await?;
 
     // Redis cleanup first — SREM is idempotent
-    let indexing_results = nexus_common::traced_join!(
-        tracing::info_span!("index.delete");
-        followers.del_from_index(&followee_id),
-        following.del_from_index(&follower_id)
-    );
-    indexing_results.0?;
-    indexing_results.1?;
+    follows
+        .del_from_index(&follower_id, &followee_id)
+        .instrument(tracing::info_span!("index.delete"))
+        .await?;
 
     // Only after indexes are confirmed clean: the non-idempotent notification
     if still_indexed {
@@ -113,17 +98,18 @@ pub async fn sync_del(
 
     // Graph deletion LAST — on retry, we re-enter here with indexes already clean.
     // MissingDependency means the resource is already gone — deletion is complete.
-    Followers::del_from_graph(&follower_id, &followee_id).await?;
+    follows.del_from_graph(&follower_id, &followee_id).await?;
     Ok(())
 }
 
 pub async fn is_followee_following_follower(
+    follows: &FollowStore,
     user_a_id: &str,
     user_b_id: &str,
 ) -> Result<bool, EventProcessorError> {
     let (a_follows_b, b_follows_a) = tokio::try_join!(
-        Following::check_in_index(user_a_id, user_b_id),
-        Following::check_in_index(user_b_id, user_a_id),
+        follows.is_following(user_a_id, user_b_id),
+        follows.is_following(user_b_id, user_a_id),
     )?;
     // Cannot exist any previous relationship between A and B. If not, it would be duplicate event
     // (A)-[:FOLLOWS]->(B)

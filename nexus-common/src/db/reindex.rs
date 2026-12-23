@@ -1,6 +1,6 @@
 use crate::db::graph::exec::fetch_all_rows_from_graph;
 use crate::db::graph::{keyset_scan, keyset_scan_composite, Query};
-use crate::models::follow::{Followers, Following, UserFollows};
+use crate::models::follow::FollowStore;
 use crate::models::post::search::PostsByTagSearch;
 use crate::models::post::Bookmark;
 use crate::models::post::{PostCounts, PostDetails, PostRelationships};
@@ -62,10 +62,10 @@ pub async fn sync() {
 }
 
 pub async fn reindex_user(user_id: &str) -> Result<(), DynError> {
+    let follows = FollowStore::process_wide()?;
     tokio::try_join!(
         Bookmark::reindex(user_id),
-        Followers::reindex(user_id),
-        Following::reindex(user_id),
+        follows.reindex(user_id),
         TagUser::reindex(user_id, None)
     )?;
     Ok(())

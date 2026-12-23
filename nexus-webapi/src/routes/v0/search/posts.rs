@@ -5,10 +5,11 @@ use crate::routes::v0::endpoints::{SEARCH_POSTS_BY_CONTENT_ROUTE, SEARCH_POSTS_B
 use crate::routes::v0::version::{versioned_handlers, ApiVersion};
 use crate::routes::{Path, Query};
 use crate::{Error, Result};
+use axum::extract::State;
 use axum::Json;
 use const_format::concatcp;
 use nexus_common::db::kv::AuthorFilter;
-use nexus_common::models::follow::reach::{reach_authors, reach_contains, ReachAuthors};
+use nexus_common::models::follow::{reach::ReachAuthors, FollowStore};
 use nexus_common::models::post::search::{
     PostsByContentSearch, PostsByTagSearch, MAX_REACH_AUTHORS_FT,
 };
@@ -215,6 +216,7 @@ pub struct SearchPostsByContentQuery<V: ApiVersion> {
 /// `search_posts_by_content_handler_v1`: the search, with the kind the version's query names
 /// mapped to the stored name the index holds.
 pub async fn search_posts_by_content<V: ApiVersion>(
+    State(follow_store): State<FollowStore>,
     Query(query): Query<SearchPostsByContentQuery<V>>,
 ) -> Result<Json<Vec<PostsByContentSearch>>> {
     let skip = query.pagination.skip_value();
@@ -243,7 +245,7 @@ pub async fn search_posts_by_content<V: ApiVersion>(
             reach,
             author,
         } => {
-            let in_reach = reach_contains(observer, reach, author).await?;
+            let in_reach = follow_store.reach_contains(observer, reach, author).await?;
             let Some(filter) = author_in_reach_filter(&METRICS, author, in_reach) else {
                 return Ok(Json(vec![]));
             };
@@ -252,7 +254,9 @@ pub async fn search_posts_by_content<V: ApiVersion>(
         Scope::Reach { observer, reach } => {
             // Over the cap, the most prolific authors are kept; how often
             // that happens is in the `met_limit` attribute of the metric
-            let authors = reach_authors(observer, reach, MAX_REACH_AUTHORS_FT).await?;
+            let authors = follow_store
+                .reach_authors(observer, reach, MAX_REACH_AUTHORS_FT)
+                .await?;
             author_ids = resolved_reach_authors(&METRICS, reach, authors);
             Some(AuthorFilter::AnyOf(&author_ids))
         }
@@ -264,7 +268,7 @@ pub async fn search_posts_by_content<V: ApiVersion>(
 }
 
 versioned_handlers! {
-    search_posts_by_content_handler_v0 / search_posts_by_content_handler_v1 => search_posts_by_content(query: Query<shapes::ContentSearchQuery>) -> Vec<PostsByContentSearch>;
+    search_posts_by_content_handler_v0 / search_posts_by_content_handler_v1 => search_posts_by_content(follow_store: State<FollowStore>, query: Query<shapes::ContentSearchQuery>) -> Vec<PostsByContentSearch>;
     #[utoipa::path(
         get,
         path = SEARCH_POSTS_BY_CONTENT_ROUTE,

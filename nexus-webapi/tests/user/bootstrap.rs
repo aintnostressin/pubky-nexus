@@ -13,7 +13,9 @@ use nexus_common::models::notification::Notification;
 use nexus_common::models::notification::NotificationBody;
 use nexus_common::models::user::{PkdnsHomeserverResolver, PkdnsRecord, UserIngestor};
 use nexus_common::services::BOOTSTRAP_HOT_TAGS_LIMIT;
-use nexus_common::utils::test_utils::{default_graph_tests, random_pubky_id, signed_packet_naming};
+use nexus_common::utils::test_utils::{
+    default_cache_tests, default_graph_tests, random_pubky_id, signed_packet_naming,
+};
 use nexus_common::RateLimitConfig;
 use nexus_webapi::media::test_utils::default_subprocess_tests;
 use nexus_webapi::media::MediaPermits;
@@ -203,6 +205,7 @@ async fn test_ingest_refuses_a_user_of_a_blacklisted_homeserver() -> Result<()> 
     };
     let state = AppState::new(
         default_graph_tests().await,
+        default_cache_tests().await,
         std::env::temp_dir(),
         Arc::new(UserIngestor::new([homeserver], Arc::new(resolver))),
         MediaPermits::new(1),
