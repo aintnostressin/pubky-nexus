@@ -177,8 +177,8 @@ impl NexusApi {
         shutdown_rx: Receiver<bool>,
     ) -> Result<Self, DynError> {
         // The API's own connections, so it does not wait behind the watcher and the jobs for one.
-        // On top of the process-wide pools, which the models not yet on a store still read
-        // through: until they move, a standalone API can open twice the connections too.
+        // They come on top of the process-wide pools, which `StackManager::setup` opens for a
+        // standalone API too.
         let db = &ctx.api_config.stack.db;
         let graph = Neo4jConnector::connect(&db.neo4j).await?.graph();
         let cache = Arc::new(RedisConnector::connect(&db.redis).await?);

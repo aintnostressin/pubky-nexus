@@ -18,9 +18,6 @@ use crate::media::{FailFastGate, MediaPermits, MediaSubprocess, QueuedGate, Vari
 
 /// Everything the API's handlers depend on. A handler that needs something new gets it by
 /// adding it here, so whoever runs the API has to supply it.
-///
-/// The models not yet on a store are the exception: they still read through the process-wide
-/// connections.
 pub trait WebApiContext: Send + Sync {
     fn file_store(&self) -> &FileStore;
 

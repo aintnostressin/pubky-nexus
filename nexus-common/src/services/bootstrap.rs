@@ -17,8 +17,7 @@ pub const BOOTSTRAP_HOT_TAGS_LIMIT: usize = 5;
 
 /// Builds the [`Bootstrap`] payload out of what the stores hold.
 ///
-/// It takes every store it reads through [`BootstrapService::new`]. The models that have no
-/// store yet are read over the process-wide connections.
+/// It takes every store it reads through [`BootstrapService::new`].
 #[derive(Clone)]
 pub struct BootstrapService {
     file_store: FileStore,
