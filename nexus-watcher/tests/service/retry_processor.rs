@@ -3678,9 +3678,8 @@ async fn test_del_fails_while_the_put_of_what_its_path_holds_is_tried_again() ->
         RetryScheduler::should_enqueue_related_event(&error),
         "{error:?}"
     );
-    let indexed = FileStore::new(get_neo4j_graph()?)
-        .get(user_id.as_str(), file_id.as_str())
-        .await?;
+    let file_store = FileStore::new(get_neo4j_graph()?);
+    let indexed = file_store.get(user_id.as_str(), file_id.as_str()).await?;
     assert!(indexed.is_some(), "the file stays indexed");
     let (lines, _) = EventLine::get_from_index(None, usize::MAX).await?;
     let stored_line = EventLine::new(&del, &hs_id);
@@ -3701,9 +3700,7 @@ async fn test_del_fails_while_the_put_of_what_its_path_holds_is_tried_again() ->
     );
     processor.run_internal().await?;
 
-    let indexed = FileStore::new(get_neo4j_graph()?)
-        .get(user_id.as_str(), file_id.as_str())
-        .await?;
+    let indexed = file_store.get(user_id.as_str(), file_id.as_str()).await?;
     assert!(indexed.is_none(), "the DEL is applied at its retry limit");
     assert!(store.get(&IndexKey::for_uri(&file_uri)).await?.is_none());
 

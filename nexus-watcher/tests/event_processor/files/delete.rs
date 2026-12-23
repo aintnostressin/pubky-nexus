@@ -60,7 +60,8 @@ async fn test_delete_pubkyapp_file() -> Result<()> {
     );
 
     // Act
-    let stored_before_delete = FileStore::new(get_neo4j_graph()?)
+    let file_store = FileStore::new(get_neo4j_graph()?);
+    let stored_before_delete = file_store
         .get(&user_id, &file_id)
         .await
         .expect("Failed to fetch files from Nexus");
@@ -74,7 +75,7 @@ async fn test_delete_pubkyapp_file() -> Result<()> {
     test.cleanup_file(&user_kp, &file_path).await?;
 
     // Assert
-    let stored = FileStore::new(get_neo4j_graph()?)
+    let stored = file_store
         .get(&user_id, &file_id)
         .await
         .expect("Failed to fetch files from Nexus");
