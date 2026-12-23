@@ -1,5 +1,4 @@
-use crate::db::get_redis_conn;
-use crate::db::kv::RedisResult;
+use crate::db::kv::{Cache, RedisResult};
 use deadpool_redis::redis::AsyncCommands;
 
 /// Adds elements to a Redis set.
@@ -18,6 +17,7 @@ use deadpool_redis::redis::AsyncCommands;
 ///
 /// Returns an error if the operation fails.
 pub async fn put(
+    cache: &dyn Cache,
     prefix: &str,
     key: &str,
     values: &[&str],
@@ -27,7 +27,7 @@ pub async fn put(
         return Ok(());
     }
     let index_key = format!("{prefix}:{key}");
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
 
     // Create a pipeline for atomicity and efficiency
     let mut pipe = redis::pipe();
@@ -66,12 +66,13 @@ pub async fn put(
 ///
 /// Returns an error if the operation fails.
 pub async fn get_range(
+    cache: &dyn Cache,
     prefix: &str,
     key: &str,
     skip: Option<usize>,
     limit: Option<usize>,
 ) -> RedisResult<Option<Vec<String>>> {
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
 
     let index_key = format!("{prefix}:{key}");
     let mut cursor = "0".to_string();
@@ -147,8 +148,13 @@ pub async fn get_range(
 /// `Ok((false, false))` if the set does not exist.
 ///
 /// Returns an error if the operation fails, such as if the Redis connection is unavailable.
-pub async fn check_member(prefix: &str, key: &str, member: &str) -> RedisResult<(bool, bool)> {
-    let mut redis_conn = get_redis_conn().await?;
+pub async fn check_member(
+    cache: &dyn Cache,
+    prefix: &str,
+    key: &str,
+    member: &str,
+) -> RedisResult<(bool, bool)> {
+    let mut redis_conn = cache.connection().await?;
     let index_key = format!("{prefix}:{key}");
 
     // Check if the set exists
@@ -169,6 +175,7 @@ pub async fn check_member(prefix: &str, key: &str, member: &str) -> RedisResult<
 /// Returns one `(exists, is_member)` pair per key, in the same order, with the same
 /// meaning as [`check_member`].
 pub async fn check_member_multiple_sets(
+    cache: &dyn Cache,
     prefix: &str,
     keys: &[&str],
     member: &str,
@@ -183,7 +190,7 @@ pub async fn check_member_multiple_sets(
         pipe.exists(&index_key).sismember(&index_key, member);
     }
 
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
     let results: Vec<bool> = pipe.query_async(&mut redis_conn).await?;
     Ok(results
         .as_chunks::<2>()
@@ -213,8 +220,8 @@ pub async fn check_member_multiple_sets(
 /// # Errors
 ///
 /// Returns an error if the Redis connection or the SCARD operation fails.
-pub async fn get_size(prefix: &str, key: &str) -> RedisResult<Option<usize>> {
-    let mut redis_conn = get_redis_conn().await?;
+pub async fn get_size(cache: &dyn Cache, prefix: &str, key: &str) -> RedisResult<Option<usize>> {
+    let mut redis_conn = cache.connection().await?;
     let index_key = format!("{prefix}:{key}");
 
     // Check if the set exists
@@ -245,6 +252,7 @@ pub async fn get_size(prefix: &str, key: &str) -> RedisResult<Option<usize>> {
 ///   - `bool`: `true` if the `member` exists in the SET
 /// * `None` indicates that the set does not exist for the corresponding key.
 pub async fn get_multiple_sets(
+    cache: &dyn Cache,
     prefix: &str,
     keys: &[&str],
     member: Option<&str>,
@@ -254,7 +262,7 @@ pub async fn get_multiple_sets(
         return Ok(vec![]);
     }
 
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
 
     // Create a Redis pipeline
     let mut pipe = redis::pipe();
@@ -311,6 +319,7 @@ pub async fn get_multiple_sets(
 /// - The Redis connection cannot be established.
 /// - The pipeline query fails to execute.
 pub async fn put_multiple_sets(
+    cache: &dyn Cache,
     prefix: &str,
     common_key: &[&str],
     index: &[&str],
@@ -320,7 +329,7 @@ pub async fn put_multiple_sets(
     if index.is_empty() {
         return Ok(());
     }
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
     let mut pipe = redis::pipe();
     let mut has_commands = false;
 
@@ -358,13 +367,13 @@ pub async fn put_multiple_sets(
 /// # Errors
 ///
 /// Returns an error if the operation fails.
-pub async fn del(prefix: &str, key: &str, values: &[&str]) -> RedisResult<()> {
+pub async fn del(cache: &dyn Cache, prefix: &str, key: &str, values: &[&str]) -> RedisResult<()> {
     if values.is_empty() {
         return Ok(());
     }
 
     let index_key = format!("{prefix}:{key}");
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
 
     // Remove the elements from the set
     let _: () = redis_conn.srem(index_key, values).await?;
@@ -394,11 +403,12 @@ pub async fn del(prefix: &str, key: &str, values: &[&str]) -> RedisResult<()> {
 ///
 /// Returns an error if the Redis connection or the SRANDMEMBER operation fails.
 pub async fn get_random_members(
+    cache: &dyn Cache,
     prefix: &str,
     key: &str,
     count: isize,
 ) -> RedisResult<Option<Vec<String>>> {
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
     let index_key = format!("{prefix}:{key}");
 
     // Check if the set exists

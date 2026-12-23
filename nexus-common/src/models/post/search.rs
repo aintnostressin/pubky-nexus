@@ -1,7 +1,7 @@
 use crate::db::graph::Query;
 use crate::db::kv::{search, AuthorFilter, RedisResult, ScoreAction, SortOrder};
 use crate::db::queries::get::{global_tags_by_post, global_tags_by_post_engagement};
-use crate::db::{fetch_all_rows_from_graph, RedisOps};
+use crate::db::{fetch_all_rows_from_graph, get_redis_cache, RedisOps};
 use crate::models::error::ModelResult;
 use crate::models::post::trust_filter::{self, AuthorPost};
 use crate::models::post::{PostDetails, PostStream, StreamSource};
@@ -222,7 +222,9 @@ impl PostsByContentSearch {
         limit: usize,
     ) -> RedisResult<Vec<PostsByContentSearch>> {
         let prefix = format!("{}:", PostDetails::prefix().await);
-        let pairs = search::ft_search_scored(query, author, kind, skip, limit).await?;
+        let pairs =
+            search::ft_search_scored(&*get_redis_cache()?, query, author, kind, skip, limit)
+                .await?;
         Ok(pairs
             .into_iter()
             .filter_map(|(key, score)| {

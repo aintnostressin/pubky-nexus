@@ -1,5 +1,4 @@
-use crate::db::get_redis_conn;
-use crate::db::kv::{RedisError, RedisResult};
+use crate::db::kv::{Cache, RedisError, RedisResult};
 use redis::{AsyncCommands, Script};
 use serde::Deserialize;
 use std::sync::LazyLock;
@@ -40,9 +39,14 @@ pub fn sorted_key(key_parts: &[&str]) -> String {
 /// # Returns
 ///
 /// Returns an `Option<isize>` containing the score of the member if it exists, or `None` if it does not.
-pub async fn check_member(prefix: &str, key: &str, member: &str) -> RedisResult<Option<isize>> {
+pub async fn check_member(
+    cache: &dyn Cache,
+    prefix: &str,
+    key: &str,
+    member: &str,
+) -> RedisResult<Option<isize>> {
     let index_key = format!("{prefix}:{key}");
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
     // Direct ZSCORE instead of check_members() to avoid pipeline overhead for a single call.
     let rank = redis_conn.zscore(index_key, member).await?;
     Ok(rank)
@@ -54,6 +58,7 @@ pub async fn check_member(prefix: &str, key: &str, member: &str) -> RedisResult<
 /// Each `(key, member)` pair produces one `ZSCORE` call. Returns scores in
 /// the same order, with `None` for absent members.
 pub async fn check_members(
+    cache: &dyn Cache,
     prefix: &str,
     pairs: &[(&str, &str)],
 ) -> RedisResult<Vec<Option<isize>>> {
@@ -67,7 +72,7 @@ pub async fn check_members(
         pipe.zscore(index_key, *member);
     }
 
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
     let results: Vec<Option<isize>> = pipe.query_async(&mut redis_conn).await?;
     Ok(results)
 }
@@ -88,6 +93,7 @@ pub async fn check_members(
 ///
 /// Returns an error if the operation fails.
 pub async fn put(
+    cache: &dyn Cache,
     prefix: &str,
     key: &str,
     items: &[(f64, &str)],
@@ -98,7 +104,7 @@ pub async fn put(
     }
 
     let index_key = format!("{prefix}:{key}");
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
 
     let mut pipe = redis::pipe();
 
@@ -121,6 +127,7 @@ pub async fn put(
 /// another. Returns `(cardinality, one slot per member)`; an absent key reads
 /// as `0` with every slot `None`.
 pub async fn card_and_members(
+    cache: &dyn Cache,
     prefix: &str,
     key: &str,
     members: &[&str],
@@ -134,7 +141,7 @@ pub async fn card_and_members(
         pipe.zscore(&index_key, *member);
     }
 
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
     let mut replies: Vec<Option<isize>> = pipe.query_async(&mut redis_conn).await?;
     // The ZCARD reply leads; the rest line up with `members`.
     let cardinality = replies.remove(0).unwrap_or(0).max(0) as usize;
@@ -146,13 +153,14 @@ pub async fn card_and_members(
 /// `ZADD NX` makes the check and the write one atomic operation, so an existing
 /// member keeps its score whatever concurrent writers are doing.
 pub async fn add_member_if_absent(
+    cache: &dyn Cache,
     prefix: &str,
     key: &str,
     score: f64,
     member: &str,
 ) -> RedisResult<()> {
     let index_key = format!("{prefix}:{key}");
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
     let _: () = redis::cmd("ZADD")
         .arg(index_key)
         .arg("NX")
@@ -175,13 +183,14 @@ pub async fn add_member_if_absent(
 /// * `member` - A string slice representing the member whose score will be updated.
 /// * `score_mutation` - A `ScoreAction` that indicates whether to increment or decrement the score.
 pub async fn put_score(
+    cache: &dyn Cache,
     prefix: &str,
     key: &str,
     member: &str,
     score_mutation: ScoreAction,
 ) -> RedisResult<()> {
     let index_key = format!("{prefix}:{key}");
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
     let value = match score_mutation {
         ScoreAction::Increment(val) => val,
         ScoreAction::Decrement(val) => -val,
@@ -214,7 +223,9 @@ pub async fn put_score(
 /// # Errors
 ///
 /// Returns an error if the operation fails.
+#[allow(clippy::too_many_arguments)]
 pub async fn get_range(
+    cache: &dyn Cache,
     prefix: &str,
     key: &str,
     min_score: Option<f64>,
@@ -223,7 +234,7 @@ pub async fn get_range(
     limit: Option<usize>,
     sorting: SortOrder,
 ) -> RedisResult<Option<Vec<(String, f64)>>> {
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
     let index_key = format!("{prefix}:{key}");
 
     // Make sure if the key that we want to find, it is in the sorted set
@@ -263,6 +274,7 @@ pub async fn get_range(
 /// * `skip` - An optional number of elements to skip (useful for pagination).
 /// * `limit` - The maximum number of elements to retrieve.
 pub async fn get_lex_range(
+    cache: &dyn Cache,
     prefix: &str,
     key: &str,
     min: &str,
@@ -270,7 +282,7 @@ pub async fn get_lex_range(
     skip: Option<usize>,
     limit: Option<usize>,
 ) -> RedisResult<Option<Vec<String>>> {
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
     let index_key = format!("{prefix}:{key}");
     let skip = skip.unwrap_or(0) as isize;
     let limit = limit.unwrap_or(1000) as isize;
@@ -290,13 +302,18 @@ pub async fn get_lex_range(
 /// # Arguments
 ///
 /// * `items` - A slice of elements to remove.
-pub async fn _remove(prefix: &str, key: &str, items: &[&str]) -> RedisResult<()> {
+pub async fn _remove(
+    cache: &dyn Cache,
+    prefix: &str,
+    key: &str,
+    items: &[&str],
+) -> RedisResult<()> {
     if items.is_empty() {
         return Ok(());
     }
 
     let index_key = format!("{prefix}:{key}");
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
     let _: () = redis_conn.zrem(&index_key, items).await?;
     Ok(())
 }
@@ -315,13 +332,13 @@ pub async fn _remove(prefix: &str, key: &str, items: &[&str]) -> RedisResult<()>
 /// # Errors
 ///
 /// Returns an error if the operation fails.
-pub async fn del(prefix: &str, key: &str, values: &[&str]) -> RedisResult<()> {
+pub async fn del(cache: &dyn Cache, prefix: &str, key: &str, values: &[&str]) -> RedisResult<()> {
     if values.is_empty() {
         return Ok(());
     }
 
     let index_key = format!("{prefix}:{key}");
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
 
     // Remove the elements from the sorted set
     let _: () = redis_conn.zrem(index_key, values).await?;
@@ -371,6 +388,7 @@ static REPLACE_SORTED_SET_SCRIPT: LazyLock<Script> = LazyLock::new(|| {
 /// treats 0 as "no expiry", whereas Redis `EXPIRE key 0` deletes the key, so a
 /// zero would silently mean something different from what the caller wrote.
 pub async fn replace(
+    cache: &dyn Cache,
     prefix: &str,
     key: &str,
     items: &[(f64, &str)],
@@ -387,7 +405,7 @@ pub async fn replace(
     };
 
     let index_key = format!("{prefix}:{key}");
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
 
     if items.is_empty() {
         let _: () = redis_conn.del(&index_key).await?;
@@ -419,9 +437,9 @@ pub async fn replace(
 /// * `prefix` - Prefix for the Redis keys.
 /// * `key` - Key to check.
 #[cfg(test)]
-pub async fn ttl(prefix: &str, key: &str) -> RedisResult<Option<i64>> {
+pub async fn ttl(cache: &dyn Cache, prefix: &str, key: &str) -> RedisResult<Option<i64>> {
     let index_key = format!("{prefix}:{key}");
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
     let raw: i64 = redis_conn.ttl(&index_key).await?;
     match raw {
         -2 | -1 => Ok(None),
@@ -452,6 +470,7 @@ pub async fn ttl(prefix: &str, key: &str) -> RedisResult<Option<i64>> {
 ///
 /// Returns an error if the script execution fails.
 pub async fn sync_score_from_set_cardinality(
+    cache: &dyn Cache,
     set_prefix: &str,
     set_key: &str,
     sorted_set_prefix: &str,
@@ -461,7 +480,7 @@ pub async fn sync_score_from_set_cardinality(
 ) -> RedisResult<()> {
     let set_index_key = format!("{set_prefix}:{set_key}");
     let sorted_set_index_key = format!("{sorted_set_prefix}:{sorted_set_key}");
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
 
     let derive = r#"
         local cardinality = redis.call('SCARD', KEYS[1])
@@ -511,6 +530,7 @@ pub async fn sync_score_from_set_cardinality(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::{get_redis_cache, get_redis_conn};
     use crate::{types::DynError, StackConfig, StackManager};
 
     const TEST_SET_PREFIX: &str = "GuardTestSet";
@@ -522,6 +542,7 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn test_removal_guard_follows_set_membership() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let cache = get_redis_cache()?;
 
         for (case, guarded, should_remove) in [("guarded", true, true), ("free", false, false)] {
             let member = "member";
@@ -544,6 +565,7 @@ mod tests {
             }
 
             sync_score_from_set_cardinality(
+                &*cache,
                 TEST_SET_PREFIX,
                 case,
                 SORTED_PREFIX,
@@ -553,7 +575,7 @@ mod tests {
             )
             .await?;
 
-            let score = check_member(SORTED_PREFIX, &sorted_key, member).await?;
+            let score = check_member(&*cache, SORTED_PREFIX, &sorted_key, member).await?;
             if should_remove {
                 assert!(score.is_none(), "{case}: guard must remove the member");
             } else {
@@ -573,9 +595,11 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn replace_evicts_members_missing_from_the_new_set() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let cache = get_redis_cache()?;
 
         let key = "evicts";
         put(
+            &*cache,
             TEST_PREFIX,
             key,
             &[(10.0, "a"), (20.0, "b"), (30.0, "c")],
@@ -583,35 +607,39 @@ mod tests {
         )
         .await?;
 
-        replace(TEST_PREFIX, key, &[(5.0, "b"), (40.0, "d")], None).await?;
+        replace(&*cache, TEST_PREFIX, key, &[(5.0, "b"), (40.0, "d")], None).await?;
 
         assert_eq!(
-            check_member(TEST_PREFIX, key, "b").await?,
+            check_member(&*cache, TEST_PREFIX, key, "b").await?,
             Some(5),
             "a member present in both sets must take the new score"
         );
-        assert_eq!(check_member(TEST_PREFIX, key, "d").await?, Some(40));
+        assert_eq!(
+            check_member(&*cache, TEST_PREFIX, key, "d").await?,
+            Some(40)
+        );
         // An additive ZADD would leave these behind with their stale scores.
         for evicted in ["a", "c"] {
             assert_eq!(
-                check_member(TEST_PREFIX, key, evicted).await?,
+                check_member(&*cache, TEST_PREFIX, key, evicted).await?,
                 None,
                 "{evicted} dropped out of the new set and must not survive the replace"
             );
         }
 
-        replace(TEST_PREFIX, key, &[], None).await?;
+        replace(&*cache, TEST_PREFIX, key, &[], None).await?;
         Ok(())
     }
 
     #[tokio_shared_rt::test(shared)]
     async fn replace_arms_the_ttl() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let cache = get_redis_cache()?;
 
         let key = "arms-ttl";
-        replace(TEST_PREFIX, key, &[(1.0, "a")], Some(60)).await?;
+        replace(&*cache, TEST_PREFIX, key, &[(1.0, "a")], Some(60)).await?;
 
-        let remaining = ttl(TEST_PREFIX, key)
+        let remaining = ttl(&*cache, TEST_PREFIX, key)
             .await?
             .expect("a replace with an expiration must leave a TTL on the key");
         assert!(
@@ -619,21 +647,22 @@ mod tests {
             "TTL must sit inside the requested window, got {remaining}"
         );
 
-        replace(TEST_PREFIX, key, &[], None).await?;
+        replace(&*cache, TEST_PREFIX, key, &[], None).await?;
         Ok(())
     }
 
     #[tokio_shared_rt::test(shared)]
     async fn replace_without_items_deletes_the_key() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let cache = get_redis_cache()?;
 
         let key = "empty-clears";
-        put(TEST_PREFIX, key, &[(1.0, "a")], Some(60)).await?;
+        put(&*cache, TEST_PREFIX, key, &[(1.0, "a")], Some(60)).await?;
 
-        replace(TEST_PREFIX, key, &[], None).await?;
+        replace(&*cache, TEST_PREFIX, key, &[], None).await?;
 
         assert_eq!(
-            check_member(TEST_PREFIX, key, "a").await?,
+            check_member(&*cache, TEST_PREFIX, key, "a").await?,
             None,
             "an empty replace must not leave a stale set behind"
         );
@@ -643,6 +672,7 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn replace_is_not_bounded_by_the_lua_unpack_stack() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let cache = get_redis_cache()?;
 
         // Well past LUAI_MAXCSTACK (~8000 values), which an `unpack(ARGV, 2)` would trip.
         let key = "large";
@@ -653,30 +683,34 @@ mod tests {
             .map(|(i, m)| (i as f64, m.as_str()))
             .collect();
 
-        replace(TEST_PREFIX, key, &items, None).await?;
+        replace(&*cache, TEST_PREFIX, key, &items, None).await?;
 
-        assert_eq!(check_member(TEST_PREFIX, key, "m0").await?, Some(0));
         assert_eq!(
-            check_member(TEST_PREFIX, key, members.last().unwrap()).await?,
+            check_member(&*cache, TEST_PREFIX, key, "m0").await?,
+            Some(0)
+        );
+        assert_eq!(
+            check_member(&*cache, TEST_PREFIX, key, members.last().unwrap()).await?,
             Some(9_999),
             "the whole set must land in one atomic replace"
         );
 
-        replace(TEST_PREFIX, key, &[], None).await?;
+        replace(&*cache, TEST_PREFIX, key, &[], None).await?;
         Ok(())
     }
 
     #[tokio_shared_rt::test(shared)]
     async fn replace_rejects_non_positive_ttl() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let cache = get_redis_cache()?;
 
         let key = "non-positive-ttl";
-        replace(TEST_PREFIX, key, &[(1.0, "a")], Some(60)).await?;
+        replace(&*cache, TEST_PREFIX, key, &[(1.0, "a")], Some(60)).await?;
 
         for bad in [0, -1] {
             // Rejected before anything touches Redis, whether or not there are items.
             for items in [&[(2.0, "b")][..], &[]] {
-                let err = replace(TEST_PREFIX, key, items, Some(bad))
+                let err = replace(&*cache, TEST_PREFIX, key, items, Some(bad))
                     .await
                     .expect_err("a non-positive TTL must be rejected");
                 assert!(
@@ -686,12 +720,12 @@ mod tests {
             }
         }
         assert_eq!(
-            check_member(TEST_PREFIX, key, "a").await?,
+            check_member(&*cache, TEST_PREFIX, key, "a").await?,
             Some(1),
             "a rejected replace must leave the previous set untouched"
         );
 
-        replace(TEST_PREFIX, key, &[], None).await?;
+        replace(&*cache, TEST_PREFIX, key, &[], None).await?;
         Ok(())
     }
 }

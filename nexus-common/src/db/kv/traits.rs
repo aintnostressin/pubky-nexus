@@ -1,4 +1,5 @@
 use super::index::*;
+use crate::db::get_redis_cache;
 use crate::db::kv::{RedisError, RedisResult};
 use async_trait::async_trait;
 use serde::{de::DeserializeOwned, Serialize};
@@ -59,7 +60,15 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
         expiration: Option<i64>,
     ) -> RedisResult<()> {
         let prefix = prefix.unwrap_or(Self::prefix().await);
-        json::put(&prefix, &key_parts.join(":"), self, None, expiration).await
+        json::put(
+            &*get_redis_cache()?,
+            &prefix,
+            &key_parts.join(":"),
+            self,
+            None,
+            expiration,
+        )
+        .await
     }
 
     /// Retrieves data from Redis using the provided key parts.
@@ -84,7 +93,7 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
         prefix: Option<String>,
     ) -> RedisResult<Option<Self>> {
         let prefix = prefix.unwrap_or(Self::prefix().await);
-        json::get(&prefix, &key_parts.join(":"), None).await
+        json::get(&*get_redis_cache()?, &prefix, &key_parts.join(":"), None).await
     }
 
     /// Retrieves multiple JSON objects from Redis using the provided key parts.
@@ -109,7 +118,7 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
             .map(|key_parts| key_parts.join(":"))
             .collect();
 
-        json::get_multiple(&prefix, &keys, None).await
+        json::get_multiple(&*get_redis_cache()?, &prefix, &keys, None).await
     }
 
     /// Stores multiple key-value pairs in Redis, where each key is constructed from the provided key parts
@@ -143,7 +152,7 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
             data.push((key, &collection[i]));
         }
 
-        json::put_multiple(&Self::prefix().await, &data).await
+        json::put_multiple(&*get_redis_cache()?, &Self::prefix().await, &data).await
     }
 
     /// Removes multiple JSON objects from Redis using the provided key parts.
@@ -170,7 +179,7 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
             .map(|key_parts| key_parts.join(":"))
             .collect();
 
-        json::del_multiple(&prefix, &keys).await
+        json::del_multiple(&*get_redis_cache()?, &prefix, &keys).await
     }
 
     // ############################################################
@@ -207,7 +216,7 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
         let values: Vec<&str> = collection.iter().map(|item| item.as_ref()).collect();
 
         // Store the values in the Redis list
-        lists::put(&prefix, &key, &values).await
+        lists::put(&*get_redis_cache()?, &prefix, &key, &values).await
     }
 
     /// Retrieves a range of elements from a Redis list using the provided key parts.
@@ -235,7 +244,7 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
     ) -> RedisResult<Option<Vec<String>>> {
         let prefix = Self::prefix().await;
         let key = key_parts.join(":");
-        lists::get_range(&prefix, &key, skip, limit).await
+        lists::get_range(&*get_redis_cache()?, &prefix, &key, skip, limit).await
     }
 
     // ############################################################
@@ -266,7 +275,7 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
         let prefix = prefix.unwrap_or(Self::prefix().await);
         let key = key_parts.join(":");
         // Store the values in the Redis set
-        sets::put(&prefix, &key, values, expiration).await
+        sets::put(&*get_redis_cache()?, &prefix, &key, values, expiration).await
     }
 
     /// Removes elements from a Redis set using the provided key parts.
@@ -294,7 +303,7 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
         let values: Vec<&str> = collection.iter().map(|item| item.as_ref()).collect();
 
         // Remove the values from the Redis set
-        sets::del(&prefix, &key, &values).await
+        sets::del(&*get_redis_cache()?, &prefix, &key, &values).await
     }
 
     /// Retrieves a range of elements from a Redis set using the provided key parts.
@@ -327,7 +336,7 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
             None => Self::prefix().await,
         };
         let key = key_parts.join(":");
-        sets::get_range(&combined_prefix, &key, skip, limit).await
+        sets::get_range(&*get_redis_cache()?, &combined_prefix, &key, skip, limit).await
     }
 
     /// Checks if a member exists in a Redis set and if the set exists using the provided key parts.
@@ -352,7 +361,7 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
     async fn check_set_member(key_parts: &[&str], member: &str) -> RedisResult<(bool, bool)> {
         let prefix = Self::prefix().await;
         let key = key_parts.join(":");
-        sets::check_member(&prefix, &key, member).await
+        sets::check_member(&*get_redis_cache()?, &prefix, &key, member).await
     }
 
     /// Checks one member against multiple Redis sets in a single pipeline round-trip.
@@ -370,7 +379,7 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
         member: &str,
     ) -> RedisResult<Vec<(bool, bool)>> {
         let prefix = Self::prefix().await;
-        sets::check_member_multiple_sets(&prefix, keys, member).await
+        sets::check_member_multiple_sets(&*get_redis_cache()?, &prefix, keys, member).await
     }
 
     /// Retrieves the size of a Redis set using the provided key parts.
@@ -392,7 +401,7 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
     async fn get_set_size(key_parts: &[&str]) -> RedisResult<Option<usize>> {
         let prefix = Self::prefix().await;
         let key = key_parts.join(":");
-        sets::get_size(&prefix, &key).await
+        sets::get_size(&*get_redis_cache()?, &prefix, &key).await
     }
 
     /// Fetches multiple sets from Redis using the specified key components.
@@ -414,7 +423,14 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
             Some(p) => format!("{}:{}", p, Self::prefix().await),
             None => Self::prefix().await,
         };
-        sets::get_multiple_sets(&combined_prefix, key_parts_list, member, limit).await
+        sets::get_multiple_sets(
+            &*get_redis_cache()?,
+            &combined_prefix,
+            key_parts_list,
+            member,
+            limit,
+        )
+        .await
     }
 
     /// Adds elements to multiple Redis sets using the provided keys and collections.
@@ -464,7 +480,15 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
             .collect();
         let slice: &[&[&str]] = refs.as_slice();
 
-        sets::put_multiple_sets(&combined_prefix, common_key, index, slice, expiration).await
+        sets::put_multiple_sets(
+            &*get_redis_cache()?,
+            &combined_prefix,
+            common_key,
+            index,
+            slice,
+            expiration,
+        )
+        .await
     }
 
     /// Retrieves random elements from a Redis set using the provided key parts.
@@ -492,7 +516,7 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
     ) -> RedisResult<Option<Vec<String>>> {
         let prefix = prefix.unwrap_or(Self::prefix().await);
         let key = key_parts.join(":");
-        sets::get_random_members(&prefix, &key, count).await
+        sets::get_random_members(&*get_redis_cache()?, &prefix, &key, count).await
     }
 
     // ############################################################
@@ -516,7 +540,7 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
         let prefix = prefix.unwrap_or(SORTED_PREFIX);
         let key = key_parts.join(":");
         let member_key = member.join(":");
-        sorted_sets::check_member(prefix, &key, &member_key).await
+        sorted_sets::check_member(&*get_redis_cache()?, prefix, &key, &member_key).await
     }
 
     /// Checks multiple (key, member) pairs across Redis sorted sets in a single
@@ -538,7 +562,7 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
             .iter()
             .map(|(key, member)| (key.as_str(), member.as_str()))
             .collect();
-        sorted_sets::check_members(prefix, &pair_refs).await
+        sorted_sets::check_members(&*get_redis_cache()?, prefix, &pair_refs).await
     }
 
     /// Adds elements to a Redis sorted set using the provided key parts.
@@ -566,7 +590,7 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
         let prefix = prefix.unwrap_or(SORTED_PREFIX);
         let key = key_parts.join(":");
         // Store the elements in the Redis sorted set
-        sorted_sets::put(prefix, &key, elements, expiration).await
+        sorted_sets::put(&*get_redis_cache()?, prefix, &key, elements, expiration).await
     }
 
     /// Rebuilds a Redis sorted set from scratch, atomically.
@@ -581,7 +605,7 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
     ) -> RedisResult<()> {
         let prefix = prefix.unwrap_or(SORTED_PREFIX);
         let key = key_parts.join(":");
-        sorted_sets::replace(prefix, &key, elements, expiration).await
+        sorted_sets::replace(&*get_redis_cache()?, prefix, &key, elements, expiration).await
     }
 
     /// Reads a sorted set's size and the scores of `members` from one snapshot,
@@ -593,7 +617,7 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
     ) -> RedisResult<(usize, Vec<Option<isize>>)> {
         let prefix = prefix.unwrap_or(SORTED_PREFIX);
         let key = key_parts.join(":");
-        sorted_sets::card_and_members(prefix, &key, members).await
+        sorted_sets::card_and_members(&*get_redis_cache()?, prefix, &key, members).await
     }
 
     /// Seeds a member of a Redis sorted set, leaving an already-present one untouched.
@@ -609,7 +633,7 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
     ) -> RedisResult<()> {
         let prefix = prefix.unwrap_or(SORTED_PREFIX);
         let key = key_parts.join(":");
-        sorted_sets::add_member_if_absent(prefix, &key, score, member).await
+        sorted_sets::add_member_if_absent(&*get_redis_cache()?, prefix, &key, score, member).await
     }
 
     /// Updates the score of a member in a Redis sorted set.
@@ -629,7 +653,14 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
     ) -> RedisResult<()> {
         let key = key_parts.join(":");
         let member_key = member.join(":");
-        sorted_sets::put_score(SORTED_PREFIX, &key, &member_key, score_mutation).await
+        sorted_sets::put_score(
+            &*get_redis_cache()?,
+            SORTED_PREFIX,
+            &key,
+            &member_key,
+            score_mutation,
+        )
+        .await
     }
 
     /// Atomically derives a sorted-set member's score from a set's
@@ -657,6 +688,7 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
         removal_guard: Option<(&str, &str)>,
     ) -> RedisResult<()> {
         sorted_sets::sync_score_from_set_cardinality(
+            &*get_redis_cache()?,
             source_set_prefix,
             &source_set_key_parts.join(":"),
             SORTED_PREFIX,
@@ -710,7 +742,7 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
         // Create the key by joining the key parts
         let key = key_parts.join(":");
         // Call the sorted_sets::del function to remove the items from the sorted set
-        sorted_sets::del(prefix, &key, items).await
+        sorted_sets::del(&*get_redis_cache()?, prefix, &key, items).await
     }
 
     /// Retrieves a range of elements from a Redis sorted set using the provided key parts.
@@ -746,7 +778,17 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
         let key = key_parts.join(":");
         let prefix = prefix.unwrap_or("Sorted");
 
-        sorted_sets::get_range(prefix, &key, end, start, skip, limit, sorting).await
+        sorted_sets::get_range(
+            &*get_redis_cache()?,
+            prefix,
+            &key,
+            end,
+            start,
+            skip,
+            limit,
+            sorting,
+        )
+        .await
     }
 
     /// Retrieves a lexicographical range of elements from a Redis sorted set using the provided key parts.
@@ -777,6 +819,7 @@ pub trait RedisOps: Serialize + DeserializeOwned + Send + Sync {
         limit: Option<usize>,
     ) -> RedisResult<Option<Vec<String>>> {
         let key = key_parts.join(":");
-        sorted_sets::get_lex_range("Sorted", &key, min, max, skip, limit).await
+        sorted_sets::get_lex_range(&*get_redis_cache()?, "Sorted", &key, min, max, skip, limit)
+            .await
     }
 }

@@ -1,5 +1,4 @@
-use crate::db::get_redis_conn;
-use crate::db::kv::error::{RedisError, RedisResult};
+use crate::db::kv::{Cache, RedisError, RedisResult};
 use deadpool_redis::redis::{AsyncCommands, JsonAsyncCommands};
 use serde::{de::DeserializeOwned, Serialize};
 use tracing::{trace, warn};
@@ -21,6 +20,7 @@ use tracing::{trace, warn};
 ///
 /// Returns an error if the operation fails.
 pub async fn put<T: Serialize + Send + Sync>(
+    cache: &dyn Cache,
     prefix: &str,
     key: &str,
     value: &T,
@@ -31,10 +31,10 @@ pub async fn put<T: Serialize + Send + Sync>(
 
     match to_json_value(value)? {
         serde_json::Value::Bool(boolean_value) => {
-            handle_put_boolean(&index_key, boolean_value, expiration).await?;
+            handle_put_boolean(cache, &index_key, boolean_value, expiration).await?;
         }
         _ => {
-            handle_put_json(&index_key, value, path, expiration).await?;
+            handle_put_json(cache, &index_key, value, path, expiration).await?;
         }
     }
 
@@ -56,8 +56,13 @@ pub async fn put<T: Serialize + Send + Sync>(
 /// * `key` - A string slice representing the Redis key.
 /// * `value` - A boolean value to store. If `true`, `1` is stored; if `false`, `0` is stored.
 /// * `expiration` - An optional expiration time in seconds. If provided, the key will expire after this duration.
-async fn handle_put_boolean(key: &str, value: bool, expiration: Option<i64>) -> RedisResult<()> {
-    let mut redis_conn = get_redis_conn().await?;
+async fn handle_put_boolean(
+    cache: &dyn Cache,
+    key: &str,
+    value: bool,
+    expiration: Option<i64>,
+) -> RedisResult<()> {
+    let mut redis_conn = cache.connection().await?;
 
     let int_value = if value { 1 } else { 0 };
     if let Some(exp) = expiration {
@@ -80,12 +85,13 @@ async fn handle_put_boolean(key: &str, value: bool, expiration: Option<i64>) -> 
 /// * `path` - An optional string slice representing the JSON path where the value should be set. Defaults to the root path "$".
 /// * `expiration` - An optional expiration time in seconds. If provided, the key will expire after this duration.
 async fn handle_put_json<T: Serialize + Send + Sync>(
+    cache: &dyn Cache,
     key: &str,
     value: &T,
     path: Option<&str>,
     expiration: Option<i64>,
 ) -> RedisResult<()> {
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
 
     let json_path = path.unwrap_or("$");
     let _: () = redis_conn.json_set(key, json_path, value).await?;
@@ -136,6 +142,7 @@ async fn handle_put_json<T: Serialize + Send + Sync>(
 ///
 /// This example sets multiple key-value pairs with a common prefix in Redis.
 pub async fn put_multiple<T: Serialize>(
+    cache: &dyn Cache,
     prefix: &str,
     data: &[(impl AsRef<str>, T)],
 ) -> RedisResult<()> {
@@ -143,7 +150,7 @@ pub async fn put_multiple<T: Serialize>(
         return Ok(());
     }
 
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
 
     // Create a pipeline-like command sequence
     let mut cmd = redis::pipe();
@@ -184,11 +191,12 @@ pub async fn put_multiple<T: Serialize>(
 ///
 /// Returns an error if the operation fails.
 pub async fn get<T: DeserializeOwned + Send + Sync>(
+    cache: &dyn Cache,
     prefix: &str,
     key: &str,
     path: Option<&str>,
 ) -> RedisResult<Option<T>> {
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
     let index_key = format!("{prefix}:{key}");
     let json_path = path.unwrap_or("$");
 
@@ -221,6 +229,7 @@ pub async fn get<T: DeserializeOwned + Send + Sync>(
 ///
 /// Returns an error if the operation fails.
 pub async fn get_multiple<T: DeserializeOwned + Send + Sync>(
+    cache: &dyn Cache,
     prefix: &str,
     keys: &[impl AsRef<str>],
     path: Option<&str>,
@@ -229,7 +238,7 @@ pub async fn get_multiple<T: DeserializeOwned + Send + Sync>(
         return Ok(vec![]);
     }
 
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
     let json_path = path.unwrap_or("$");
 
     // Generate full keys with prefix
@@ -281,8 +290,8 @@ fn deserialize_values<T: DeserializeOwned>(
 /// # Errors
 ///
 /// Returns an error if the operation fails.
-pub async fn _get_bool(prefix: &str, key: &str) -> RedisResult<Option<bool>> {
-    let mut redis_conn = get_redis_conn().await?;
+pub async fn _get_bool(cache: &dyn Cache, prefix: &str, key: &str) -> RedisResult<Option<bool>> {
+    let mut redis_conn = cache.connection().await?;
     let index_key = format!("{prefix}:{key}");
 
     let indexed_value: Option<i32> = redis_conn.get(&index_key).await?;
@@ -310,8 +319,12 @@ pub async fn _get_bool(prefix: &str, key: &str) -> RedisResult<Option<bool>> {
 /// # Errors
 ///
 /// Returns an error if the operation fails.
-pub async fn del_multiple(prefix: &str, keys: &[impl AsRef<str>]) -> RedisResult<()> {
-    let mut redis_conn = get_redis_conn().await?;
+pub async fn del_multiple(
+    cache: &dyn Cache,
+    prefix: &str,
+    keys: &[impl AsRef<str>],
+) -> RedisResult<()> {
+    let mut redis_conn = cache.connection().await?;
 
     // Generate full keys with prefix
     let full_keys: Vec<String> = keys
@@ -334,7 +347,7 @@ fn from_json_str<T: DeserializeOwned>(s: &str) -> RedisResult<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::get_redis_conn;
+    use crate::db::{get_redis_cache, get_redis_conn};
     use crate::{types::DynError, StackConfig, StackManager};
     use serde::{Deserialize, Serialize};
 
@@ -348,28 +361,30 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn test_get_roundtrip_returns_some() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let cache = get_redis_cache()?;
 
         let key = "roundtrip";
-        del_multiple(TEST_PREFIX, &[key]).await?;
+        del_multiple(&*cache, TEST_PREFIX, &[key]).await?;
 
         let payload = TestPayload { value: 42 };
-        put(TEST_PREFIX, key, &payload, None, None).await?;
+        put(&*cache, TEST_PREFIX, key, &payload, None, None).await?;
 
-        let retrieved: Option<TestPayload> = get(TEST_PREFIX, key, None).await?;
+        let retrieved: Option<TestPayload> = get(&*cache, TEST_PREFIX, key, None).await?;
         assert_eq!(retrieved, Some(TestPayload { value: 42 }));
 
-        del_multiple(TEST_PREFIX, &[key]).await?;
+        del_multiple(&*cache, TEST_PREFIX, &[key]).await?;
         Ok(())
     }
 
     #[tokio_shared_rt::test(shared)]
     async fn test_get_missing_key_returns_none() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let cache = get_redis_cache()?;
 
         let key = "missing";
-        del_multiple(TEST_PREFIX, &[key]).await?;
+        del_multiple(&*cache, TEST_PREFIX, &[key]).await?;
 
-        let retrieved: Option<TestPayload> = get(TEST_PREFIX, key, None).await?;
+        let retrieved: Option<TestPayload> = get(&*cache, TEST_PREFIX, key, None).await?;
         assert!(retrieved.is_none());
 
         Ok(())
@@ -381,6 +396,7 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn test_get_on_wrong_type_propagates_err() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let cache = get_redis_cache()?;
 
         let key = "wrong-type";
         let full_key = format!("{TEST_PREFIX}:{key}");
@@ -388,13 +404,13 @@ mod tests {
         let mut conn = get_redis_conn().await?;
         let _: () = conn.set(&full_key, "not-a-json-document").await?;
 
-        let result: RedisResult<Option<TestPayload>> = get(TEST_PREFIX, key, None).await;
+        let result: RedisResult<Option<TestPayload>> = get(&*cache, TEST_PREFIX, key, None).await;
         assert!(
             matches!(result, Err(RedisError::CommandFailed(_))),
             "expected Err(CommandFailed), got {result:?}"
         );
 
-        del_multiple(TEST_PREFIX, &[key]).await?;
+        del_multiple(&*cache, TEST_PREFIX, &[key]).await?;
         Ok(())
     }
 }

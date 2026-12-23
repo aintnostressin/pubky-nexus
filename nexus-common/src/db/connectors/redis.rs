@@ -5,9 +5,10 @@ use crate::types::DynError;
 use async_trait::async_trait;
 use deadpool_redis::{Config, Connection, Pool, Runtime};
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use tracing::{debug, info};
 
+#[derive(Clone)]
 pub struct RedisConnector {
     pool: Pool,
 }
@@ -15,13 +16,7 @@ pub struct RedisConnector {
 impl RedisConnector {
     /// Initialize and register the global Redis connector
     pub async fn init(redis_uri: &str) -> Result<(), DynError> {
-        let redis_connector = RedisConnector::new_connection(redis_uri)
-            .await
-            .expect("Failed to connect to Redis");
-
-        // Only the redacted URI may reach logs and errors
-        let redis_uri = &redact_url(redis_uri);
-        redis_connector.ping(redis_uri).await?;
+        let redis_connector = RedisConnector::connect(redis_uri).await?;
 
         // Apply the search schema on this pool before registering the connector,
         // so a failed FT.CREATE leaves the global slot empty and a later init can
@@ -33,9 +28,25 @@ impl RedisConnector {
 
         match REDIS_CONNECTOR.set(redis_connector) {
             Err(e) => debug!("RedisConnector was already set: {:?}", e),
-            Ok(()) => info!("RedisConnector successfully set up on {}", redis_uri),
+            Ok(()) => info!(
+                "RedisConnector successfully set up on {}",
+                redact_url(redis_uri)
+            ),
         }
         Ok(())
+    }
+
+    /// Opens a connection pool and verifies connectivity, without registering it globally.
+    ///
+    /// Applies no search schema: [`RedisConnector::init`] does, once per process.
+    pub async fn connect(redis_uri: &str) -> Result<Self, DynError> {
+        let redis_connector = RedisConnector::new_connection(redis_uri)
+            .await
+            .expect("Failed to connect to Redis");
+
+        // Only the redacted URI may reach logs and errors
+        redis_connector.ping(&redact_url(redis_uri)).await?;
+        Ok(redis_connector)
     }
 
     /// Creates a new RedisConnector instance by building a connection pool using the provided URI.
@@ -84,13 +95,17 @@ impl fmt::Debug for RedisConnector {
 /// Make sure to initialize this once when your application starts.
 pub static REDIS_CONNECTOR: OnceLock<RedisConnector> = OnceLock::new();
 
-/// Retrieves a Redis connection from the pool.
-pub async fn get_redis_conn() -> RedisResult<Connection> {
-    REDIS_CONNECTOR
+/// The process-wide [`Cache`], for what is not on a store with one of its own.
+pub fn get_redis_cache() -> RedisResult<Arc<dyn Cache>> {
+    let connector = REDIS_CONNECTOR
         .get()
-        .ok_or(RedisError::ConnectionNotInitialized)?
-        .connection()
-        .await
+        .ok_or(RedisError::ConnectionNotInitialized)?;
+    Ok(Arc::new(connector.clone()))
+}
+
+/// Retrieves a connection from the process-wide [`Cache`].
+pub async fn get_redis_conn() -> RedisResult<Connection> {
+    get_redis_cache()?.connection().await
 }
 
 #[cfg(test)]

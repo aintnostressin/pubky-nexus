@@ -1,5 +1,4 @@
-use crate::db::get_redis_conn;
-use crate::db::kv::error::RedisResult;
+use crate::db::kv::{Cache, RedisResult};
 use deadpool_redis::redis::AsyncCommands;
 
 /// Adds elements to a Redis list.
@@ -16,12 +15,12 @@ use deadpool_redis::redis::AsyncCommands;
 /// # Errors
 ///
 /// Returns an error if the operation fails.
-pub async fn put(prefix: &str, key: &str, values: &[&str]) -> RedisResult<()> {
+pub async fn put(cache: &dyn Cache, prefix: &str, key: &str, values: &[&str]) -> RedisResult<()> {
     if values.is_empty() {
         return Ok(());
     }
     let index_key = format!("{prefix}:{key}");
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
     let _: () = redis_conn.rpush(index_key, values).await?;
     Ok(())
 }
@@ -46,12 +45,13 @@ pub async fn put(prefix: &str, key: &str, values: &[&str]) -> RedisResult<()> {
 ///
 /// Returns an error if the operation fails.
 pub async fn get_range(
+    cache: &dyn Cache,
     prefix: &str,
     key: &str,
     skip: Option<usize>,
     limit: Option<usize>,
 ) -> RedisResult<Option<Vec<String>>> {
-    let mut redis_conn = get_redis_conn().await?;
+    let mut redis_conn = cache.connection().await?;
 
     let index_key = format!("{prefix}:{key}");
     let start = skip.unwrap_or(0);

@@ -4,7 +4,7 @@ use super::{Influencers, UserDetails, UserSearch, UserView};
 
 use crate::db::graph::keyset_scan;
 use crate::db::kv::{sets, RedisError, RedisResult, SortOrder};
-use crate::db::{fetch_all_rows_from_graph, queries, RedisOps};
+use crate::db::{fetch_all_rows_from_graph, get_redis_cache, queries, RedisOps};
 use crate::models::error::ModelError;
 use crate::models::error::ModelResult;
 use crate::models::follow::{Followers, Following, Friends, UserFollows};
@@ -210,7 +210,9 @@ impl UserStream {
         let prefix = CACHE_USER_RECOMMENDED_KEY_PARTS.join(":");
         let deleted_refs: Vec<&str> = deleted_ids.iter().map(|s| s.as_str()).collect();
 
-        let _ = sets::del(&prefix, user_id, &deleted_refs).await;
+        if let Ok(cache) = get_redis_cache() {
+            let _ = sets::del(&*cache, &prefix, user_id, &deleted_refs).await;
+        }
     }
 
     /// One deduplicated ranked list of people to follow for a set of interest tags.

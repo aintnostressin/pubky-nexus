@@ -1,6 +1,5 @@
 use crate::db::config::FT_SEARCH_TIMEOUT_MS;
-use crate::db::get_redis_conn;
-use crate::db::kv::error::{RedisError, RedisResult};
+use crate::db::kv::{Cache, RedisError, RedisResult};
 use deadpool_redis::Connection;
 use pubky_social_specs::PubkyId;
 use std::sync::OnceLock;
@@ -139,6 +138,7 @@ fn build_ft_query(
 /// When `author` is `Some`, results are scoped to posts by those authors.
 /// When `kind` is `Some`, results are further filtered to that post kind.
 pub(crate) async fn ft_search_scored(
+    cache: &dyn Cache,
     query: &str,
     author: Option<AuthorFilter<'_>>,
     kind: Option<&str>,
@@ -150,7 +150,7 @@ pub(crate) async fn ft_search_scored(
         None => return Ok(vec![]),
     };
 
-    let mut conn = get_redis_conn().await?;
+    let mut conn = cache.connection().await?;
 
     let mut cmd = deadpool_redis::redis::cmd("FT.SEARCH");
     cmd.arg("postContentIdx")
