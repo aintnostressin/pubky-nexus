@@ -1,13 +1,27 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use crate::utils::get_request;
 use anyhow::Result;
-use nexus_common::db::{exec_single_row, graph::Query, queries, PubkyConnector, RedisOps};
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use nexus_common::db::{
+    exec_single_row, graph::Query, queries, PubkyClientResult, PubkyConnector, RedisOps,
+};
 use nexus_common::models::bootstrap::Bootstrap;
 use nexus_common::models::notification::Notification;
 use nexus_common::models::notification::NotificationBody;
+use nexus_common::models::user::{PkdnsHomeserverResolver, PkdnsRecord, UserIngestor};
 use nexus_common::services::BOOTSTRAP_HOT_TAGS_LIMIT;
-use nexus_common::utils::test_utils::random_pubky_id;
+use nexus_common::utils::test_utils::{default_graph_tests, random_pubky_id, signed_packet_naming};
+use nexus_common::RateLimitConfig;
+use nexus_webapi::media::test_utils::default_subprocess_tests;
+use nexus_webapi::media::MediaPermits;
+use nexus_webapi::routes::{app_routes, build_app, AppState};
+use pubky::{Keypair, PublicKey};
+use pubky_social_specs::PubkyId;
+use tokio::sync::watch;
+use tower::ServiceExt;
 
 #[tokio_shared_rt::test(shared)]
 async fn test_bootstrap_user() -> Result<()> {
@@ -156,6 +170,52 @@ async fn test_api_start_initialises_the_pubky_client() -> Result<()> {
         PubkyConnector::get().is_ok(),
         "the ingest-user route needs the Pubky client"
     );
+    Ok(())
+}
+
+/// Answers every lookup with `user`'s own record naming `homeserver`.
+struct HostedOn {
+    user: Keypair,
+    homeserver: PubkyId,
+}
+
+#[async_trait::async_trait]
+impl PkdnsHomeserverResolver for HostedOn {
+    async fn resolve_record(&self, _: &PublicKey) -> PubkyClientResult<PkdnsRecord> {
+        Ok(PkdnsRecord::Published(signed_packet_naming(
+            &self.user,
+            Some(&self.homeserver),
+            7,
+        )))
+    }
+}
+
+/// The ingest-user route refuses an unknown user whose homeserver is blacklisted.
+#[tokio_shared_rt::test(shared)]
+async fn test_ingest_refuses_a_user_of_a_blacklisted_homeserver() -> Result<()> {
+    crate::utils::server::TestServiceServer::get_test_server().await;
+    let user = Keypair::random();
+    let user_id = PubkyId::from(user.public_key());
+    let homeserver = random_pubky_id();
+    let resolver = HostedOn {
+        user,
+        homeserver: homeserver.clone(),
+    };
+    let state = AppState::new(
+        default_graph_tests().await,
+        std::env::temp_dir(),
+        Arc::new(UserIngestor::new([homeserver], Arc::new(resolver))),
+        MediaPermits::new(1),
+        default_subprocess_tests(),
+    );
+    let (_tx, rx) = watch::channel(false);
+    let routes = app_routes(state.clone(), &RateLimitConfig::default(), rx);
+    let app = build_app(routes, state, 30, 1024);
+
+    let request = Request::put(format!("/v0/ingest/{user_id}")).body(Body::empty())?;
+    let response = app.oneshot(request).await?;
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
     Ok(())
 }
 
