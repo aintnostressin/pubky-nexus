@@ -1,29 +1,24 @@
 use anyhow::Result;
 use nexus_common::models::user::UserStore;
+use nexus_common::utils::test_utils::sorted_set_score;
 use nexus_common::{
-    db::{
-        exec_single_row, fetch_key_from_graph, fetch_row_from_graph, graph::Query, queries,
-        RedisOps,
-    },
+    db::{exec_single_row, fetch_key_from_graph, fetch_row_from_graph, graph::Query, queries},
     models::user::{
-        UserCounts, UserDetails, UserStream, USER_INFLUENCERS_KEY_PARTS,
-        USER_MOSTFOLLOWED_KEY_PARTS,
+        UserCounts, UserDetails, USER_INFLUENCERS_KEY_PARTS, USER_MOSTFOLLOWED_KEY_PARTS,
     },
 };
 
 pub async fn check_member_most_followed(user_id: &str) -> Result<Option<isize>> {
-    let most_followed_score =
-        UserStream::check_sorted_set_member(None, &USER_MOSTFOLLOWED_KEY_PARTS, &[user_id])
-            .await
-            .unwrap();
+    let most_followed_score = sorted_set_score(&USER_MOSTFOLLOWED_KEY_PARTS, user_id)
+        .await
+        .unwrap();
     Ok(most_followed_score)
 }
 
 pub async fn check_member_influencer(user_id: &str) -> Result<Option<isize>> {
-    let influencer_score =
-        UserStream::check_sorted_set_member(None, &USER_INFLUENCERS_KEY_PARTS, &[user_id])
-            .await
-            .unwrap();
+    let influencer_score = sorted_set_score(&USER_INFLUENCERS_KEY_PARTS, user_id)
+        .await
+        .unwrap();
     Ok(influencer_score)
 }
 

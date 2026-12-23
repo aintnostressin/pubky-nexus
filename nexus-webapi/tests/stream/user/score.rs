@@ -4,7 +4,7 @@ use anyhow::Result;
 use axum::http::StatusCode;
 use deadpool_redis::redis::AsyncCommands;
 use nexus_common::db::get_redis_conn;
-use nexus_common::models::user::{UserStream, USER_MOSTFOLLOWED_KEY_PARTS};
+use nexus_common::models::user::{UserStreamStore, USER_MOSTFOLLOWED_KEY_PARTS};
 use nexus_webapi::models::ErrorResponsePayload;
 use serde_json::{json, Value};
 
@@ -118,7 +118,9 @@ async fn test_stream_most_followed_serves_an_empty_window_without_a_rebuild() ->
     }
     .await;
 
-    UserStream::refresh_most_followed().await?;
+    UserStreamStore::process_wide()?
+        .refresh_most_followed()
+        .await?;
     let (page, after) = probe?;
 
     assert_eq!(page, json!([]), "a page past the end must be empty");
@@ -155,7 +157,9 @@ async fn test_stream_most_followed_filters_deleted_users() -> Result<()> {
     }
     .await;
 
-    UserStream::refresh_most_followed().await?;
+    UserStreamStore::process_wide()?
+        .refresh_most_followed()
+        .await?;
     let after_refresh: Option<f64> = redis_conn.zscore(&key, DELETED).await?;
     let (first, after_read, second) = probe?;
 

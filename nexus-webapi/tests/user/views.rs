@@ -7,11 +7,11 @@ use anyhow::Result;
 use axum::http::StatusCode;
 use deadpool_redis::redis::AsyncCommands;
 use nexus_common::db::get_redis_conn;
-use nexus_common::db::RedisOps;
 use nexus_common::db::{fetch_all_rows_from_graph, queries};
 use nexus_common::models::user::{
     SocialGraphStatus, UserCounts, UserStore, USER_SOCIAL_GRAPH_KEY_PARTS,
 };
+use nexus_common::utils::test_utils::replace_sorted_set;
 
 /// From `docker/test-graph/skunk.cypher`: a `User` node with no edges at all.
 const NO_EDGES_USER: &str = "18a49r4bu7zgu9p8wjcfhcs7q97q7u898ogs8m7k6375y8ixp17o";
@@ -416,7 +416,7 @@ async fn test_social_graph_status() -> Result<()> {
     }
     .await;
 
-    SocialGraphStatus::reindex().await?;
+    UserStore::process_wide()?.reindex_social_graph().await?;
     let (unavailable, streamed) = probe?;
 
     // Present and null, never omitted: the frontend branches on the field
@@ -440,11 +440,10 @@ async fn test_replacing_a_sorted_set_with_nothing_drops_it() -> Result<()> {
     let key_parts = ["Test", "SocialGraphReplace"];
     let mut redis_conn = get_redis_conn().await?;
 
-    SocialGraphStatus::replace_index_sorted_set(&key_parts, &[(1.0, "someone")], None, None)
-        .await?;
+    replace_sorted_set(&key_parts, &[(1.0, "someone")]).await?;
     let populated: bool = redis_conn.exists("Sorted:Test:SocialGraphReplace").await?;
 
-    SocialGraphStatus::replace_index_sorted_set(&key_parts, &[], None, None).await?;
+    replace_sorted_set(&key_parts, &[]).await?;
     let after_empty: bool = redis_conn.exists("Sorted:Test:SocialGraphReplace").await?;
 
     assert!(populated, "a non-empty replace should create the key");

@@ -1,18 +1,18 @@
 use std::collections::{HashMap, HashSet};
 
-use super::{Influencers, UserDetails, UserStore, UserView};
+use super::{UserDetails, UserStore, UserView};
 
 use crate::db::graph::keyset_scan;
+use crate::db::kv::sorted_sets::{self, SORTED_PREFIX};
 use crate::db::kv::{sets, RedisError, RedisResult, SortOrder};
-use crate::db::{fetch_all_rows_from_graph, get_redis_cache, queries, RedisOps};
+use crate::db::{get_neo4j_graph, get_redis_cache, queries, Cache, Graph};
 use crate::models::error::ModelError;
 use crate::models::error::ModelResult;
-use crate::models::follow::FollowStore;
-use crate::models::post::{PostStream, POST_REPLIES_PER_POST_KEY_PARTS};
+use crate::models::post::POST_REPLIES_PER_POST_KEY_PARTS;
 use crate::types::{StreamReach, Timeframe, WotDepth};
 
 use serde::{Deserialize, Serialize};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use tracing::debug;
 use utoipa::ToSchema;
 
@@ -72,51 +72,81 @@ impl UserIdStream {
 #[derive(Serialize, Deserialize, ToSchema, Default, Debug)]
 pub struct UserStream(pub Vec<UserView>);
 
-impl RedisOps for UserStream {}
-
 impl UserStream {
     pub fn extend(&mut self, user_stream: UserStream) {
         self.0.extend(user_stream.0);
     }
+}
 
-    pub async fn get_by_id(
+/// Reads and writes the lists of users Nexus proposes: the most-followed and the influencers
+/// rankings, a user's recommendations and starter packs, with the [`UserStore`]'s view of each
+/// user on them.
+///
+/// The rankings are kept in the [`Cache`] and rebuilt from the [`Graph`].
+#[derive(Clone)]
+pub struct UserStreamStore {
+    pub(super) graph: Arc<dyn Graph>,
+    pub(super) cache: Arc<dyn Cache>,
+    pub(super) user_store: UserStore,
+}
+
+impl UserStreamStore {
+    pub fn new(graph: Arc<dyn Graph>, cache: Arc<dyn Cache>) -> Self {
+        Self {
+            user_store: UserStore::new(graph.clone(), cache.clone()),
+            graph,
+            cache,
+        }
+    }
+
+    /// Over the process-wide connections, for the callers that are given no store.
+    pub fn process_wide() -> ModelResult<Self> {
+        Ok(Self::new(get_neo4j_graph()?, get_redis_cache()?))
+    }
+
+    /// The views of the users `input` selects.
+    pub async fn stream(
+        &self,
         input: UserStreamInput,
         viewer_id: Option<String>,
         depth: Option<u8>,
-    ) -> ModelResult<Option<Self>> {
-        let user_ids = Self::get_user_list_from_source(input).await?;
+    ) -> ModelResult<Option<UserStream>> {
+        let user_ids = self.ids(input).await?;
         match user_ids {
-            Some(users) => Self::from_listed_user_ids(&users, viewer_id.as_deref(), depth).await,
+            Some(users) => self.by_ids(&users, viewer_id.as_deref(), depth).await,
             None => Ok(None),
         }
     }
 
-    pub async fn get_from_username_search(
+    /// The views of the users whose name starts with `username`.
+    pub async fn by_username(
+        &self,
         username: &str,
         viewer_id: Option<&str>,
         skip: Option<usize>,
         limit: Option<usize>,
-    ) -> ModelResult<Option<Self>> {
-        let user_store = UserStore::process_wide()?;
-        let user_ids = user_store
+    ) -> ModelResult<Option<UserStream>> {
+        let user_ids = self
+            .user_store
             .search_by_name(username, skip, limit)
             .await?
             .map(|result| result.0);
 
         match user_ids {
-            Some(users) => Self::from_listed_user_ids(&users, viewer_id, None).await,
+            Some(users) => self.by_ids(&users, viewer_id, None).await,
             None => Ok(None),
         }
     }
 
-    pub async fn from_listed_user_ids(
+    /// The views of the users listed, `None` if none of them exist.
+    pub async fn by_ids(
+        &self,
         user_ids: &[String],
         viewer_id: Option<&str>,
         depth: Option<u8>,
-    ) -> ModelResult<Option<Self>> {
-        let user_store = UserStore::process_wide()?;
+    ) -> ModelResult<Option<UserStream>> {
         // One bulk read for every user view
-        let user_views_result = user_store.views(user_ids, viewer_id, depth).await?;
+        let user_views_result = self.user_store.views(user_ids, viewer_id, depth).await?;
 
         let mut user_views = Vec::with_capacity(user_ids.len());
 
@@ -126,26 +156,27 @@ impl UserStream {
 
         match user_views.is_empty() {
             true => Ok(None),
-            false => Ok(Some(Self(user_views))),
+            false => Ok(Some(UserStream(user_views))),
         }
     }
 
     /// Retrieves recommended user IDs based on the specified criteria.
-    pub async fn get_recommended_ids(
+    pub async fn recommended_ids(
+        &self,
         user_id: &str,
         limit: Option<usize>,
     ) -> ModelResult<Option<Vec<String>>> {
-        let user_store = UserStore::process_wide()?;
         let count = limit.unwrap_or(5) as isize;
 
         // Attempt to get cached data from Redis
-        if let Some(cached_ids) = Self::try_get_cached_recommended(user_id, count).await? {
+        if let Some(cached_ids) = self.cached_recommended(user_id, count).await? {
             // Filter out deleted users from cached IDs
-            let details_list = user_store.details_by_ids(&cached_ids).await?;
+            let details_list = self.user_store.details_by_ids(&cached_ids).await?;
             let (filtered_ids, deleted_ids) = UserDetails::split_live(cached_ids, details_list);
 
             // Remove deleted users from the cache set to improve cache quality
-            Self::remove_from_cached_recommended(user_id, &deleted_ids).await;
+            self.remove_from_cached_recommended(user_id, &deleted_ids)
+                .await;
 
             return Ok(if filtered_ids.is_empty() {
                 None
@@ -156,7 +187,7 @@ impl UserStream {
 
         // Cache miss; proceed to query Neo4j
         let query = queries::get::recommend_users(user_id, 30);
-        let rows = fetch_all_rows_from_graph(query).await?;
+        let rows = self.graph.fetch_all_rows(query).await?;
 
         let mut user_ids = Vec::new();
 
@@ -170,7 +201,7 @@ impl UserStream {
         if user_ids.is_empty() {
             Ok(None)
         } else {
-            Self::cache_recommended_users(user_id, &user_ids).await?;
+            self.cache_recommended(user_id, &user_ids).await?;
             if let Some(limit) = limit {
                 user_ids.truncate(limit);
             };
@@ -178,52 +209,40 @@ impl UserStream {
         }
     }
 
-    async fn try_get_cached_recommended(
+    async fn cached_recommended(
+        &self,
         user_id: &str,
         count: isize,
     ) -> RedisResult<Option<Vec<String>>> {
-        let key_parts = &[user_id];
-        Self::try_get_random_from_index_set(
-            key_parts,
-            count,
-            Some(CACHE_USER_RECOMMENDED_KEY_PARTS.join(":")),
-        )
-        .await
+        sets::get_random_members(&*self.cache, &recommended_prefix(), user_id, count).await
     }
 
     /// Helper method to cache recommended users in Redis with a TTL.
-    async fn cache_recommended_users(user_id: &str, user_ids: &[String]) -> RedisResult<()> {
+    async fn cache_recommended(&self, user_id: &str, user_ids: &[String]) -> RedisResult<()> {
         let values: Vec<&str> = user_ids.iter().map(|s| s.as_str()).collect();
         // Cache the result in Redis with a TTL of 12 hours
-        Self::put_index_set(
-            &[user_id],
-            &values,
-            Some(CACHE_USER_RECOMMENDED_TTL),
-            Some(CACHE_USER_RECOMMENDED_KEY_PARTS.join(":")),
-        )
-        .await
+        let ttl = Some(CACHE_USER_RECOMMENDED_TTL);
+        sets::put(&*self.cache, &recommended_prefix(), user_id, &values, ttl).await
     }
 
     /// Helper method to remove deleted users from the cached recommendations.
     /// This improves cache quality by evicting stale entries instead of just filtering them at read time.
-    async fn remove_from_cached_recommended(user_id: &str, deleted_ids: &[String]) {
+    async fn remove_from_cached_recommended(&self, user_id: &str, deleted_ids: &[String]) {
         if deleted_ids.is_empty() {
             return;
         }
 
-        let prefix = CACHE_USER_RECOMMENDED_KEY_PARTS.join(":");
         let deleted_refs: Vec<&str> = deleted_ids.iter().map(|s| s.as_str()).collect();
 
-        if let Ok(cache) = get_redis_cache() {
-            let _ = sets::del(&*cache, &prefix, user_id, &deleted_refs).await;
-        }
+        let _ = sets::del(&*self.cache, &recommended_prefix(), user_id, &deleted_refs).await;
     }
 
     /// One deduplicated ranked list of people to follow for a set of interest tags.
     ///
     /// Interleaved in the caller's tag order, so a popular interest cannot crowd out a niche
     /// one. `user_id` is optional; the cold-start case this exists for has none.
-    pub async fn get_starter_pack_ids(
+    pub async fn starter_pack_ids(
+        &self,
         labels: &[String],
         user_id: Option<&str>,
         since: i64,
@@ -238,7 +257,7 @@ impl UserStream {
         let query = queries::get::starter_pack_users(labels, user_id, since, per_label);
 
         let mut by_label: HashMap<String, Vec<String>> = HashMap::new();
-        for row in fetch_all_rows_from_graph(query).await? {
+        for row in self.graph.fetch_all_rows(query).await? {
             by_label.insert(row.get("label")?, row.get("candidates")?);
         }
 
@@ -262,20 +281,26 @@ impl UserStream {
     /// converge on the graph's. Nothing else writes it and it has no TTL: the
     /// `most-followed-cache` job runs this on its schedule, a missing key falls back to it,
     /// and so does a full reindex.
-    pub async fn refresh_most_followed() -> ModelResult<()> {
-        let ranking = Self::read_most_followed_ranking(MOST_FOLLOWED_PAGE_SIZE).await;
-        Self::write_most_followed_ranking(ranking, None).await
+    pub async fn refresh_most_followed(&self) -> ModelResult<()> {
+        let ranking = self
+            .read_most_followed_ranking(MOST_FOLLOWED_PAGE_SIZE)
+            .await;
+        self.write_most_followed_ranking(ranking, SORTED_PREFIX)
+            .await
     }
 
     /// Scores every ranked user by follower count, `page_size` users per graph read.
-    async fn read_most_followed_ranking(page_size: usize) -> ModelResult<Vec<(String, f64)>> {
+    async fn read_most_followed_ranking(
+        &self,
+        page_size: usize,
+    ) -> ModelResult<Vec<(String, f64)>> {
         let ranking = Mutex::new(Vec::new());
         keyset_scan(page_size, "most_followed", |after_id| {
             let ranking = &ranking;
             async move {
                 let query = queries::get::get_most_followed_users(&after_id, page_size);
                 let mut page: Vec<(String, f64)> = Vec::with_capacity(page_size);
-                for row in fetch_all_rows_from_graph(query).await? {
+                for row in self.graph.fetch_all_rows(query).await? {
                     let followers: i64 = row.get("followers")?;
                     page.push((row.get("id")?, followers as f64));
                 }
@@ -297,8 +322,9 @@ impl UserStream {
     /// deletes the key: with no TTL, keeping the old ranking would keep its members
     /// forever. Tests drive it directly with injected results, under their own `prefix`.
     async fn write_most_followed_ranking(
+        &self,
         ranking: ModelResult<Vec<(String, f64)>>,
-        prefix: Option<&str>,
+        prefix: &str,
     ) -> ModelResult<()> {
         let ranking = ranking?;
         debug!(count = ranking.len(), "Replacing the most-followed ranking");
@@ -306,8 +332,8 @@ impl UserStream {
             .iter()
             .map(|(id, followers)| (*followers, id.as_str()))
             .collect();
-        Self::replace_index_sorted_set(&USER_MOSTFOLLOWED_KEY_PARTS, &elements, prefix, None)
-            .await?;
+        let key = USER_MOSTFOLLOWED_KEY_PARTS.join(":");
+        sorted_sets::replace(&*self.cache, prefix, &key, &elements, None).await?;
         Ok(())
     }
 
@@ -317,20 +343,22 @@ impl UserStream {
     /// Only a missing key counts as a miss: the ranking is rebuilt from the graph, then read
     /// again. One rebuild runs at a time: a request that waited for another's checks the
     /// key again first. An existing key whose window is empty is served as an empty page.
-    async fn get_most_followed(
+    async fn most_followed_ids(
+        &self,
         skip: Option<usize>,
         limit: Option<usize>,
     ) -> ModelResult<Option<Vec<String>>> {
-        let user_store = UserStore::process_wide()?;
+        let key = USER_MOSTFOLLOWED_KEY_PARTS.join(":");
         let read = || {
-            Self::try_from_index_sorted_set(
-                &USER_MOSTFOLLOWED_KEY_PARTS,
+            sorted_sets::get_range(
+                &*self.cache,
+                SORTED_PREFIX,
+                &key,
                 None,
                 None,
                 skip,
                 limit,
                 SortOrder::Descending,
-                None,
             )
         };
         let mut result = read().await?;
@@ -338,7 +366,7 @@ impl UserStream {
             let _rebuild = REBUILD_ON_MISS.lock().await;
             result = read().await?;
             if result.is_none() {
-                Self::refresh_most_followed().await?;
+                self.refresh_most_followed().await?;
                 result = read().await?;
             }
         }
@@ -348,13 +376,12 @@ impl UserStream {
         };
 
         let ids: Vec<String> = set.into_iter().map(|(id, _score)| id).collect();
-        let details_list = user_store.details_by_ids(&ids).await?;
+        let details_list = self.user_store.details_by_ids(&ids).await?;
         let (filtered_ids, deleted_ids) = UserDetails::split_live(ids, details_list);
 
         if !deleted_ids.is_empty() {
             let refs: Vec<&str> = deleted_ids.iter().map(|s| s.as_str()).collect();
-            let _ =
-                Self::remove_from_index_sorted_set(None, &USER_MOSTFOLLOWED_KEY_PARTS, &refs).await;
+            let _ = sorted_sets::del(&*self.cache, SORTED_PREFIX, &key, &refs).await;
         }
 
         Ok(if filtered_ids.is_empty() {
@@ -364,7 +391,8 @@ impl UserStream {
         })
     }
 
-    async fn get_post_replies_ids(
+    async fn post_replies_ids(
+        &self,
         post_id: Option<String>,
         author_id: Option<String>,
     ) -> RedisResult<Option<Vec<String>>> {
@@ -379,14 +407,15 @@ impl UserStream {
             &[author_id.as_str(), post_id.as_str()],
         ]
         .concat();
-        let replies = PostStream::try_from_index_sorted_set(
-            &key_parts,
+        let replies = sorted_sets::get_range(
+            &*self.cache,
+            SORTED_PREFIX,
+            &key_parts.join(":"),
             None,
             None,
             None,
             None,
             SortOrder::Descending,
-            None,
         )
         .await?;
 
@@ -406,9 +435,7 @@ impl UserStream {
     }
 
     /// Get list of users based on the specified reach type
-    pub async fn get_user_list_from_source(
-        input: UserStreamInput,
-    ) -> ModelResult<Option<Vec<String>>> {
+    pub async fn ids(&self, input: UserStreamInput) -> ModelResult<Option<Vec<String>>> {
         let UserStreamInput {
             user_id,
             skip,
@@ -422,7 +449,9 @@ impl UserStream {
             tags,
         } = input;
         let user_ids = match source {
-            UserStreamSource::Followers => FollowStore::process_wide()?
+            UserStreamSource::Followers => self
+                .user_store
+                .follow_store
                 .followers(
                     user_id
                         .ok_or(
@@ -435,7 +464,9 @@ impl UserStream {
                 )
                 .await?
                 .map(|u| u.0),
-            UserStreamSource::Following => FollowStore::process_wide()?
+            UserStreamSource::Following => self
+                .user_store
+                .follow_store
                 .following(
                     user_id
                         .ok_or(
@@ -448,7 +479,9 @@ impl UserStream {
                 )
                 .await?
                 .map(|u| u.0),
-            UserStreamSource::Friends => FollowStore::process_wide()?
+            UserStreamSource::Friends => self
+                .user_store
+                .follow_store
                 .friends(
                     user_id
                         .ok_or("User ID should be provided for user streams with source 'friends'")
@@ -459,24 +492,25 @@ impl UserStream {
                 )
                 .await?
                 .map(|u| u.0),
-            UserStreamSource::MostFollowed => Self::get_most_followed(skip, limit).await?,
-            UserStreamSource::Influencers => Influencers::get_influencers(
-                user_id.as_deref(),
-                Some(reach.unwrap_or(StreamReach::Wot(WotDepth::default()))),
-                skip.unwrap_or(0),
-                limit.unwrap_or(10).min(100),
-                timeframe.unwrap_or(Timeframe::AllTime),
-                preview.unwrap_or(false),
-            )
-            .await?
-            .map(|result| {
-                result
-                    .iter()
-                    .map(|(influencer_id, _)| influencer_id.clone())
-                    .collect()
-            }),
+            UserStreamSource::MostFollowed => self.most_followed_ids(skip, limit).await?,
+            UserStreamSource::Influencers => self
+                .influencers(
+                    user_id.as_deref(),
+                    Some(reach.unwrap_or(StreamReach::Wot(WotDepth::default()))),
+                    skip.unwrap_or(0),
+                    limit.unwrap_or(10).min(100),
+                    timeframe.unwrap_or(Timeframe::AllTime),
+                    preview.unwrap_or(false),
+                )
+                .await?
+                .map(|result| {
+                    result
+                        .iter()
+                        .map(|(influencer_id, _)| influencer_id.clone())
+                        .collect()
+                }),
             UserStreamSource::Recommended => {
-                UserStream::get_recommended_ids(
+                self.recommended_ids(
                     user_id
                         .ok_or(
                             "User ID should be provided for user streams with source 'recommended'",
@@ -487,16 +521,14 @@ impl UserStream {
                 )
                 .await?
             }
-            UserStreamSource::PostReplies => {
-                UserStream::get_post_replies_ids(post_id, author_id).await?
-            }
+            UserStreamSource::PostReplies => self.post_replies_ids(post_id, author_id).await?,
             UserStreamSource::StarterPack => {
                 let labels = tags
                     .ok_or("Tags should be provided for user streams with source 'starter_pack'")
                     .map_err(ModelError::from_generic)?;
                 // AllTime lands on 0, which keeps the liveness gate at "has ever posted".
                 let (since, _) = timeframe.unwrap_or(Timeframe::AllTime).to_timestamp_range();
-                UserStream::get_starter_pack_ids(
+                self.starter_pack_ids(
                     &labels,
                     user_id.as_deref(),
                     since,
@@ -532,16 +564,22 @@ fn interleave_unique(ranked: Vec<Vec<String>>) -> Vec<String> {
     }
 }
 
+/// Each user's recommendations are a set of ids under this prefix.
+fn recommended_prefix() -> String {
+    CACHE_USER_RECOMMENDED_KEY_PARTS.join(":")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        interleave_unique, UserStream, MOST_FOLLOWED_PAGE_SIZE, REBUILD_ON_MISS,
+        interleave_unique, UserStreamStore, MOST_FOLLOWED_PAGE_SIZE, REBUILD_ON_MISS,
         USER_MOSTFOLLOWED_KEY_PARTS,
     };
+    use crate::db::get_redis_conn;
+    use crate::db::kv::sorted_sets::{self, SORTED_PREFIX};
     use crate::db::kv::{RedisResult, SortOrder};
-    use crate::db::{exec_single_row, get_redis_conn, queries, RedisOps};
     use crate::models::error::ModelError;
-    use crate::models::user::{UserDetails, UserStore};
+    use crate::models::user::UserDetails;
     use crate::{types::DynError, StackConfig, StackManager};
     use deadpool_redis::redis;
     use pubky::Keypair;
@@ -591,35 +629,49 @@ mod tests {
     async fn write_most_followed_ranking_keeps_the_previous_ranking_when_the_read_fails(
     ) -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let streams = UserStreamStore::process_wide()?;
         let prefix = "MostFollowedTest:FailedRead";
         let previous = vec![("alice".to_string(), 10.0)];
-        UserStream::write_most_followed_ranking(Ok(previous.clone()), Some(prefix)).await?;
+        streams
+            .write_most_followed_ranking(Ok(previous.clone()), prefix)
+            .await?;
 
         let failed_read = Err(ModelError::from_generic("graph unavailable"));
-        let result = UserStream::write_most_followed_ranking(failed_read, Some(prefix)).await;
+        let result = streams
+            .write_most_followed_ranking(failed_read, prefix)
+            .await;
 
         assert!(result.is_err(), "a failed read must fail the refresh");
-        assert_eq!(read_most_followed(Some(prefix)).await?, Some(previous));
-        UserStream::write_most_followed_ranking(Ok(Vec::new()), Some(prefix)).await?;
+        assert_eq!(read_most_followed(&streams, prefix).await?, Some(previous));
+        streams
+            .write_most_followed_ranking(Ok(Vec::new()), prefix)
+            .await?;
         Ok(())
     }
 
     #[tokio_shared_rt::test(shared)]
     async fn write_most_followed_ranking_replaces_members_and_scores() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let streams = UserStreamStore::process_wide()?;
         let prefix = "MostFollowedTest:Replace";
         let previous = vec![("alice".to_string(), 10.0), ("bob".to_string(), 5.0)];
-        UserStream::write_most_followed_ranking(Ok(previous), Some(prefix)).await?;
+        streams
+            .write_most_followed_ranking(Ok(previous), prefix)
+            .await?;
 
         let ranking = vec![("bob".to_string(), 1.0), ("carol".to_string(), 2.0)];
-        UserStream::write_most_followed_ranking(Ok(ranking), Some(prefix)).await?;
+        streams
+            .write_most_followed_ranking(Ok(ranking), prefix)
+            .await?;
 
         // Not additive: alice leaves, and bob's unfollows lower his score.
         assert_eq!(
-            read_most_followed(Some(prefix)).await?,
+            read_most_followed(&streams, prefix).await?,
             Some(vec![("carol".to_string(), 2.0), ("bob".to_string(), 1.0)])
         );
-        UserStream::write_most_followed_ranking(Ok(Vec::new()), Some(prefix)).await?;
+        streams
+            .write_most_followed_ranking(Ok(Vec::new()), prefix)
+            .await?;
         Ok(())
     }
 
@@ -627,14 +679,19 @@ mod tests {
     async fn write_most_followed_ranking_deletes_the_key_on_an_empty_ranking(
     ) -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let streams = UserStreamStore::process_wide()?;
         let prefix = "MostFollowedTest:Empty";
         let previous = vec![("alice".to_string(), 10.0)];
-        UserStream::write_most_followed_ranking(Ok(previous), Some(prefix)).await?;
+        streams
+            .write_most_followed_ranking(Ok(previous), prefix)
+            .await?;
 
-        UserStream::write_most_followed_ranking(Ok(Vec::new()), Some(prefix)).await?;
+        streams
+            .write_most_followed_ranking(Ok(Vec::new()), prefix)
+            .await?;
 
         assert_eq!(
-            read_most_followed(Some(prefix)).await?,
+            read_most_followed(&streams, prefix).await?,
             None,
             "an empty ranking must not keep the previous members"
         );
@@ -649,8 +706,11 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn refresh_converges_a_stale_most_followed_ranking() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
-        let user_store = UserStore::process_wide()?;
-        let graph_ranking = UserStream::read_most_followed_ranking(MOST_FOLLOWED_PAGE_SIZE).await?;
+        let streams = UserStreamStore::process_wide()?;
+        let user_store = &streams.user_store;
+        let graph_ranking = streams
+            .read_most_followed_ranking(MOST_FOLLOWED_PAGE_SIZE)
+            .await?;
         let (lowered, _) = graph_ranking
             .iter()
             .max_by(|a, b| a.1.total_cmp(&b.1))
@@ -673,13 +733,9 @@ mod tests {
             .chain(unranked.iter().map(|(id, _)| *id))
             .map(|id| (1e9, id))
             .collect();
-        UserStream::put_index_sorted_set(&USER_MOSTFOLLOWED_KEY_PARTS, &stale, None, None).await?;
-        UserStream::remove_from_index_sorted_set(
-            None,
-            &USER_MOSTFOLLOWED_KEY_PARTS,
-            &[missing.as_str()],
-        )
-        .await?;
+        let key = USER_MOSTFOLLOWED_KEY_PARTS.join(":");
+        sorted_sets::put(&*streams.cache, SORTED_PREFIX, &key, &stale, None).await?;
+        sorted_sets::del(&*streams.cache, SORTED_PREFIX, &key, &[missing]).await?;
         user_store
             .put_details(&UserDetails::tombstone(&tombstone))
             .await?;
@@ -693,11 +749,11 @@ mod tests {
         user_store.put_details(&profile).await?;
 
         // Remove the nodes before asserting, so a failure cannot leave them in the graph.
-        let refreshed = UserStream::refresh_most_followed().await;
-        let live = read_most_followed(None).await;
-        exec_single_row(queries::del::delete_user(&tombstone)).await?;
-        exec_single_row(queries::del::delete_user(&stub)).await?;
-        exec_single_row(queries::del::delete_user(&unfollowed)).await?;
+        let refreshed = streams.refresh_most_followed().await;
+        let live = read_most_followed(&streams, SORTED_PREFIX).await;
+        user_store.del_from_graph(&tombstone).await?;
+        user_store.del_from_graph(&stub).await?;
+        user_store.del_from_graph(&unfollowed).await?;
         refreshed?;
         let live: HashMap<String, f64> = live?.unwrap_or_default().into_iter().collect();
 
@@ -735,10 +791,13 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn read_most_followed_ranking_walks_every_page() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let streams = UserStreamStore::process_wide()?;
         let page_size = 7;
 
-        let whole = UserStream::read_most_followed_ranking(MOST_FOLLOWED_PAGE_SIZE).await?;
-        let paged = UserStream::read_most_followed_ranking(page_size).await?;
+        let whole = streams
+            .read_most_followed_ranking(MOST_FOLLOWED_PAGE_SIZE)
+            .await?;
+        let paged = streams.read_most_followed_ranking(page_size).await?;
 
         assert!(
             whole.len() > 2 * page_size,
@@ -755,14 +814,16 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn requests_that_miss_together_share_one_rebuild() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let streams = UserStreamStore::process_wide()?;
         // Load the replace script first, so a NOSCRIPT retry cannot add a call below.
-        UserStream::refresh_most_followed().await?;
-        UserStream::replace_index_sorted_set(&USER_MOSTFOLLOWED_KEY_PARTS, &[], None, None).await?;
+        streams.refresh_most_followed().await?;
+        let key = USER_MOSTFOLLOWED_KEY_PARTS.join(":");
+        sorted_sets::replace(&*streams.cache, SORTED_PREFIX, &key, &[], None).await?;
         let requests = 8;
         let scripts_before = evalsha_calls().await?;
 
         let pages = futures::future::try_join_all(
-            (0..requests).map(|_| UserStream::get_most_followed(Some(0), Some(20))),
+            (0..requests).map(|_| streams.most_followed_ids(Some(0), Some(20))),
         )
         .await?;
 
@@ -786,10 +847,11 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn a_rebuild_holds_up_only_misses() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
-        UserStream::refresh_most_followed().await?;
+        let streams = UserStreamStore::process_wide()?;
+        streams.refresh_most_followed().await?;
         let _rebuild = REBUILD_ON_MISS.lock().await;
 
-        let read = UserStream::get_most_followed(Some(0), Some(5));
+        let read = streams.most_followed_ids(Some(0), Some(5));
         tokio::time::timeout(Duration::from_secs(5), read)
             .await
             .expect("a read that finds the ranking must not wait for a rebuild")?;
@@ -811,16 +873,20 @@ mod tests {
             .unwrap_or(0))
     }
 
-    /// The whole most-followed ranking under `prefix`, the live one for `None`.
-    async fn read_most_followed(prefix: Option<&str>) -> RedisResult<Option<Vec<(String, f64)>>> {
-        UserStream::try_from_index_sorted_set(
-            &USER_MOSTFOLLOWED_KEY_PARTS,
+    /// The whole most-followed ranking under `prefix`, the live one for `SORTED_PREFIX`.
+    async fn read_most_followed(
+        streams: &UserStreamStore,
+        prefix: &str,
+    ) -> RedisResult<Option<Vec<(String, f64)>>> {
+        sorted_sets::get_range(
+            &*streams.cache,
+            prefix,
+            &USER_MOSTFOLLOWED_KEY_PARTS.join(":"),
             None,
             None,
             Some(0),
             Some(10_000),
             SortOrder::Descending,
-            prefix,
         )
         .await
     }

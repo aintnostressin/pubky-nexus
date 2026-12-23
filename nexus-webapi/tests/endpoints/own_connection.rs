@@ -180,3 +180,43 @@ async fn users_by_ids_need_no_process_wide_connection() -> Result<()> {
     assert_eq!(body[0]["id"], TAGGED_USER);
     Ok(())
 }
+
+#[tokio::test]
+async fn user_streams_need_no_process_wide_connection() -> Result<()> {
+    let files_dir = TempDir::new()?;
+    let app = app(&files_dir).await?;
+    for query in [
+        format!("users?source=followers&user_id={OBSERVER}&viewer_id={OBSERVER}"),
+        format!("users?source=following&user_id={OBSERVER}"),
+        format!("users?source=friends&user_id={OBSERVER}"),
+        "users?source=most_followed".to_string(),
+        "users?source=influencers".to_string(),
+        "users?source=influencers&timeframe=this_month".to_string(),
+        format!("users?source=influencers&timeframe=this_month&user_id={OBSERVER}"),
+        format!("users?source=recommended&user_id={OBSERVER}"),
+        "users?source=starter_pack&tags=pubky".to_string(),
+        "users/ids?source=most_followed".to_string(),
+        "users/username?username=a".to_string(),
+    ] {
+        let request = Request::get(format!("/v0/stream/{query}")).body(Body::empty())?;
+
+        let (status, body) = json_response(app.clone(), request).await?;
+
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn user_streams_by_ids_need_no_process_wide_connection() -> Result<()> {
+    let files_dir = TempDir::new()?;
+    let request = Request::post("/v0/stream/users/by_ids")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "user_ids": [TAGGED_USER] }).to_string()))?;
+
+    let (status, body) = json_response(app(&files_dir).await?, request).await?;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body[0]["details"]["id"], TAGGED_USER);
+    Ok(())
+}

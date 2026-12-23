@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::models::user::{UserStore, UserStream};
+use nexus_common::models::user::{UserStore, UserStreamStore};
 use nexus_watcher::events::handlers;
 use nexus_watcher::events::inputs::UserInput;
 use pubky::Keypair;
@@ -234,6 +234,7 @@ async fn test_delete_user_with_relationships() -> Result<()> {
 #[tokio_shared_rt::test(shared)]
 async fn test_delete_recommended_user() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let streams = UserStreamStore::process_wide()?;
 
     let fn_create_user =
         async |test: &mut WatcherTest, keypair: &Keypair, name: &str| -> Result<String> {
@@ -274,7 +275,7 @@ async fn test_delete_recommended_user() -> Result<()> {
     }
 
     // Check if Carol is recommended to Alice
-    let alice_recommended_ids_res_1 = UserStream::get_recommended_ids(&alice_id, None).await;
+    let alice_recommended_ids_res_1 = streams.recommended_ids(&alice_id, None).await;
     let alice_recommended_ids_1 = alice_recommended_ids_res_1.unwrap().unwrap();
     assert_eq!(alice_recommended_ids_1.len(), 1);
     assert_eq!(alice_recommended_ids_1.first(), Some(&carol_id));
@@ -283,7 +284,7 @@ async fn test_delete_recommended_user() -> Result<()> {
     test.cleanup_user(&carol_kp).await?;
 
     // Check if Carol is not recommended anymore to Alice
-    let alice_recommended_ids_res_2 = UserStream::get_recommended_ids(&alice_id, None).await;
+    let alice_recommended_ids_res_2 = streams.recommended_ids(&alice_id, None).await;
     let alice_recommended_ids_2 = alice_recommended_ids_res_2.unwrap();
     assert_eq!(alice_recommended_ids_2, None);
 

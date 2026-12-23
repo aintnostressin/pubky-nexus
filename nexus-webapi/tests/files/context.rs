@@ -9,7 +9,7 @@ use axum::http::{Request, StatusCode};
 use nexus_common::models::file::FileStore;
 use nexus_common::models::follow::FollowStore;
 use nexus_common::models::tag::TagStore;
-use nexus_common::models::user::{UserIngestor, UserStore};
+use nexus_common::models::user::{UserIngestor, UserStore, UserStreamStore};
 use nexus_common::services::BootstrapService;
 use nexus_common::utils::test_utils::default_graph_tests;
 use nexus_common::RateLimitConfig;
@@ -38,6 +38,9 @@ impl WebApiContext for OnlyFiles {
         unimplemented!()
     }
     fn user_store(&self) -> &UserStore {
+        unimplemented!()
+    }
+    fn user_stream_store(&self) -> &UserStreamStore {
         unimplemented!()
     }
     fn bootstrap_service(&self) -> &BootstrapService {

@@ -14,7 +14,7 @@ use axum::extract::State;
 use axum::Json;
 use nexus_common::config::watcher::MODERATED_TAGS;
 use nexus_common::models::user::{
-    UserDetails, UserIdStream, UserStore, UserStream, UserStreamInput, UserStreamSource,
+    UserDetails, UserIdStream, UserStore, UserStreamInput, UserStreamSource, UserStreamStore,
     GLOBAL_INFLUENCERS_CACHE_SIZE, STARTER_PACK_MAX_SKIP,
 };
 use nexus_common::types::{StreamReach, Timeframe};
@@ -44,6 +44,7 @@ pub struct UserStreamQuery<V: ApiVersion> {
 /// The one body behind `stream_users_handler_v0` and `stream_users_handler_v1`: the page in
 /// the version's shape, the interest labels folded as the version folds them.
 pub async fn stream_users<V: ApiVersion>(
+    State(user_stream_store): State<UserStreamStore>,
     Query(query): Query<UserStreamQuery<V>>,
 ) -> Result<Json<V::UserStream>> {
     debug!(
@@ -53,14 +54,15 @@ pub async fn stream_users<V: ApiVersion>(
 
     let (input, viewer_id, depth) = build_user_stream_input(query)?;
 
-    let stream = UserStream::get_by_id(input, viewer_id, depth)
+    let stream = user_stream_store
+        .stream(input, viewer_id, depth)
         .await?
         .unwrap_or_default();
     Ok(Json(V::UserStream::from(stream)))
 }
 
 versioned_handlers! {
-    stream_users_handler_v0 / stream_users_handler_v1 => stream_users(query: Query<shapes::UserStreamQuery>) -> shapes::UserStream;
+    stream_users_handler_v0 / stream_users_handler_v1 => stream_users(user_stream_store: State<UserStreamStore>, query: Query<shapes::UserStreamQuery>) -> shapes::UserStream;
     #[utoipa::path(
         get,
         path = STREAM_USERS_ROUTE,
@@ -102,6 +104,7 @@ Ensure that you provide the necessary parameters based on the selected `source`.
 /// The one body behind `stream_user_ids_handler_v0` and `stream_user_ids_handler_v1`: the ids
 /// of the page, the interest labels folded as the version folds them.
 pub async fn stream_user_ids<V: ApiVersion>(
+    State(user_stream_store): State<UserStreamStore>,
     Query(query): Query<UserStreamQuery<V>>,
 ) -> Result<Json<UserIdStream>> {
     debug!(
@@ -111,14 +114,14 @@ pub async fn stream_user_ids<V: ApiVersion>(
 
     let (input, _, _) = build_user_stream_input(query)?;
 
-    match UserStream::get_user_list_from_source(input).await? {
+    match user_stream_store.ids(input).await? {
         Some(user_ids) => Ok(Json(UserIdStream::new(user_ids))),
         None => Ok(Json(UserIdStream::default())),
     }
 }
 
 versioned_handlers! {
-    stream_user_ids_handler_v0 / stream_user_ids_handler_v1 => stream_user_ids(query: Query<shapes::UserStreamQuery>) -> UserIdStream;
+    stream_user_ids_handler_v0 / stream_user_ids_handler_v1 => stream_user_ids(user_stream_store: State<UserStreamStore>, query: Query<shapes::UserStreamQuery>) -> UserIdStream;
     #[utoipa::path(
         get,
         path = STREAM_USER_IDS_ROUTE,
@@ -168,6 +171,7 @@ pub struct UserStreamSearchQuery {
 /// The one body behind `stream_username_search_handler_v0` and
 /// `stream_username_search_handler_v1`: the page in the version's shape.
 pub async fn stream_username_search<V: ApiVersion>(
+    State(user_stream_store): State<UserStreamStore>,
     Query(query): Query<UserStreamSearchQuery>,
 ) -> Result<Json<V::UserStream>> {
     let skip = query.pagination.skip_value();
@@ -178,19 +182,20 @@ pub async fn stream_username_search<V: ApiVersion>(
         query.username
     );
 
-    let stream = UserStream::get_from_username_search(
-        &query.username,
-        query.viewer_id.as_deref(),
-        Some(skip),
-        Some(limit),
-    )
-    .await?
-    .unwrap_or_default();
+    let stream = user_stream_store
+        .by_username(
+            &query.username,
+            query.viewer_id.as_deref(),
+            Some(skip),
+            Some(limit),
+        )
+        .await?
+        .unwrap_or_default();
     Ok(Json(V::UserStream::from(stream)))
 }
 
 versioned_handlers! {
-    stream_username_search_handler_v0 / stream_username_search_handler_v1 => stream_username_search(query: Query<UserStreamSearchQuery>) -> shapes::UserStream;
+    stream_username_search_handler_v0 / stream_username_search_handler_v1 => stream_username_search(user_stream_store: State<UserStreamStore>, query: Query<UserStreamSearchQuery>) -> shapes::UserStream;
     #[utoipa::path(
         get,
         path = STREAM_USERS_USERNAME_SEARCH_ROUTE,
@@ -226,6 +231,7 @@ pub struct UserStreamByIdsRequest {
 /// The one body behind `stream_users_by_ids_handler_v0` and `stream_users_by_ids_handler_v1`:
 /// the listed users in the version's shape.
 pub async fn stream_users_by_ids<V: ApiVersion>(
+    State(user_stream_store): State<UserStreamStore>,
     RequestJson(request): RequestJson<UserStreamByIdsRequest>,
 ) -> Result<Json<V::UserStream>> {
     debug!(
@@ -235,15 +241,15 @@ pub async fn stream_users_by_ids<V: ApiVersion>(
 
     let user_ids = request.user_ids.to_string_vec();
 
-    let stream =
-        UserStream::from_listed_user_ids(&user_ids, request.viewer_id.as_deref(), request.depth)
-            .await?
-            .unwrap_or_default();
+    let stream = user_stream_store
+        .by_ids(&user_ids, request.viewer_id.as_deref(), request.depth)
+        .await?
+        .unwrap_or_default();
     Ok(Json(V::UserStream::from(stream)))
 }
 
 versioned_handlers! {
-    stream_users_by_ids_handler_v0 / stream_users_by_ids_handler_v1 => stream_users_by_ids(request: RequestJson<UserStreamByIdsRequest>) -> shapes::UserStream;
+    stream_users_by_ids_handler_v0 / stream_users_by_ids_handler_v1 => stream_users_by_ids(user_stream_store: State<UserStreamStore>, request: RequestJson<UserStreamByIdsRequest>) -> shapes::UserStream;
     #[utoipa::path(
         post,
         path = STREAM_USERS_BY_IDS_ROUTE,

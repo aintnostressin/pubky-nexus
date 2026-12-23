@@ -7,7 +7,7 @@ use nexus_common::db::{Cache, Graph};
 use nexus_common::models::file::FileStore;
 use nexus_common::models::follow::FollowStore;
 use nexus_common::models::tag::TagStore;
-use nexus_common::models::user::{UserIngestor, UserStore};
+use nexus_common::models::user::{UserIngestor, UserStore, UserStreamStore};
 use nexus_common::services::BootstrapService;
 
 use crate::media::{FailFastGate, MediaPermits, MediaSubprocess, QueuedGate, VariantController};
@@ -25,6 +25,8 @@ pub trait WebApiContext: Send + Sync {
     fn tag_store(&self) -> &TagStore;
 
     fn user_store(&self) -> &UserStore;
+
+    fn user_stream_store(&self) -> &UserStreamStore;
 
     fn bootstrap_service(&self) -> &BootstrapService;
 
@@ -50,6 +52,7 @@ struct ApiDependencies {
     follow_store: FollowStore,
     tag_store: TagStore,
     user_store: UserStore,
+    user_stream_store: UserStreamStore,
     bootstrap_service: BootstrapService,
     files_path: PathBuf,
     ingestor: Arc<UserIngestor>,
@@ -72,6 +75,10 @@ impl WebApiContext for ApiDependencies {
 
     fn user_store(&self) -> &UserStore {
         &self.user_store
+    }
+
+    fn user_stream_store(&self) -> &UserStreamStore {
+        &self.user_stream_store
     }
 
     fn bootstrap_service(&self) -> &BootstrapService {
@@ -114,16 +121,19 @@ impl AppState {
         let file_store = FileStore::new(graph.clone());
         let tag_store = TagStore::new(graph.clone(), cache.clone());
         let user_store = UserStore::new(graph.clone(), cache.clone());
+        let user_stream_store = UserStreamStore::new(graph.clone(), cache.clone());
         Self::from_context(Arc::new(ApiDependencies {
             bootstrap_service: BootstrapService::new(
                 file_store.clone(),
                 tag_store.clone(),
                 user_store.clone(),
+                user_stream_store.clone(),
             ),
             file_store,
             follow_store: FollowStore::new(graph, cache),
             tag_store,
             user_store,
+            user_stream_store,
             files_path,
             ingestor,
             queued_variant_controller: VariantController::new(
@@ -173,6 +183,12 @@ impl FromRef<AppState> for TagStore {
 impl FromRef<AppState> for UserStore {
     fn from_ref(state: &AppState) -> Self {
         state.user_store().clone()
+    }
+}
+
+impl FromRef<AppState> for UserStreamStore {
+    fn from_ref(state: &AppState) -> Self {
+        state.user_stream_store().clone()
     }
 }
 

@@ -7,7 +7,7 @@ use crate::models::file::{FileDetails, FileStore};
 use crate::models::notification::Notification;
 use crate::models::post::{PostStream, StreamSource};
 use crate::models::tag::{TagStore, TaggedType};
-use crate::models::user::{Influencers, UserStore, UserStream};
+use crate::models::user::{UserStore, UserStreamStore};
 use crate::types::routes::HotTagsInputDTO;
 use crate::types::{Pagination, StreamSorting, Timeframe};
 use futures::stream::{self, StreamExt};
@@ -24,14 +24,21 @@ pub struct BootstrapService {
     file_store: FileStore,
     tag_store: TagStore,
     user_store: UserStore,
+    user_stream_store: UserStreamStore,
 }
 
 impl BootstrapService {
-    pub fn new(file_store: FileStore, tag_store: TagStore, user_store: UserStore) -> Self {
+    pub fn new(
+        file_store: FileStore,
+        tag_store: TagStore,
+        user_store: UserStore,
+        user_stream_store: UserStreamStore,
+    ) -> Self {
         Self {
             file_store,
             tag_store,
             user_store,
+            user_stream_store,
         }
     }
 
@@ -77,11 +84,12 @@ impl BootstrapService {
         );
 
         // Populate the user list
-        Self::add_influencers(&mut bootstrap, &mut user_ids).await?;
+        self.add_influencers(&mut bootstrap, &mut user_ids).await?;
 
         // User is not indexed, so cannot recommend users until it is indexed
         if maybe_viewer_id.is_some() {
-            Self::add_recommended_users(&mut bootstrap, &mut user_ids, user_id).await?;
+            self.add_recommended_users(&mut bootstrap, &mut user_ids, user_id)
+                .await?;
         }
 
         self.add_global_hot_tags(&mut bootstrap, &mut user_ids)
@@ -105,7 +113,8 @@ impl BootstrapService {
         }
 
         // Merge all the users related with posts, post replies, influencers, recommended, hot tags
-        Self::get_and_merge_users(&mut bootstrap, &user_ids, maybe_viewer_id).await?;
+        self.get_and_merge_users(&mut bootstrap, &user_ids, maybe_viewer_id)
+            .await?;
 
         // Add user's notifications
         Self::add_notifications(&mut bootstrap, maybe_viewer_id).await?;
@@ -121,6 +130,7 @@ impl BootstrapService {
     /// - `viewer_id: Option<&str>`
     ///   Optional context user ID for personalized view generation
     async fn get_and_merge_users(
+        &self,
         bootstrap: &mut Bootstrap,
         user_ids: &HashSet<String>,
         maybe_viewer_id: Option<&str>,
@@ -131,8 +141,10 @@ impl BootstrapService {
         let user_ids_vec: Vec<String> = user_ids.iter().cloned().collect();
         // TODO: If the user list is too big, we could do in batches
         // for batch in user_ids.chunks(BATCH_SIZE) { ...
-        if let Some(user_stream) =
-            UserStream::from_listed_user_ids(&user_ids_vec, maybe_viewer_id, None).await?
+        if let Some(user_stream) = self
+            .user_stream_store
+            .by_ids(&user_ids_vec, maybe_viewer_id, None)
+            .await?
         {
             bootstrap.users.extend(user_stream);
         }
@@ -225,11 +237,14 @@ impl BootstrapService {
     /// # Parameters
     /// - `user_ids: &mut HashSet<String>` A mutable reference to a set of user IDs
     async fn add_influencers(
+        &self,
         bootstrap: &mut Bootstrap,
         user_ids: &mut HashSet<String>,
     ) -> ModelResult<()> {
-        if let Some(influencers) =
-            Influencers::get_influencers(None, None, 0, 0, Timeframe::Today, true).await?
+        if let Some(influencers) = self
+            .user_stream_store
+            .influencers(None, None, 0, 0, Timeframe::Today, true)
+            .await?
         {
             influencers.0.into_iter().for_each(|(id, _)| {
                 bootstrap.ids.influencers.push(id.clone());
@@ -263,11 +278,16 @@ impl BootstrapService {
     /// - `user_ids: &mut HashSet<String>` A mutable reference to a set of user IDs
     /// - `user_id: &str` The ID of the user for whom recommended are being generated
     async fn add_recommended_users(
+        &self,
         bootstrap: &mut Bootstrap,
         user_ids: &mut HashSet<String>,
         user_id: &str,
     ) -> ModelResult<()> {
-        if let Some(recommended_users) = UserStream::get_recommended_ids(user_id, None).await? {
+        if let Some(recommended_users) = self
+            .user_stream_store
+            .recommended_ids(user_id, None)
+            .await?
+        {
             recommended_users.into_iter().for_each(|id| {
                 bootstrap.ids.recommended.push(id.clone());
                 user_ids.insert(id);

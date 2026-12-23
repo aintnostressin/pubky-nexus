@@ -29,7 +29,8 @@ pub use search::{
 pub use social_graph::{SocialGraphStatus, USER_SOCIAL_GRAPH_KEY_PARTS};
 pub use store::UserStore;
 pub use stream::{
-    UserIdStream, UserStream, UserStreamInput, UserStreamSource, CACHE_USER_RECOMMENDED_KEY_PARTS,
-    STARTER_PACK_MAX_SKIP, USER_INFLUENCERS_KEY_PARTS, USER_MOSTFOLLOWED_KEY_PARTS,
+    UserIdStream, UserStream, UserStreamInput, UserStreamSource, UserStreamStore,
+    CACHE_USER_RECOMMENDED_KEY_PARTS, STARTER_PACK_MAX_SKIP, USER_INFLUENCERS_KEY_PARTS,
+    USER_MOSTFOLLOWED_KEY_PARTS,
 };
 pub use view::UserView;

@@ -5,7 +5,7 @@ use crate::models::post::search::PostsByTagSearch;
 use crate::models::post::Bookmark;
 use crate::models::post::{PostCounts, PostDetails, PostRelationships};
 use crate::models::tag::{TagStore, Tagged};
-use crate::models::user::{Influencers, SocialGraphStatus, UserStore, UserStream};
+use crate::models::user::{SocialGraphStatus, UserStore, UserStreamStore};
 use crate::types::DynError;
 use tokio::task::JoinSet;
 use tracing::{info, Instrument};
@@ -15,6 +15,7 @@ pub const REINDEX_BATCH_SIZE: usize = 500;
 #[tracing::instrument(name = "reindex.sync", skip_all)]
 pub async fn sync() {
     let users = UserStore::process_wide().expect("The connections are set up");
+    let streams = UserStreamStore::process_wide().expect("The connections are set up");
     let tags = TagStore::process_wide().expect("The connections are set up");
     users
         .reindex_search()
@@ -31,11 +32,13 @@ pub async fn sync() {
         .await
         .expect("Failed to store the global hot tags");
 
-    Influencers::reindex()
+    streams
+        .reindex_influencers()
         .await
         .expect("Failed to reindex influencers");
 
-    UserStream::refresh_most_followed()
+    streams
+        .refresh_most_followed()
         .await
         .expect("Failed to store the most followed users");
 

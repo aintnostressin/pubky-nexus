@@ -1,4 +1,5 @@
 use crate::db::graph::keyset_scan;
+use crate::db::kv::sorted_sets::{self, SORTED_PREFIX};
 use crate::db::kv::SortOrder;
 use crate::models::error::{ModelError, ModelResult};
 use crate::types::{CacheTimeframe, StreamReach, Timeframe};
@@ -10,8 +11,8 @@ use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, warn};
 use utoipa::ToSchema;
 
-use super::{UserDetails, UserStore, USER_INFLUENCERS_KEY_PARTS};
-use crate::db::{fetch_all_rows_from_graph, fetch_key_from_graph, queries, RedisOps};
+use super::{UserDetails, UserStreamStore, USER_INFLUENCERS_KEY_PARTS};
+use crate::db::queries;
 
 const GLOBAL_INFLUENCERS_PREFIX: &str = "Cache:Influencers";
 /// Users per graph read when the AllTime ranking is rebuilt.
@@ -59,8 +60,6 @@ fn rebuild_lock(timeframe: &Timeframe) -> &'static AsyncMutex<()> {
 #[derive(Serialize, Deserialize, Debug, ToSchema, Default, Clone)]
 pub struct Influencers(pub Vec<(String, f64)>); // (user_id, score)
 
-impl RedisOps for Influencers {}
-
 // Create a Influencers instance directly from an iterator of Influencer items
 // Need it in collect()
 impl FromIterator<(String, f64)> for Influencers {
@@ -78,7 +77,7 @@ impl Deref for Influencers {
     }
 }
 
-impl Influencers {
+impl UserStreamStore {
     /// Retrieves a list of influencers based on the provided context.
     ///
     /// If a `user_id` is provided, the function returns influencers relevant to the user
@@ -95,7 +94,8 @@ impl Influencers {
     /// * `timeframe` - Time range to filter influencer activity
     /// * `preview` - If true, uses pseudo-random pagination to return a small randomized subset
     ///
-    pub async fn get_influencers(
+    pub async fn influencers(
+        &self,
         user_id: Option<&str>,
         reach: Option<StreamReach>,
         skip: usize,
@@ -114,21 +114,22 @@ impl Influencers {
             (skip, limit)
         };
         if let Some(user) = user_id.filter(|_| timeframe != Timeframe::AllTime) {
-            return Influencers::get_influencers_by_reach(
-                user,
-                reach.unwrap_or(StreamReach::Friends),
-                skip,
-                limit,
-                &timeframe,
-            )
-            .await;
+            return self
+                .influencers_by_reach(
+                    user,
+                    reach.unwrap_or(StreamReach::Friends),
+                    skip,
+                    limit,
+                    &timeframe,
+                )
+                .await;
         }
-        Influencers::get_global_influencers(skip, limit, &timeframe).await
+        self.global_influencers(skip, limit, &timeframe).await
     }
 
     /// It first attempts to fetch a subset of global influencers from cache
     /// based on the provided `skip` and `limit`. Only a missing cache key counts as a
-    /// miss: then it rebuilds the ranking from the graph with [`Self::refresh`] and
+    /// miss: then it rebuilds the ranking from the graph with [`Self::refresh_influencers`] and
     /// retrieves the requested subset again from cache. One rebuild per ranking runs at
     /// a time: a request that waited for another's checks the key again first.
     /// An existing key whose window is empty (skip past the end, or every user in
@@ -141,32 +142,37 @@ impl Influencers {
     /// * `limit` - Maximum number of influencers to return
     /// * `timeframe` - The time range to filter influencer activity
     ///
-    async fn get_global_influencers(
+    async fn global_influencers(
+        &self,
         skip: usize,
         limit: usize,
         timeframe: &Timeframe,
     ) -> ModelResult<Option<Influencers>> {
-        let cached_influencers = Influencers::get_from_global_cache(skip, limit, timeframe).await?;
+        let cached_influencers = self
+            .cached_global_influencers(skip, limit, timeframe)
+            .await?;
         if cached_influencers.is_some() {
             return Ok(cached_influencers);
         }
 
         let _rebuild = rebuild_lock(timeframe).lock().await;
-        let cached_influencers = Influencers::get_from_global_cache(skip, limit, timeframe).await?;
+        let cached_influencers = self
+            .cached_global_influencers(skip, limit, timeframe)
+            .await?;
         if cached_influencers.is_some() {
             return Ok(cached_influencers);
         }
-        Influencers::refresh(timeframe).await?;
-        Influencers::get_from_global_cache(skip, limit, timeframe).await
+        self.refresh_influencers(timeframe).await?;
+        self.cached_global_influencers(skip, limit, timeframe).await
     }
 
     /// Rebuilds the global ranking of `timeframe` from the graph: the top-100 cache of a
     /// ranged timeframe, or the whole AllTime ranking. The influencer jobs run it on their
     /// schedule, and a missing key falls back to it.
-    pub async fn refresh(timeframe: &Timeframe) -> ModelResult<()> {
+    pub async fn refresh_influencers(&self, timeframe: &Timeframe) -> ModelResult<()> {
         match CacheTimeframe::from_timeframe(timeframe) {
-            Some(cache_timeframe) => Influencers::fetch_and_cache(cache_timeframe).await,
-            None => Influencers::refresh_all_time().await,
+            Some(cache_timeframe) => self.fetch_and_cache(cache_timeframe).await,
+            None => self.refresh_all_time_influencers().await,
         }
     }
 
@@ -174,30 +180,31 @@ impl Influencers {
     ///
     /// A transient empty or `None` graph result must not evict a good ranking, so the
     /// previous cache is preferred. The caller can retry on the next scheduled tick.
-    async fn fetch_and_cache(timeframe: CacheTimeframe) -> ModelResult<()> {
+    async fn fetch_and_cache(&self, timeframe: CacheTimeframe) -> ModelResult<()> {
         let query =
             queries::get::get_global_influencers(0, GLOBAL_INFLUENCERS_CACHE_SIZE, timeframe);
-        let result = fetch_key_from_graph::<Influencers>(query, "influencers").await?;
-        Influencers::write_or_preserve_cache(result, timeframe, GLOBAL_INFLUENCERS_PREFIX).await
+        let result = self.graph.fetch_key(query, "influencers").await?;
+        self.write_or_preserve_cache(result, timeframe, GLOBAL_INFLUENCERS_PREFIX)
+            .await
     }
 
     /// Rebuilds the live `Sorted:Users:Influencers` set from the graph, so its members and
     /// scores converge on the graph's. Nothing else writes it and it has no TTL, so a
     /// stale ranking only changes here.
-    async fn refresh_all_time() -> ModelResult<()> {
-        let ranking = Influencers::read_all_time_ranking(ALL_TIME_PAGE_SIZE).await;
-        Influencers::write_all_time_ranking(ranking, None).await
+    async fn refresh_all_time_influencers(&self) -> ModelResult<()> {
+        let ranking = self.read_all_time_ranking(ALL_TIME_PAGE_SIZE).await;
+        self.write_all_time_ranking(ranking, SORTED_PREFIX).await
     }
 
     /// Scores every ranked user, `page_size` users per graph read.
-    async fn read_all_time_ranking(page_size: usize) -> ModelResult<Vec<(String, f64)>> {
+    async fn read_all_time_ranking(&self, page_size: usize) -> ModelResult<Vec<(String, f64)>> {
         let ranking = Mutex::new(Vec::new());
         keyset_scan(page_size, "influencers_all_time", |after_id| {
             let ranking = &ranking;
             async move {
                 let query = queries::get::get_all_time_influencers(&after_id, page_size);
                 let mut page: Vec<(String, f64)> = Vec::with_capacity(page_size);
-                for row in fetch_all_rows_from_graph(query).await? {
+                for row in self.graph.fetch_all_rows(query).await? {
                     page.push((row.get("id")?, row.get("score")?));
                 }
                 let last_id = page.last().map(|(id, _)| id.clone());
@@ -218,8 +225,9 @@ impl Influencers {
     /// deletes the key: with no TTL, keeping the old ranking would keep its members
     /// forever. Tests drive it directly with injected results, under their own `prefix`.
     async fn write_all_time_ranking(
+        &self,
         ranking: ModelResult<Vec<(String, f64)>>,
-        prefix: Option<&str>,
+        prefix: &str,
     ) -> ModelResult<()> {
         let ranking = ranking?;
         debug!(
@@ -230,8 +238,8 @@ impl Influencers {
             .iter()
             .map(|(id, score)| (*score, id.as_str()))
             .collect();
-        Influencers::replace_index_sorted_set(&USER_INFLUENCERS_KEY_PARTS, &elements, prefix, None)
-            .await?;
+        let key = USER_INFLUENCERS_KEY_PARTS.join(":");
+        sorted_sets::replace(&*self.cache, prefix, &key, &elements, None).await?;
         Ok(())
     }
 
@@ -240,6 +248,7 @@ impl Influencers {
     /// `fetch_and_cache` seam; tests drive it directly with injected results, under
     /// their own `prefix` so they never touch the keys the API serves from.
     async fn write_or_preserve_cache(
+        &self,
         result: Option<Influencers>,
         timeframe: CacheTimeframe,
         prefix: &str,
@@ -251,7 +260,8 @@ impl Influencers {
                     count = influencers.len(),
                     "Writing influencer cache"
                 );
-                Influencers::put_to_global_cache(influencers, timeframe, prefix).await?;
+                self.put_to_global_cache(influencers, timeframe, prefix)
+                    .await?;
             }
             Some(empty) => {
                 warn!(
@@ -278,60 +288,36 @@ impl Influencers {
     /// * `skip` - Number of entries to skip in the sorted set
     /// * `limit` - Maximum number of influencers to return
     /// * `timeframe` - The time window to filter influencer rankings, used to generate the cache key
-    async fn get_from_global_cache(
+    async fn cached_global_influencers(
+        &self,
         skip: usize,
         limit: usize,
         timeframe: &Timeframe,
     ) -> ModelResult<Option<Influencers>> {
-        let ranking = match timeframe {
-            // AllTime reads the full ranking in Sorted:Users:Influencers. It has no TTL: the
-            // all-time job rebuilds it, so a request only pays for a rebuild when the key is lost.
-            Timeframe::AllTime => {
-                Influencers::try_from_index_sorted_set(
-                    super::USER_INFLUENCERS_KEY_PARTS.as_slice(),
-                    None,
-                    None,
-                    Some(skip),
-                    Some(limit),
-                    SortOrder::Descending,
-                    None,
-                )
-                .await?
-            }
-
-            // For all other timeframes, we fallback to the cache with TTL (Cache::Influencers::Timeframe)
-            _ => {
-                let cache_timeframe = CacheTimeframe::from_timeframe(timeframe)
-                    .expect("every non-AllTime timeframe is cache-backed");
-                let key_parts = Influencers::get_cache_key_parts(cache_timeframe);
-                let key_parts_vector: Vec<&str> = key_parts.iter().map(|s| s.as_str()).collect();
-
-                Influencers::try_from_index_sorted_set(
-                    key_parts_vector.as_slice(),
-                    None,
-                    None,
-                    Some(skip),
-                    Some(limit),
-                    SortOrder::Descending,
-                    Some(GLOBAL_INFLUENCERS_PREFIX),
-                )
-                .await?
-            }
-        };
+        let (prefix, key) = global_ranking(timeframe);
+        let ranking = sorted_sets::get_range(
+            &*self.cache,
+            prefix,
+            &key,
+            None,
+            None,
+            Some(skip),
+            Some(limit),
+            SortOrder::Descending,
+        )
+        .await?;
 
         // `None` means the key is absent. An empty window on an existing key stays
         // `Some`, so the caller does not mistake it for a miss and refetch.
         match ranking {
-            Some(r) => Ok(Some(
-                Influencers::filter_deleted(Influencers(r), Some(timeframe)).await?,
-            )),
+            Some(r) => Ok(Some(self.evict_deleted(Influencers(r), timeframe).await?)),
             None => Ok(None),
         }
     }
 
     /// Stores a list of global influencers as a sorted set for the given timeframe.
     ///
-    /// The target key must match the one `get_from_global_cache` reads for that timeframe:
+    /// The target key must match the one [`Self::cached_global_influencers`] reads for that timeframe:
     /// `AllTime` reads the live `Sorted:Users:Influencers` set, every other timeframe reads
     /// `Cache:Influencers:{timeframe}`.
     ///
@@ -340,26 +326,17 @@ impl Influencers {
     /// * `timeframe` - The timeframe used to generate the cache key and expiry
     /// * `prefix` - Key prefix; production passes `GLOBAL_INFLUENCERS_PREFIX`
     async fn put_to_global_cache(
+        &self,
         result: Influencers,
         timeframe: CacheTimeframe,
         prefix: &str,
     ) -> ModelResult<()> {
-        let key_parts = Influencers::get_cache_key_parts(timeframe);
-        let key_parts_vector: Vec<&str> =
-            key_parts.iter().map(|s| s.as_str()).collect::<Vec<&str>>();
-
-        // store the ranking as sorted set in cache
-        Influencers::replace_index_sorted_set(
-            key_parts_vector.as_slice(),
-            result
-                .iter()
-                .map(|influencer| (influencer.1, influencer.0.as_str()))
-                .collect::<Vec<(f64, &str)>>()
-                .as_slice(),
-            Some(prefix),
-            Some(timeframe.to_cache_period()),
-        )
-        .await?;
+        let ranking: Vec<(f64, &str)> = result
+            .iter()
+            .map(|(user_id, score)| (*score, user_id.as_str()))
+            .collect();
+        let ttl = Some(timeframe.to_cache_period());
+        sorted_sets::replace(&*self.cache, prefix, &timeframe.to_string(), &ranking, ttl).await?;
         Ok(())
     }
 
@@ -371,7 +348,8 @@ impl Influencers {
     /// * `skip` - Number of results to skip (for pagination)
     /// * `limit` - Maximum number of influencers to return
     /// * `timeframe` - Time window to filter influencer activity
-    async fn get_influencers_by_reach(
+    async fn influencers_by_reach(
+        &self,
         user_id: &str,
         reach: StreamReach,
         skip: usize,
@@ -379,69 +357,41 @@ impl Influencers {
         timeframe: &Timeframe,
     ) -> ModelResult<Option<Influencers>> {
         let query = queries::get::get_influencers_by_reach(user_id, reach, skip, limit, timeframe);
-        fetch_key_from_graph::<Influencers>(query, "influencers")
-            .await
-            .map_err(Into::into)
+        Ok(self.graph.fetch_key(query, "influencers").await?)
     }
 
-    /// Filters out deleted users from an `Influencers` list.
-    /// Optionally cleans deleted entries from the global cache for the given timeframe.
-    async fn filter_deleted(
+    /// Leaves the deleted users out of `influencers`, and takes them out of the global ranking
+    /// of `timeframe` they were read from.
+    async fn evict_deleted(
+        &self,
         influencers: Influencers,
-        timeframe: Option<&Timeframe>,
+        timeframe: &Timeframe,
     ) -> ModelResult<Influencers> {
-        let users = UserStore::process_wide()?;
-        let ids: Vec<String> = influencers.iter().map(|(id, _)| id.clone()).collect();
-        let details_list = users.details_by_ids(&ids).await?;
+        let ids: Vec<&str> = influencers.iter().map(|(id, _)| id.as_str()).collect();
+        let details_list = self.user_store.details_by_ids(&ids).await?;
         let (kept, deleted) = UserDetails::split_live(influencers.0, details_list);
 
-        if let Some(tf) = timeframe {
-            let deleted_ids: Vec<String> = deleted.into_iter().map(|(id, _)| id).collect();
-            Influencers::remove_deleted_from_global_cache(&deleted_ids, tf).await;
-        }
+        let deleted_ids: Vec<&str> = deleted.iter().map(|(id, _)| id.as_str()).collect();
+        let (prefix, key) = global_ranking(timeframe);
+        let _ = sorted_sets::del(&*self.cache, prefix, &key, &deleted_ids).await;
 
         Ok(Influencers(kept))
     }
 
-    /// Removes deleted user IDs from the global influencer sorted sets in Redis.
-    async fn remove_deleted_from_global_cache(deleted_ids: &[String], timeframe: &Timeframe) {
-        if deleted_ids.is_empty() {
-            return;
-        }
-        let refs: Vec<&str> = deleted_ids.iter().map(|s| s.as_str()).collect();
-
-        match timeframe {
-            Timeframe::AllTime => {
-                let _ = Influencers::remove_from_index_sorted_set(
-                    None,
-                    USER_INFLUENCERS_KEY_PARTS.as_slice(),
-                    &refs,
-                )
-                .await;
-            }
-            _ => {
-                let cache_timeframe = CacheTimeframe::from_timeframe(timeframe)
-                    .expect("every non-AllTime timeframe is cache-backed");
-                let key_parts = Influencers::get_cache_key_parts(cache_timeframe);
-                let key_parts_refs: Vec<&str> = key_parts.iter().map(|s| s.as_str()).collect();
-                let _ = Influencers::remove_from_index_sorted_set(
-                    Some(GLOBAL_INFLUENCERS_PREFIX),
-                    &key_parts_refs,
-                    &refs,
-                )
-                .await;
-            }
-        }
-    }
-
-    fn get_cache_key_parts(timeframe: CacheTimeframe) -> Vec<String> {
-        vec![timeframe.to_string()]
-    }
-
     /// Rebuilds the AllTime ranking and the `ThisMonth` cache from the graph.
-    pub async fn reindex() -> ModelResult<()> {
-        Influencers::refresh_all_time().await?;
-        Influencers::fetch_and_cache(CacheTimeframe::ThisMonth).await
+    pub async fn reindex_influencers(&self) -> ModelResult<()> {
+        self.refresh_all_time_influencers().await?;
+        self.fetch_and_cache(CacheTimeframe::ThisMonth).await
+    }
+}
+
+/// The prefix and the key of the sorted set that holds the global ranking of `timeframe`.
+fn global_ranking(timeframe: &Timeframe) -> (&'static str, String) {
+    match CacheTimeframe::from_timeframe(timeframe) {
+        Some(cache_timeframe) => (GLOBAL_INFLUENCERS_PREFIX, cache_timeframe.to_string()),
+        // The AllTime ranking has no TTL: the all-time job rebuilds it, so a request only
+        // pays for a rebuild when the key is lost.
+        None => (SORTED_PREFIX, USER_INFLUENCERS_KEY_PARTS.join(":")),
     }
 }
 
@@ -449,7 +399,7 @@ impl Influencers {
 mod tests {
     use super::*;
     use crate::db::kv::RedisResult;
-    use crate::db::{exec_single_row, get_redis_conn};
+    use crate::db::{fetch_key_from_graph, get_redis_conn};
     use crate::{types::DynError, StackConfig, StackManager};
     use deadpool_redis::redis;
     use pubky::Keypair;
@@ -486,15 +436,19 @@ mod tests {
     async fn write_or_preserve_cache_keeps_existing_ranking_on_empty_graph_result(
     ) -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let streams = UserStreamStore::process_wide()?;
         let timeframe = CacheTimeframe::Today;
 
         let original = Influencers(vec![("alice".to_string(), 10.0), ("bob".to_string(), 5.0)]);
-        Influencers::put_to_global_cache(original, timeframe, TEST_PREFIX).await?;
-
-        Influencers::write_or_preserve_cache(Some(Influencers(vec![])), timeframe, TEST_PREFIX)
+        streams
+            .put_to_global_cache(original, timeframe, TEST_PREFIX)
             .await?;
 
-        let cached = read_raw_cache(timeframe)
+        streams
+            .write_or_preserve_cache(Some(Influencers(vec![])), timeframe, TEST_PREFIX)
+            .await?;
+
+        let cached = read_raw_cache(&streams, timeframe)
             .await?
             .expect("the previous cache must still exist after an empty graph result");
         assert_eq!(
@@ -505,7 +459,7 @@ mod tests {
         assert!(cached.iter().any(|(id, _)| id == "alice"));
         assert!(cached.iter().any(|(id, _)| id == "bob"));
 
-        clear_test_cache(timeframe).await?;
+        clear_test_cache(&streams, timeframe).await?;
         Ok(())
     }
 
@@ -513,14 +467,19 @@ mod tests {
     async fn write_or_preserve_cache_keeps_existing_ranking_on_none_graph_result(
     ) -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let streams = UserStreamStore::process_wide()?;
         let timeframe = CacheTimeframe::ThisWeek;
 
         let original = Influencers(vec![("carol".to_string(), 20.0)]);
-        Influencers::put_to_global_cache(original, timeframe, TEST_PREFIX).await?;
+        streams
+            .put_to_global_cache(original, timeframe, TEST_PREFIX)
+            .await?;
 
-        Influencers::write_or_preserve_cache(None, timeframe, TEST_PREFIX).await?;
+        streams
+            .write_or_preserve_cache(None, timeframe, TEST_PREFIX)
+            .await?;
 
-        let cached = read_raw_cache(timeframe)
+        let cached = read_raw_cache(&streams, timeframe)
             .await?
             .expect("the previous cache must still exist after a None graph result");
         assert_eq!(
@@ -530,7 +489,7 @@ mod tests {
         );
         assert!(cached.iter().any(|(id, _)| id == "carol"));
 
-        clear_test_cache(timeframe).await?;
+        clear_test_cache(&streams, timeframe).await?;
         Ok(())
     }
 
@@ -538,15 +497,20 @@ mod tests {
     async fn write_or_preserve_cache_replaces_existing_ranking_on_non_empty_graph_result(
     ) -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let streams = UserStreamStore::process_wide()?;
         let timeframe = CacheTimeframe::ThisMonth;
 
         let original = Influencers(vec![("dave".to_string(), 1.0)]);
-        Influencers::put_to_global_cache(original, timeframe, TEST_PREFIX).await?;
+        streams
+            .put_to_global_cache(original, timeframe, TEST_PREFIX)
+            .await?;
 
         let replacement = Influencers(vec![("erin".to_string(), 99.0)]);
-        Influencers::write_or_preserve_cache(Some(replacement), timeframe, TEST_PREFIX).await?;
+        streams
+            .write_or_preserve_cache(Some(replacement), timeframe, TEST_PREFIX)
+            .await?;
 
-        let cached = read_raw_cache(timeframe)
+        let cached = read_raw_cache(&streams, timeframe)
             .await?
             .expect("a non-empty graph result must leave a cache");
         assert_eq!(
@@ -557,7 +521,7 @@ mod tests {
         assert!(cached.iter().any(|(id, _)| id == "erin"));
         assert!(!cached.iter().any(|(id, _)| id == "dave"));
 
-        clear_test_cache(timeframe).await?;
+        clear_test_cache(&streams, timeframe).await?;
         Ok(())
     }
 
@@ -565,49 +529,60 @@ mod tests {
     async fn write_all_time_ranking_keeps_the_previous_ranking_when_the_read_fails(
     ) -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let streams = UserStreamStore::process_wide()?;
         let prefix = "InfluencersAllTimeTest:FailedRead";
         let previous = vec![("alice".to_string(), 10.0)];
-        Influencers::write_all_time_ranking(Ok(previous.clone()), Some(prefix)).await?;
+        streams
+            .write_all_time_ranking(Ok(previous.clone()), prefix)
+            .await?;
 
         let failed_read = Err(ModelError::from_generic("graph unavailable"));
-        let result = Influencers::write_all_time_ranking(failed_read, Some(prefix)).await;
+        let result = streams.write_all_time_ranking(failed_read, prefix).await;
 
         assert!(result.is_err(), "a failed read must fail the refresh");
-        assert_eq!(read_all_time(Some(prefix)).await?, Some(previous));
-        Influencers::write_all_time_ranking(Ok(Vec::new()), Some(prefix)).await?;
+        assert_eq!(read_all_time(&streams, prefix).await?, Some(previous));
+        streams
+            .write_all_time_ranking(Ok(Vec::new()), prefix)
+            .await?;
         Ok(())
     }
 
     #[tokio_shared_rt::test(shared)]
     async fn write_all_time_ranking_replaces_members_and_scores() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let streams = UserStreamStore::process_wide()?;
         let prefix = "InfluencersAllTimeTest:Replace";
         let previous = vec![("alice".to_string(), 10.0), ("bob".to_string(), 5.0)];
-        Influencers::write_all_time_ranking(Ok(previous), Some(prefix)).await?;
+        streams.write_all_time_ranking(Ok(previous), prefix).await?;
 
         let ranking = vec![("bob".to_string(), 1.0), ("carol".to_string(), 2.0)];
-        Influencers::write_all_time_ranking(Ok(ranking), Some(prefix)).await?;
+        streams.write_all_time_ranking(Ok(ranking), prefix).await?;
 
         // Not additive: alice leaves and bob's score goes down.
         assert_eq!(
-            read_all_time(Some(prefix)).await?,
+            read_all_time(&streams, prefix).await?,
             Some(vec![("carol".to_string(), 2.0), ("bob".to_string(), 1.0)])
         );
-        Influencers::write_all_time_ranking(Ok(Vec::new()), Some(prefix)).await?;
+        streams
+            .write_all_time_ranking(Ok(Vec::new()), prefix)
+            .await?;
         Ok(())
     }
 
     #[tokio_shared_rt::test(shared)]
     async fn write_all_time_ranking_deletes_the_key_on_an_empty_ranking() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let streams = UserStreamStore::process_wide()?;
         let prefix = "InfluencersAllTimeTest:Empty";
         let previous = vec![("alice".to_string(), 10.0)];
-        Influencers::write_all_time_ranking(Ok(previous), Some(prefix)).await?;
+        streams.write_all_time_ranking(Ok(previous), prefix).await?;
 
-        Influencers::write_all_time_ranking(Ok(Vec::new()), Some(prefix)).await?;
+        streams
+            .write_all_time_ranking(Ok(Vec::new()), prefix)
+            .await?;
 
         assert_eq!(
-            read_all_time(Some(prefix)).await?,
+            read_all_time(&streams, prefix).await?,
             None,
             "an empty ranking must not keep the previous members"
         );
@@ -621,8 +596,9 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn refresh_converges_a_stale_all_time_ranking() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
-        let users = UserStore::process_wide()?;
-        let graph_ranking = Influencers::read_all_time_ranking(ALL_TIME_PAGE_SIZE).await?;
+        let streams = UserStreamStore::process_wide()?;
+        let users = &streams.user_store;
+        let graph_ranking = streams.read_all_time_ranking(ALL_TIME_PAGE_SIZE).await?;
         // The top user scores from every count, so a wrong formula changes their score.
         let (rescored, _) = graph_ranking
             .iter()
@@ -645,13 +621,9 @@ mod tests {
             .chain(unranked.iter().map(|(id, _)| *id))
             .map(|id| (1e9, id))
             .collect();
-        Influencers::put_index_sorted_set(&USER_INFLUENCERS_KEY_PARTS, &stale, None, None).await?;
-        Influencers::remove_from_index_sorted_set(
-            None,
-            &USER_INFLUENCERS_KEY_PARTS,
-            &[missing.as_str()],
-        )
-        .await?;
+        let key = USER_INFLUENCERS_KEY_PARTS.join(":");
+        sorted_sets::put(&*streams.cache, SORTED_PREFIX, &key, &stale, None).await?;
+        sorted_sets::del(&*streams.cache, SORTED_PREFIX, &key, &[missing]).await?;
         users
             .put_details(&UserDetails::tombstone(&tombstone))
             .await?;
@@ -660,10 +632,10 @@ mod tests {
             .await?;
 
         // Remove the nodes before asserting, so a failure cannot leave them in the graph.
-        let refreshed = Influencers::refresh(&Timeframe::AllTime).await;
-        let live = read_all_time(None).await;
-        exec_single_row(queries::del::delete_user(&tombstone)).await?;
-        exec_single_row(queries::del::delete_user(&stub)).await?;
+        let refreshed = streams.refresh_influencers(&Timeframe::AllTime).await;
+        let live = read_all_time(&streams, SORTED_PREFIX).await;
+        users.del_from_graph(&tombstone).await?;
+        users.del_from_graph(&stub).await?;
         refreshed?;
         let live: HashMap<String, f64> = live?.unwrap_or_default().into_iter().collect();
 
@@ -700,7 +672,8 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn ranged_ranking_leaves_discovery_stubs_out() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
-        let users = UserStore::process_wide()?;
+        let streams = UserStreamStore::process_wide()?;
+        let users = &streams.user_store;
         let stub = PubkyId::from(Keypair::random());
         let quiet = PubkyId::from(Keypair::random());
         users.create_stub(&stub).await?;
@@ -713,8 +686,8 @@ mod tests {
         // before asserting, so a failure cannot leave them in the graph.
         let query = queries::get::get_global_influencers(0, 1_000_000, CacheTimeframe::Today);
         let ranked = fetch_key_from_graph::<Influencers>(query, "influencers").await;
-        exec_single_row(queries::del::delete_user(&stub)).await?;
-        exec_single_row(queries::del::delete_user(&quiet)).await?;
+        users.del_from_graph(&stub).await?;
+        users.del_from_graph(&quiet).await?;
         let ranked: HashMap<String, f64> = ranked?
             .expect("the query collects one row")
             .0
@@ -738,10 +711,11 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn read_all_time_ranking_walks_every_page() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let streams = UserStreamStore::process_wide()?;
         let page_size = 7;
 
-        let whole = Influencers::read_all_time_ranking(ALL_TIME_PAGE_SIZE).await?;
-        let paged = Influencers::read_all_time_ranking(page_size).await?;
+        let whole = streams.read_all_time_ranking(ALL_TIME_PAGE_SIZE).await?;
+        let paged = streams.read_all_time_ranking(page_size).await?;
 
         assert!(
             whole.len() > 2 * page_size,
@@ -758,17 +732,19 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn requests_that_miss_together_share_one_rebuild() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let streams = UserStreamStore::process_wide()?;
         // Load the replace script first, so a NOSCRIPT retry cannot add a call below.
-        Influencers::refresh(&Timeframe::AllTime).await?;
-        Influencers::replace_index_sorted_set(&USER_INFLUENCERS_KEY_PARTS, &[], None, None).await?;
+        streams.refresh_influencers(&Timeframe::AllTime).await?;
+        let key = USER_INFLUENCERS_KEY_PARTS.join(":");
+        sorted_sets::replace(&*streams.cache, SORTED_PREFIX, &key, &[], None).await?;
         let requests = 8;
         let scripts_before = evalsha_calls().await?;
 
-        let pages =
-            futures::future::try_join_all((0..requests).map(|_| {
-                Influencers::get_influencers(None, None, 0, 20, Timeframe::AllTime, false)
-            }))
-            .await?;
+        let pages = futures::future::try_join_all(
+            (0..requests)
+                .map(|_| streams.influencers(None, None, 0, 20, Timeframe::AllTime, false)),
+        )
+        .await?;
 
         let rebuilds = evalsha_calls().await? - scripts_before;
         assert_eq!(
@@ -790,16 +766,10 @@ mod tests {
     #[tokio_shared_rt::test(shared)]
     async fn a_rebuild_holds_up_only_misses_of_its_own_ranking() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
-        Influencers::refresh(&Timeframe::AllTime).await?;
-        let this_week = Influencers::get_cache_key_parts(CacheTimeframe::ThisWeek);
-        let this_week: Vec<&str> = this_week.iter().map(String::as_str).collect();
-        Influencers::replace_index_sorted_set(
-            &this_week,
-            &[],
-            Some(GLOBAL_INFLUENCERS_PREFIX),
-            None,
-        )
-        .await?;
+        let streams = UserStreamStore::process_wide()?;
+        streams.refresh_influencers(&Timeframe::AllTime).await?;
+        let (prefix, this_week) = global_ranking(&Timeframe::ThisWeek);
+        sorted_sets::replace(&*streams.cache, prefix, &this_week, &[], None).await?;
         let _all_time_rebuild = rebuild_lock(&Timeframe::AllTime).lock().await;
 
         for (timeframe, request) in [
@@ -809,7 +779,7 @@ mod tests {
                 "a request that misses the ThisWeek cache",
             ),
         ] {
-            let read = Influencers::get_influencers(None, None, 0, 5, timeframe, false);
+            let read = streams.influencers(None, None, 0, 5, timeframe, false);
             tokio::time::timeout(Duration::from_secs(5), read)
                 .await
                 .unwrap_or_else(|_| panic!("{request} must not wait for the AllTime rebuild"))?;
@@ -832,38 +802,44 @@ mod tests {
             .unwrap_or(0))
     }
 
-    /// The whole AllTime ranking under `prefix`, the live one for `None`.
-    async fn read_all_time(prefix: Option<&str>) -> RedisResult<Option<Vec<(String, f64)>>> {
-        Influencers::try_from_index_sorted_set(
-            &USER_INFLUENCERS_KEY_PARTS,
+    /// The whole AllTime ranking under `prefix`, the live one for `SORTED_PREFIX`.
+    async fn read_all_time(
+        streams: &UserStreamStore,
+        prefix: &str,
+    ) -> RedisResult<Option<Vec<(String, f64)>>> {
+        read_ranking(streams, prefix, &USER_INFLUENCERS_KEY_PARTS.join(":")).await
+    }
+
+    async fn read_raw_cache(
+        streams: &UserStreamStore,
+        timeframe: CacheTimeframe,
+    ) -> RedisResult<Option<Vec<(String, f64)>>> {
+        read_ranking(streams, TEST_PREFIX, &timeframe.to_string()).await
+    }
+
+    async fn read_ranking(
+        streams: &UserStreamStore,
+        prefix: &str,
+        key: &str,
+    ) -> RedisResult<Option<Vec<(String, f64)>>> {
+        sorted_sets::get_range(
+            &*streams.cache,
+            prefix,
+            key,
             None,
             None,
             Some(0),
             Some(10_000),
             SortOrder::Descending,
-            prefix,
         )
         .await
     }
 
-    async fn read_raw_cache(timeframe: CacheTimeframe) -> RedisResult<Option<Vec<(String, f64)>>> {
-        let key_parts = Influencers::get_cache_key_parts(timeframe);
-        let key_parts_ref: Vec<&str> = key_parts.iter().map(|s| s.as_str()).collect();
-        Influencers::try_from_index_sorted_set(
-            &key_parts_ref,
-            None,
-            None,
-            Some(0),
-            Some(100),
-            SortOrder::Descending,
-            Some(TEST_PREFIX),
-        )
-        .await
-    }
-
-    async fn clear_test_cache(timeframe: CacheTimeframe) -> RedisResult<()> {
-        let key_parts = Influencers::get_cache_key_parts(timeframe);
-        let key_parts_ref: Vec<&str> = key_parts.iter().map(|s| s.as_str()).collect();
-        Influencers::replace_index_sorted_set(&key_parts_ref, &[], Some(TEST_PREFIX), None).await
+    async fn clear_test_cache(
+        streams: &UserStreamStore,
+        timeframe: CacheTimeframe,
+    ) -> RedisResult<()> {
+        let key = timeframe.to_string();
+        sorted_sets::replace(&*streams.cache, TEST_PREFIX, &key, &[], None).await
     }
 }

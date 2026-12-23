@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use nexus_common::models::user::UserStream;
+use nexus_common::models::user::UserStreamStore;
 use std::error::Error;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -37,7 +37,8 @@ impl Job for MostFollowedCacheJob {
     }
 
     async fn run(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
-        match timeout(REFRESH_TIMEOUT, UserStream::refresh_most_followed()).await {
+        let streams = UserStreamStore::process_wide()?;
+        match timeout(REFRESH_TIMEOUT, streams.refresh_most_followed()).await {
             Ok(result) => Ok(result?),
             Err(_elapsed) => Err(Box::new(RefreshTimedOut {
                 after: REFRESH_TIMEOUT,

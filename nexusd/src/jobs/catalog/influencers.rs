@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use nexus_common::models::user::Influencers;
+use nexus_common::models::user::UserStreamStore;
 use nexus_common::types::Timeframe;
 use std::error::Error;
 use std::time::Duration;
@@ -61,7 +61,8 @@ impl Job for InfluencersCacheJob {
 
     /// Errors propagate typed: the runner logs them once, as `JobError::Run`.
     async fn run(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
-        match timeout(REFRESH_TIMEOUT, Influencers::refresh(&self.0)).await {
+        let streams = UserStreamStore::process_wide()?;
+        match timeout(REFRESH_TIMEOUT, streams.refresh_influencers(&self.0)).await {
             Ok(result) => Ok(result?),
             Err(_elapsed) => Err(Box::new(RefreshTimedOut {
                 timeframe: self.0.clone(),

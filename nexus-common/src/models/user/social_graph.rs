@@ -5,7 +5,7 @@ use utoipa::ToSchema;
 use super::UserStore;
 use crate::db::kv::sorted_key;
 use crate::db::kv::sorted_sets::{self, SORTED_PREFIX};
-use crate::db::{get_neo4j_graph, queries, GraphError, RedisOps};
+use crate::db::{queries, GraphError};
 use crate::models::error::ModelResult;
 use crate::models::post::trust_filter;
 
@@ -73,9 +73,34 @@ impl UserStore {
             .pop()
             .flatten())
     }
-}
 
-impl RedisOps for SocialGraphStatus {}
+    /// Rebuilds the ranking from the trust scores in the graph. Run by the trust
+    /// recompute job and by a full reindex.
+    ///
+    /// # Errors
+    /// Returns an error when the graph read or the Redis write fails.
+    pub async fn reindex_social_graph(&self) -> ModelResult<()> {
+        let mut rows = self
+            .graph
+            .execute(queries::get::get_trust_ranked_user_ids())
+            .await
+            .map_err(GraphError::from)?;
+
+        // Streamed rather than collected as rows: only the ids are needed.
+        let mut ranked: Vec<String> = Vec::new();
+        while let Some(row) = rows.try_next().await.map_err(GraphError::from)? {
+            ranked.push(row.get("user_id")?);
+        }
+
+        // Empty drops the key, so readers fall back to "unavailable" rather
+        // than "everyone is new".
+        let key = USER_SOCIAL_GRAPH_KEY_PARTS.join(":");
+        let elements = SocialGraphStatus::rank_elements(&ranked);
+        sorted_sets::replace(&*self.cache, SORTED_PREFIX, &key, &elements, None).await?;
+
+        Ok(())
+    }
+}
 
 impl SocialGraphStatus {
     /// Maps raw ranks to statuses.
@@ -102,37 +127,6 @@ impl SocialGraphStatus {
             .collect()
     }
 
-    /// Rebuilds the ranking from the trust scores in the graph. Run by the trust
-    /// recompute job and by a full reindex.
-    ///
-    /// # Errors
-    /// Returns an error when the graph read or the Redis write fails.
-    pub async fn reindex() -> ModelResult<()> {
-        let graph = get_neo4j_graph()?;
-        let mut rows = graph
-            .execute(queries::get::get_trust_ranked_user_ids())
-            .await
-            .map_err(GraphError::from)?;
-
-        // Streamed rather than collected as rows: only the ids are needed.
-        let mut ranked: Vec<String> = Vec::new();
-        while let Some(row) = rows.try_next().await.map_err(GraphError::from)? {
-            ranked.push(row.get("user_id")?);
-        }
-
-        // Empty drops the key, so readers fall back to "unavailable" rather
-        // than "everyone is new".
-        Self::replace_index_sorted_set(
-            &USER_SOCIAL_GRAPH_KEY_PARTS,
-            &Self::rank_elements(&ranked),
-            None,
-            None,
-        )
-        .await?;
-
-        Ok(())
-    }
-
     /// The ranking's full Redis key, for scripts that read it.
     pub(crate) fn ranking_key() -> String {
         sorted_key(&USER_SOCIAL_GRAPH_KEY_PARTS)
@@ -147,7 +141,7 @@ impl SocialGraphStatus {
         // ranking against no copy only hides, so authors the old one kept out and
         // the new one admits would stay hidden. A no-op when the copy matches.
         trust_filter::reconcile().await?;
-        Self::reindex().await?;
+        UserStore::process_wide()?.reindex_social_graph().await?;
         trust_filter::reconcile().await
     }
 
