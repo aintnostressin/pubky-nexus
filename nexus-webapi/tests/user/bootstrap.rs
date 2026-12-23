@@ -5,16 +5,15 @@ use crate::utils::get_request;
 use anyhow::Result;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use nexus_common::db::{
-    exec_single_row, graph::Query, queries, PubkyClientResult, PubkyConnector, RedisOps,
-};
+use nexus_common::db::{exec_single_row, graph::Query, queries, PubkyClientResult, PubkyConnector};
 use nexus_common::models::bootstrap::Bootstrap;
-use nexus_common::models::notification::Notification;
 use nexus_common::models::notification::NotificationBody;
+use nexus_common::models::notification::NotificationStore;
 use nexus_common::models::user::{PkdnsHomeserverResolver, PkdnsRecord, UserIngestor};
 use nexus_common::services::BOOTSTRAP_HOT_TAGS_LIMIT;
 use nexus_common::utils::test_utils::{
-    default_cache_tests, default_graph_tests, random_pubky_id, signed_packet_naming,
+    default_cache_tests, default_graph_tests, random_pubky_id, replace_sorted_set,
+    signed_packet_naming,
 };
 use nexus_common::RateLimitConfig;
 use nexus_webapi::media::test_utils::default_subprocess_tests;
@@ -33,8 +32,10 @@ async fn test_bootstrap_user() -> Result<()> {
     // Init TestService, incl. DBs, before using redis connection
     crate::utils::server::TestServiceServer::get_test_server().await;
 
+    let notification_store = NotificationStore::process_wide()?;
     // Create test notifications for the user
-    Notification::new_follow(follower_id, user_id, false)
+    notification_store
+        .new_follow(follower_id, user_id, false)
         .await
         .expect("Failed to create follow notification");
 
@@ -245,13 +246,16 @@ async fn test_bootstrap_caps_the_notifications() -> Result<()> {
     // A viewer of its own, so no other test's notifications are pushed off the list
     let user_id = random_pubky_id().to_string();
     put_unreadable_user(&user_id).await?;
+    let notification_store = NotificationStore::process_wide()?;
     for _ in 0..31 {
-        Notification::new_follow(&random_pubky_id(), &user_id, false).await?;
+        notification_store
+            .new_follow(&random_pubky_id(), &user_id, false)
+            .await?;
     }
 
     let body = get_request(&format!("/v0/bootstrap/{user_id}")).await;
     exec_single_row(queries::del::delete_user(&user_id)).await?;
-    Notification::replace_index_sorted_set(&["Notification", &user_id], &[], None, None).await?;
+    replace_sorted_set(&["Notification", &user_id], &[]).await?;
 
     let bootstrap: Bootstrap = serde_json::from_value(body?)?;
     assert_eq!(bootstrap.notifications.len(), 30);

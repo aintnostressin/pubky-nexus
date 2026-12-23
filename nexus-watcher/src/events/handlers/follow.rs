@@ -2,7 +2,7 @@ use crate::events::EventProcessorError;
 
 use nexus_common::db::OperationOutcome;
 use nexus_common::models::follow::FollowStore;
-use nexus_common::models::notification::Notification;
+use nexus_common::models::notification::NotificationStore;
 use nexus_common::models::user::UserIngestor;
 use pubky_social_specs::PubkyId;
 use tracing::{debug, Instrument};
@@ -24,6 +24,7 @@ pub async fn sync_put(
     // SAVE TO GRAPH
     // (follower_id)-[:FOLLOWS]->(followee_id)
     let follows = FollowStore::process_wide()?;
+    let notification_store = NotificationStore::process_wide()?;
     match follows.put_to_graph(&follower_id, &followee_id).await? {
         OperationOutcome::Updated => {
             // Retry / duplicate: graph edge already exists.
@@ -55,7 +56,7 @@ pub async fn sync_put(
                 // Add the follow to the followee's followers and the follower's following
                 follows.put_to_index(&follower_id, &followee_id),
                 // Notify the followee
-                Notification::new_follow(&follower_id, &followee_id, will_be_friends)
+                notification_store.new_follow(&follower_id, &followee_id, will_be_friends)
             );
 
             indexing_results.0?;
@@ -91,9 +92,12 @@ pub async fn sync_del(
         .instrument(tracing::info_span!("index.delete"))
         .await?;
 
+    let notification_store = NotificationStore::process_wide()?;
     // Only after indexes are confirmed clean: the non-idempotent notification
     if still_indexed {
-        Notification::lost_follow(&follower_id, &followee_id, were_friends).await?;
+        notification_store
+            .lost_follow(&follower_id, &followee_id, were_friends)
+            .await?;
     }
 
     // Graph deletion LAST — on retry, we re-enter here with indexes already clean.

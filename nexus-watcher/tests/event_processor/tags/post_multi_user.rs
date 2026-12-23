@@ -9,11 +9,9 @@ use crate::{
 };
 use anyhow::Result;
 use chrono::Utc;
+use nexus_common::models::notification::NotificationStore;
 use nexus_common::{
-    models::{
-        notification::Notification,
-        tag::{TagPage, TagStore, Tagged},
-    },
+    models::tag::{TagPage, TagStore, Tagged},
     types::Pagination,
 };
 use pubky::Keypair;
@@ -251,7 +249,9 @@ async fn test_homeserver_multi_user_posts_tags() -> Result<()> {
         assert!(tag_timeline.is_none());
     }
 
-    let notifications = Notification::get_by_id(author_id, Pagination::default())
+    let notification_store = NotificationStore::process_wide()?;
+    let notifications = notification_store
+        .list(author_id, Pagination::default())
         .await
         .unwrap();
     assert_eq!(

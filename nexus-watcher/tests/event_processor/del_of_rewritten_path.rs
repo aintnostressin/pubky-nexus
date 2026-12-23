@@ -12,7 +12,7 @@ use crate::event_processor::tags::utils::find_post_tag;
 use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::models::notification::Notification;
+use nexus_common::models::notification::NotificationStore;
 use nexus_common::models::post::PostStore;
 use nexus_common::types::Pagination;
 use pubky::Keypair;
@@ -45,7 +45,10 @@ fn post(content: &str, parent: Option<String>) -> PubkyAppPost {
 /// What `user_id` was told, with the time of each notification: one issued again keeps its
 /// place in the list but takes a newer time.
 async fn told(user_id: &str) -> Result<Value> {
-    let notifications = Notification::get_by_id(user_id, Pagination::default()).await?;
+    let notification_store = NotificationStore::process_wide()?;
+    let notifications = notification_store
+        .list(user_id, Pagination::default())
+        .await?;
     Ok(json!(notifications))
 }
 

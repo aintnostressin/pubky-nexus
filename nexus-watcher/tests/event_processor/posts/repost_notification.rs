@@ -1,7 +1,7 @@
 use super::utils::find_post_details;
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
-use nexus_common::models::notification::{Notification, NotificationBody};
+use nexus_common::models::notification::{NotificationBody, NotificationStore};
 use nexus_common::models::post::PostKind;
 use nexus_common::types::Pagination;
 use pubky::Keypair;
@@ -52,8 +52,10 @@ async fn test_homeserver_post_repost_notification() -> Result<()> {
 
     let (_alice_reply_id, alice_reply_path) = test.create_post(&alice_kp, &alice_repost).await?;
 
+    let notification_store = NotificationStore::process_wide()?;
     // Verify that alice does not get a REPLY notification
-    let notifications = Notification::get_by_id(&alice_id, Pagination::default())
+    let notifications = notification_store
+        .list(&alice_id, Pagination::default())
         .await
         .unwrap();
     assert_eq!(
@@ -90,7 +92,8 @@ async fn test_homeserver_post_repost_notification() -> Result<()> {
     let (bob_reply_id, bob_reply_path) = test.create_post(&bob_kp, &bob_repost).await?;
 
     // Verify that alice gets a REPLY notification
-    let notifications = Notification::get_by_id(&alice_id, Pagination::default())
+    let notifications = notification_store
+        .list(&alice_id, Pagination::default())
         .await
         .unwrap();
 

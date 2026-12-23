@@ -1,6 +1,7 @@
 use crate::db::graph::keyset_scan_composite;
-use crate::db::kv::{RedisError, RedisResult, SortOrder};
-use crate::db::{fetch_all_rows_from_graph, queries, RedisOps};
+use crate::db::kv::sorted_sets::{self, SORTED_PREFIX};
+use crate::db::kv::{RedisError, SortOrder};
+use crate::db::{get_neo4j_graph, get_redis_cache, queries, Cache, Graph};
 use crate::models::error::{ModelError, ModelResult};
 use crate::models::post::PostKind;
 use crate::types::Pagination;
@@ -27,6 +28,13 @@ pub enum PostChangedSource {
 pub enum PostChangedType {
     Edited,
     Deleted,
+}
+
+/// An edit or a delete of a post, as the notifications about it tell it.
+pub struct PostChange<'a> {
+    pub uri: &'a str,
+    pub changed_type: PostChangedType,
+    pub post_kind: PostKind,
 }
 
 fn unknown_post_kind() -> PostKind {
@@ -189,8 +197,6 @@ impl Default for NotificationBody {
     }
 }
 
-impl RedisOps for Notification {}
-
 impl Notification {
     pub fn new(body: NotificationBody) -> Self {
         Self {
@@ -199,71 +205,142 @@ impl Notification {
         }
     }
 
-    /// Stores the `NotificationBody` in the sorted set for the user using the timestamp as the score.
-    async fn put_to_index(&self, user_id: &str) -> RedisResult<()> {
-        let notification_body_json = serde_json::to_string(&self.body)
-            .map_err(|e| RedisError::SerializationFailed(Box::new(e)))?;
-        let score = self.timestamp as f64;
+    fn from_row((body_str, score): (String, f64)) -> Option<Self> {
+        match serde_json::from_str::<NotificationBody>(&body_str) {
+            Ok(body) => Some(Notification {
+                timestamp: score as i64,
+                body,
+            }),
+            Err(e) => {
+                tracing::warn!("Failed to deserialize notification, body: {body_str}, reason: {e}");
+                None
+            }
+        }
+    }
+}
 
-        Notification::put_index_sorted_set(
-            &["Notification", user_id],
-            &[(score, notification_body_json.as_str())],
-            None,
-            None,
-        )
-        .await
+/// The sorted set of a user's notifications, without its prefix.
+fn list_key(user_id: &str) -> String {
+    format!("Notification:{user_id}")
+}
+
+/// Writes the notifications a change gives rise to into the lists of the users it concerns, and
+/// reads those lists.
+///
+/// Redis is the only place that holds them. The graph is asked who a changed post concerns.
+#[derive(Clone)]
+pub struct NotificationStore {
+    graph: Arc<dyn Graph>,
+    cache: Arc<dyn Cache>,
+}
+
+impl NotificationStore {
+    pub fn new(graph: Arc<dyn Graph>, cache: Arc<dyn Cache>) -> Self {
+        Self { graph, cache }
     }
 
-    /// Like [`Self::put_to_index`], but keeps an identical notification already in
-    /// the set, timestamp included. The body carries no timestamp, so the event that
-    /// created it can be replayed (retry, recovery) without re-surfacing it.
-    async fn put_to_index_once(&self, user_id: &str) -> RedisResult<()> {
-        let notification_body_json = serde_json::to_string(&self.body)
-            .map_err(|e| RedisError::SerializationFailed(Box::new(e)))?;
-        let score = self.timestamp as f64;
+    /// Over the process-wide connections, for the callers that are given no store.
+    pub fn process_wide() -> ModelResult<Self> {
+        Ok(Self::new(get_neo4j_graph()?, get_redis_cache()?))
+    }
 
-        Notification::add_index_sorted_set_if_absent(
-            &["Notification", user_id],
-            score,
-            notification_body_json.as_str(),
+    /// Stores the `NotificationBody` in the sorted set for the user using the timestamp as the score.
+    async fn put(&self, user_id: &str, notification: &Notification) -> ModelResult<()> {
+        let notification_body_json = serde_json::to_string(&notification.body)
+            .map_err(|e| RedisError::SerializationFailed(Box::new(e)))?;
+        let score = notification.timestamp as f64;
+
+        Ok(sorted_sets::put(
+            &*self.cache,
+            SORTED_PREFIX,
+            &list_key(user_id),
+            &[(score, notification_body_json.as_str())],
             None,
         )
-        .await
+        .await?)
+    }
+
+    /// Like [`Self::put`], but keeps an identical notification already in
+    /// the set, timestamp included. The body carries no timestamp, so the event that
+    /// created it can be replayed (retry, recovery) without re-surfacing it.
+    async fn put_once(&self, user_id: &str, notification: &Notification) -> ModelResult<()> {
+        let notification_body_json = serde_json::to_string(&notification.body)
+            .map_err(|e| RedisError::SerializationFailed(Box::new(e)))?;
+        let score = notification.timestamp as f64;
+
+        Ok(sorted_sets::add_member_if_absent(
+            &*self.cache,
+            SORTED_PREFIX,
+            &list_key(user_id),
+            score,
+            notification_body_json.as_str(),
+        )
+        .await?)
     }
 
     /// Lists notifications from the sorted set for the user, based on skip and limit, or timestamp range.
-    pub async fn get_by_id(user_id: &str, pagination: Pagination) -> RedisResult<Vec<Self>> {
+    pub async fn list(
+        &self,
+        user_id: &str,
+        pagination: Pagination,
+    ) -> ModelResult<Vec<Notification>> {
         // Set the default params for pagination
         let skip = pagination.skip.unwrap_or(0);
         let limit = pagination.limit.unwrap_or(20);
 
-        let rows = Notification::try_from_index_sorted_set(
-            &["Notification", user_id],
-            pagination.start,
-            pagination.end,
-            Some(skip),
-            Some(limit),
-            SortOrder::Descending, // StreamSorting in descending order by score (timestamp)
-            None,
-        )
-        .await?
-        .unwrap_or_default();
+        let rows = self
+            .rows(
+                user_id,
+                pagination.start,
+                pagination.end,
+                Some(skip),
+                Some(limit),
+            )
+            .await?
+            .unwrap_or_default();
 
-        Ok(rows.into_iter().filter_map(Self::from_row).collect())
+        Ok(rows
+            .into_iter()
+            .filter_map(Notification::from_row)
+            .collect())
     }
 
-    /// Like [`Self::get_by_id`], keeping only notifications whose type is in `types`.
+    /// The entries of the user's list scored from `start` down to `end`, newest first.
+    async fn rows(
+        &self,
+        user_id: &str,
+        start: Option<f64>,
+        end: Option<f64>,
+        skip: Option<usize>,
+        limit: Option<usize>,
+    ) -> ModelResult<Option<Vec<(String, f64)>>> {
+        let rows = sorted_sets::get_range(
+            &*self.cache,
+            SORTED_PREFIX,
+            &list_key(user_id),
+            end,
+            start,
+            skip,
+            limit,
+            SortOrder::Descending,
+        )
+        .await?;
+        Ok(rows)
+    }
+
+    /// Like [`Self::list`], keeping only notifications whose type is in `types`.
     /// `skip` and `limit` count matching notifications. The set is read newest-first
     /// in chunks and the scan stops after [`NOTIFICATION_FILTER_MAX_SCAN`] entries.
     ///
     /// Returns the page and, when the scan stopped at that cap before filling the
     /// page, the `start` to resume from (one below the oldest timestamp scanned),
     /// so a short or empty page is never mistaken for the end of the history.
-    pub async fn get_by_id_filtered(
+    pub async fn list_of_types(
+        &self,
         user_id: &str,
         pagination: Pagination,
         types: &[NotificationType],
-    ) -> RedisResult<(Vec<Self>, Option<i64>)> {
+    ) -> ModelResult<(Vec<Notification>, Option<i64>)> {
         let mut to_skip = pagination.skip.unwrap_or(0);
         let limit = pagination.limit.unwrap_or(20);
         let mut start = pagination.start;
@@ -274,17 +351,10 @@ impl Notification {
 
         while result.len() < limit && offset < NOTIFICATION_FILTER_MAX_SCAN {
             let chunk = NOTIFICATION_FILTER_CHUNK.min(NOTIFICATION_FILTER_MAX_SCAN - offset);
-            let rows = Notification::try_from_index_sorted_set(
-                &["Notification", user_id],
-                start,
-                pagination.end,
-                Some(offset),
-                Some(chunk),
-                SortOrder::Descending,
-                None,
-            )
-            .await?
-            .unwrap_or_default();
+            let rows = self
+                .rows(user_id, start, pagination.end, Some(offset), Some(chunk))
+                .await?
+                .unwrap_or_default();
             let read = rows.len();
             if read < chunk {
                 exhausted = true;
@@ -299,7 +369,7 @@ impl Notification {
             }
             offset += read;
 
-            for notification in rows.into_iter().filter_map(Self::from_row) {
+            for notification in rows.into_iter().filter_map(Notification::from_row) {
                 if !types.contains(&notification.body.notification_type()) {
                     continue;
                 }
@@ -326,20 +396,12 @@ impl Notification {
         Ok((result, next_start))
     }
 
-    fn from_row((body_str, score): (String, f64)) -> Option<Self> {
-        match serde_json::from_str::<NotificationBody>(&body_str) {
-            Ok(body) => Some(Notification {
-                timestamp: score as i64,
-                body,
-            }),
-            Err(e) => {
-                tracing::warn!("Failed to deserialize notification, body: {body_str}, reason: {e}");
-                None
-            }
-        }
-    }
-
-    pub async fn new_follow(user_id: &str, followee_id: &str, new_friend: bool) -> RedisResult<()> {
+    pub async fn new_follow(
+        &self,
+        user_id: &str,
+        followee_id: &str,
+        new_friend: bool,
+    ) -> ModelResult<()> {
         let body = match new_friend {
             true => NotificationBody::NewFriend {
                 followed_by: user_id.to_string(),
@@ -350,14 +412,15 @@ impl Notification {
         };
 
         let notification = Notification::new(body);
-        notification.put_to_index(followee_id).await
+        self.put(followee_id, &notification).await
     }
 
     pub async fn lost_follow(
+        &self,
         user_id: &str,
         followee_id: &str,
         were_friends: bool,
-    ) -> RedisResult<()> {
+    ) -> ModelResult<()> {
         if !were_friends {
             return Ok(());
         }
@@ -366,16 +429,17 @@ impl Notification {
             unfollowed_by: user_id.to_string(),
         };
         let notification = Notification::new(body);
-        notification.put_to_index(followee_id).await
+        self.put(followee_id, &notification).await
     }
 
     pub async fn new_post_tag(
+        &self,
         user_id: &str,
         author_id: &str,
         label: &str,
         post_uri: &str,
         post_kind: PostKind,
-    ) -> RedisResult<()> {
+    ) -> ModelResult<()> {
         if user_id == author_id {
             return Ok(());
         }
@@ -386,14 +450,15 @@ impl Notification {
             post_kind,
         };
         let notification = Notification::new(body);
-        notification.put_to_index(author_id).await
+        self.put(author_id, &notification).await
     }
 
     pub async fn new_user_tag(
+        &self,
         tagger_user_id: &str,
         tagged_user_id: &str,
         label: &str,
-    ) -> RedisResult<()> {
+    ) -> ModelResult<()> {
         if tagger_user_id == tagged_user_id {
             return Ok(());
         }
@@ -402,16 +467,17 @@ impl Notification {
             tag_label: label.to_string(),
         };
         let notification = Notification::new(body);
-        notification.put_to_index(tagged_user_id).await
+        self.put(tagged_user_id, &notification).await
     }
 
     pub async fn new_post_untag(
+        &self,
         user_id: &str,
         author_id: &str,
         label: &str,
         post_uri: &str,
         post_kind: PostKind,
-    ) -> RedisResult<()> {
+    ) -> ModelResult<()> {
         if user_id == author_id {
             return Ok(());
         }
@@ -422,14 +488,15 @@ impl Notification {
             post_kind,
         };
         let notification = Notification::new(body);
-        notification.put_to_index(author_id).await
+        self.put(author_id, &notification).await
     }
 
     pub async fn new_user_untag(
+        &self,
         tagger_user_id: &str,
         tagged_user_id: &str,
         label: &str,
-    ) -> RedisResult<()> {
+    ) -> ModelResult<()> {
         if tagger_user_id == tagged_user_id {
             return Ok(());
         }
@@ -438,16 +505,17 @@ impl Notification {
             tag_label: label.to_string(),
         };
         let notification = Notification::new(body);
-        notification.put_to_index(tagged_user_id).await
+        self.put(tagged_user_id, &notification).await
     }
 
     pub async fn new_post_reply(
+        &self,
         user_id: &str,
         parent_uri: &str,
         reply_uri: &str,
         parent_post_author: &str,
         post_kind: PostKind,
-    ) -> RedisResult<()> {
+    ) -> ModelResult<()> {
         if user_id == parent_post_author {
             return Ok(());
         }
@@ -458,15 +526,16 @@ impl Notification {
             post_kind,
         };
         let notification = Notification::new(body);
-        notification.put_to_index_once(parent_post_author).await
+        self.put_once(parent_post_author, &notification).await
     }
 
     pub async fn new_mention(
+        &self,
         user_id: &PubkyId,
         mentioned_id: &PubkyId,
         post_uri: &str,
         post_kind: PostKind,
-    ) -> RedisResult<Option<PubkyId>> {
+    ) -> ModelResult<Option<PubkyId>> {
         if user_id == mentioned_id {
             return Ok(None);
         }
@@ -476,18 +545,19 @@ impl Notification {
             post_kind,
         };
         let notification = Notification::new(body);
-        notification.put_to_index_once(mentioned_id).await?;
+        self.put_once(mentioned_id, &notification).await?;
 
         Ok(Some(mentioned_id.clone()))
     }
 
     pub async fn new_repost(
+        &self,
         user_id: &str,
         embed_uri: &str,
         repost_uri: &str,
         embed_post_author: &str,
         post_kind: PostKind,
-    ) -> RedisResult<()> {
+    ) -> ModelResult<()> {
         if user_id == embed_post_author {
             return Ok(());
         }
@@ -498,21 +568,25 @@ impl Notification {
             post_kind,
         };
         let notification = Notification::new(body);
-        notification.put_to_index_once(embed_post_author).await
+        self.put_once(embed_post_author, &notification).await
     }
 
     pub async fn post_children_changed(
+        &self,
         user_id: &str,
         linked_uri: &str,
         linked_post_author: &str,
-        changed_uri: &str,
         change_source: PostChangedSource,
-        changed_type: &PostChangedType,
-        post_kind: PostKind,
-    ) -> RedisResult<()> {
+        change: PostChange<'_>,
+    ) -> ModelResult<()> {
         if user_id == linked_post_author {
             return Ok(());
         }
+        let PostChange {
+            uri: changed_uri,
+            changed_type,
+            post_kind,
+        } = change;
         let body = match changed_type {
             PostChangedType::Deleted => NotificationBody::PostDeleted {
                 delete_source: change_source,
@@ -530,19 +604,23 @@ impl Notification {
             },
         };
         let notification = Notification::new(body);
-        notification.put_to_index(linked_post_author).await
+        self.put(linked_post_author, &notification).await
     }
 
     // Delete and Edit post notifications to users who interacted
 
     // A post you replied/reposted/tagged/bookmarked was edited or deleted
     pub async fn changed_post(
+        &self,
         author_id: &str,
         post_id: &str,
-        changed_uri: &str,
-        changed_type: &PostChangedType,
-        post_kind: PostKind,
+        change: PostChange<'_>,
     ) -> ModelResult<()> {
+        let PostChange {
+            uri: changed_uri,
+            changed_type,
+            post_kind,
+        } = change;
         // Define the notification types and associated data
         let notification_types: Vec<(&str, QueryFunction, PostChangedSource, ExtractFunction)> = vec![
             (
@@ -591,7 +669,6 @@ impl Notification {
         let author_id = author_id.to_string();
         let post_id = post_id.to_string();
         let changed_uri = changed_uri.to_string();
-        let changed_type = changed_type.clone();
 
         for (label, query_fn, post_changed_source, extract_fn) in notification_types {
             let author_id = author_id.clone();
@@ -609,7 +686,7 @@ impl Notification {
                 async move {
                     let query =
                         query_fn(&author_id, &post_id, &cursor, NOTIFICATION_FANOUT_PAGE_SIZE);
-                    let rows = fetch_all_rows_from_graph(query).await?;
+                    let rows = self.graph.fetch_all_rows(query).await?;
                     let count = rows.len();
                     let mut last_cursor = None;
                     for row in &rows {
@@ -636,7 +713,7 @@ impl Notification {
                             },
                         };
                         let notification = Notification::new(notification_body);
-                        notification.put_to_index(&user_id).await?;
+                        self.put(&user_id, &notification).await?;
                     }
                     Ok::<(usize, Option<Vec<String>>), ModelError>((count, last_cursor))
                 }

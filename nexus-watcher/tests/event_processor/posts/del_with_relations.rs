@@ -5,7 +5,7 @@ use crate::event_processor::posts::utils::{
 use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::models::notification::{Notification, NotificationBody, PostChangedSource};
+use nexus_common::models::notification::{NotificationBody, NotificationStore, PostChangedSource};
 use nexus_common::models::post::PostStore;
 use nexus_common::types::Pagination;
 use nexus_common::utils::test_utils::default_ingestor_tests;
@@ -156,7 +156,10 @@ async fn test_delete_empty_repost_with_relationships() -> Result<()> {
         "Graph repost should be flagged deleted"
     );
 
-    let notifications = Notification::get_by_id(&bookmarker_id, Pagination::default()).await?;
+    let notification_store = NotificationStore::process_wide()?;
+    let notifications = notification_store
+        .list(&bookmarker_id, Pagination::default())
+        .await?;
     assert_eq!(
         notifications.len(),
         1,
@@ -242,8 +245,11 @@ async fn test_delete_reply_with_relationships_keeps_parent() -> Result<()> {
         "Alice's post should keep its reply count"
     );
 
+    let notification_store = NotificationStore::process_wide()?;
     // Newest first: the deletion, then the reply itself
-    let notifications = Notification::get_by_id(&alice_id, Pagination::default()).await?;
+    let notifications = notification_store
+        .list(&alice_id, Pagination::default())
+        .await?;
     assert_eq!(
         notifications.len(),
         2,
@@ -390,8 +396,11 @@ async fn test_live_post_with_sentinel_content_is_not_tombstoned() -> Result<()> 
     );
     assert!(!find_post_details(&author_id, &post_id).await?.deleted);
 
+    let notification_store = NotificationStore::process_wide()?;
     // The bookmarker is told about an edit, not a deletion
-    let notifications = Notification::get_by_id(&bookmarker_id, Pagination::default()).await?;
+    let notifications = notification_store
+        .list(&bookmarker_id, Pagination::default())
+        .await?;
     assert_eq!(
         notifications.len(),
         1,

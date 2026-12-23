@@ -1,3 +1,4 @@
+use nexus_common::models::notification::NotificationStore;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,6 +23,8 @@ pub trait WebApiContext: Send + Sync {
     fn file_store(&self) -> &FileStore;
 
     fn follow_store(&self) -> &FollowStore;
+
+    fn notification_store(&self) -> &NotificationStore;
 
     fn post_store(&self) -> &PostStore;
 
@@ -55,6 +58,7 @@ struct ApiDependencies {
     // The stores are over the API's own connections, not the process-wide ones the watcher uses.
     file_store: FileStore,
     follow_store: FollowStore,
+    notification_store: NotificationStore,
     post_store: PostStore,
     post_stream_store: PostStreamStore,
     tag_store: TagStore,
@@ -74,6 +78,10 @@ impl WebApiContext for ApiDependencies {
 
     fn follow_store(&self) -> &FollowStore {
         &self.follow_store
+    }
+
+    fn notification_store(&self) -> &NotificationStore {
+        &self.notification_store
     }
 
     fn post_store(&self) -> &PostStore {
@@ -134,6 +142,7 @@ impl AppState {
         subprocess: MediaSubprocess,
     ) -> Self {
         let file_store = FileStore::new(graph.clone());
+        let notification_store = NotificationStore::new(graph.clone(), cache.clone());
         let post_stream_store = PostStreamStore::new(graph.clone(), cache.clone());
         let tag_store = TagStore::new(graph.clone(), cache.clone());
         let user_store = UserStore::new(graph.clone(), cache.clone());
@@ -141,6 +150,7 @@ impl AppState {
         Self::from_context(Arc::new(ApiDependencies {
             bootstrap_service: BootstrapService::new(
                 file_store.clone(),
+                notification_store.clone(),
                 post_stream_store.clone(),
                 tag_store.clone(),
                 user_store.clone(),
@@ -148,6 +158,7 @@ impl AppState {
             ),
             file_store,
             follow_store: FollowStore::new(graph.clone(), cache.clone()),
+            notification_store,
             post_store: PostStore::new(graph, cache),
             post_stream_store,
             tag_store,
@@ -190,6 +201,12 @@ impl FromRef<AppState> for FileStore {
 impl FromRef<AppState> for FollowStore {
     fn from_ref(state: &AppState) -> Self {
         state.follow_store().clone()
+    }
+}
+
+impl FromRef<AppState> for NotificationStore {
+    fn from_ref(state: &AppState) -> Self {
+        state.notification_store().clone()
     }
 }
 

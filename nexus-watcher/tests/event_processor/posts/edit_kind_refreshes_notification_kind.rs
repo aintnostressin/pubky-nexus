@@ -2,11 +2,9 @@ use super::utils::{long_post, short_post};
 use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
+use nexus_common::models::notification::NotificationStore;
 use nexus_common::models::post::PostKind;
-use nexus_common::{
-    models::notification::{Notification, NotificationBody},
-    types::Pagination,
-};
+use nexus_common::{models::notification::NotificationBody, types::Pagination};
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{post_uri_builder, PubkyAppTag, PubkyAppUser};
 
@@ -49,7 +47,9 @@ async fn test_kind_only_edit_refreshes_notification_post_kind() -> Result<()> {
     };
     test.put(&tagger_kp, &tag.hs_path(), tag).await?;
 
-    let notifications = Notification::get_by_id(&author_id, Pagination::default())
+    let notification_store = NotificationStore::process_wide()?;
+    let notifications = notification_store
+        .list(&author_id, Pagination::default())
         .await
         .unwrap();
     assert_eq!(

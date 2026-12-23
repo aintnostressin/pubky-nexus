@@ -4,7 +4,7 @@ use super::utils::{
 use crate::event_processor::utils::watcher::{generate_post_id, HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::models::notification::{Notification, NotificationBody, PostChangedSource};
+use nexus_common::models::notification::{NotificationBody, NotificationStore, PostChangedSource};
 use nexus_common::models::post::PostStore;
 use nexus_common::models::tag::TagStore;
 use nexus_common::types::Pagination;
@@ -15,7 +15,9 @@ use pubky_social_specs::legacy_v0::{
 };
 
 async fn notifications_of(user_id: &str) -> Vec<NotificationBody> {
-    Notification::get_by_id(user_id, Pagination::default())
+    let notification_store = NotificationStore::process_wide().unwrap();
+    notification_store
+        .list(user_id, Pagination::default())
         .await
         .unwrap()
         .into_iter()

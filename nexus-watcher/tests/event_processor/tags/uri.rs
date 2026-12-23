@@ -5,7 +5,7 @@ use crate::event_processor::utils::watcher::{
 };
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::models::notification::{Notification, NotificationBody, PostChangedSource};
+use nexus_common::models::notification::{NotificationBody, NotificationStore, PostChangedSource};
 use nexus_common::types::Pagination;
 use pubky::{Keypair, ResourcePath};
 use pubky_social_specs::legacy_v0::traits::HashId;
@@ -177,20 +177,21 @@ async fn test_tagged_post_edit_notification_links_tag_uri() -> Result<()> {
     )
     .await?;
 
-    let edited: Vec<(PostChangedSource, String)> =
-        Notification::get_by_id(&tagger_id, Pagination::default())
-            .await
-            .unwrap()
-            .into_iter()
-            .filter_map(|notification| match notification.body {
-                NotificationBody::PostEdited {
-                    edit_source,
-                    linked_uri,
-                    ..
-                } => Some((edit_source, linked_uri)),
-                _ => None,
-            })
-            .collect();
+    let notification_store = NotificationStore::process_wide()?;
+    let edited: Vec<(PostChangedSource, String)> = notification_store
+        .list(&tagger_id, Pagination::default())
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|notification| match notification.body {
+            NotificationBody::PostEdited {
+                edit_source,
+                linked_uri,
+                ..
+            } => Some((edit_source, linked_uri)),
+            _ => None,
+        })
+        .collect();
     assert_eq!(
         edited,
         vec![(

@@ -8,7 +8,7 @@ use crate::event_processor::users::utils::{assert_flipped, set_user_epoch};
 use crate::event_processor::utils::watcher::{retrieve_and_handle_event_line, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::models::notification::Notification;
+use nexus_common::models::notification::NotificationStore;
 use nexus_common::models::post::PostStore;
 use nexus_common::types::Pagination;
 use nexus_watcher::events::v0_to_v1;
@@ -377,7 +377,10 @@ async fn test_replayed_flip_batch_sends_no_edit_notification_for_a_short_post_wi
     let event_handler = test.event_processor_runner.event_handler.clone();
     retrieve_and_handle_event_line(&line, &test.homeserver_id, event_handler).await?;
 
-    let notifications = Notification::get_by_id(&replier_id, Pagination::default()).await?;
+    let notification_store = NotificationStore::process_wide()?;
+    let notifications = notification_store
+        .list(&replier_id, Pagination::default())
+        .await?;
     assert!(
         notifications.is_empty(),
         "a replayed flip batch must not read as an edit, got {notifications:?}"

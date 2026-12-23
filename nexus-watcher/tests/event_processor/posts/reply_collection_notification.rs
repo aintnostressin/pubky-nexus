@@ -1,7 +1,7 @@
 use super::utils::collection_post;
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
-use nexus_common::models::notification::{Notification, NotificationBody, PostChangedSource};
+use nexus_common::models::notification::{NotificationBody, NotificationStore, PostChangedSource};
 use nexus_common::models::post::PostKind;
 use nexus_common::types::Pagination;
 use pubky::Keypair;
@@ -49,8 +49,10 @@ async fn test_reply_to_collection_notification() -> Result<()> {
     };
     let (bob_reply_id, bob_reply_path) = test.create_post(&bob_kp, &reply_post).await?;
 
+    let notification_store = NotificationStore::process_wide()?;
     // Verify that Alice gets a collection-specific reply notification
-    let notifications = Notification::get_by_id(&alice_id, Pagination::default())
+    let notifications = notification_store
+        .list(&alice_id, Pagination::default())
         .await
         .unwrap();
 
@@ -94,7 +96,8 @@ async fn test_reply_to_collection_notification() -> Result<()> {
     let mut edited_reply = reply_post.clone();
     edited_reply.content = "Watcher:ReplyToCollectionNotification:Bob:Reply:Edited".to_string();
     test.put(&bob_kp, &bob_reply_path, &edited_reply).await?;
-    let notifications = Notification::get_by_id(&alice_id, Pagination::default())
+    let notifications = notification_store
+        .list(&alice_id, Pagination::default())
         .await
         .unwrap();
     assert!(
@@ -107,7 +110,8 @@ async fn test_reply_to_collection_notification() -> Result<()> {
     );
 
     test.cleanup_post(&bob_kp, &bob_reply_path).await?;
-    let notifications = Notification::get_by_id(&alice_id, Pagination::default())
+    let notifications = notification_store
+        .list(&alice_id, Pagination::default())
         .await
         .unwrap();
     assert!(

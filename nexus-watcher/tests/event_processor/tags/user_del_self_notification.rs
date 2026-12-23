@@ -1,7 +1,8 @@
 use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::{models::notification::Notification, types::Pagination};
+use nexus_common::models::notification::NotificationStore;
+use nexus_common::types::Pagination;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{PubkyAppTag, PubkyAppUser};
 
@@ -34,7 +35,9 @@ async fn test_homeserver_self_untag_profile_no_notification() -> Result<()> {
     // Put tag (self-tag should not produce a TagProfile notification)
     test.put(&user_kp, &tag_path, tag).await?;
 
-    let notifications = Notification::get_by_id(&user_id, Pagination::default())
+    let notification_store = NotificationStore::process_wide()?;
+    let notifications = notification_store
+        .list(&user_id, Pagination::default())
         .await
         .unwrap();
     assert_eq!(
@@ -46,7 +49,8 @@ async fn test_homeserver_self_untag_profile_no_notification() -> Result<()> {
     // Delete the tag (self-untag should not produce an UntagProfile notification)
     test.del(&user_kp, &tag_path).await?;
 
-    let notifications = Notification::get_by_id(&user_id, Pagination::default())
+    let notifications = notification_store
+        .list(&user_id, Pagination::default())
         .await
         .unwrap();
     assert_eq!(

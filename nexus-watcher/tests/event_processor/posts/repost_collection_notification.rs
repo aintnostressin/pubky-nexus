@@ -1,7 +1,7 @@
 use super::utils::collection_post;
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
-use nexus_common::models::notification::{Notification, NotificationBody};
+use nexus_common::models::notification::{NotificationBody, NotificationStore};
 use nexus_common::models::post::PostKind;
 use nexus_common::types::Pagination;
 use pubky::Keypair;
@@ -52,8 +52,10 @@ async fn test_repost_collection_notification() -> Result<()> {
     };
     let (bob_repost_id, bob_repost_path) = test.create_post(&bob_kp, &bob_repost).await?;
 
+    let notification_store = NotificationStore::process_wide()?;
     // Verify that Alice gets a collection-specific repost notification
-    let notifications = Notification::get_by_id(&alice_id, Pagination::default())
+    let notifications = notification_store
+        .list(&alice_id, Pagination::default())
         .await
         .unwrap();
 

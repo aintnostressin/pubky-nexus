@@ -1,9 +1,10 @@
 use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
+use nexus_common::models::notification::NotificationStore;
 use nexus_common::models::post::PostKind;
 use nexus_common::{
-    models::notification::{Notification, NotificationBody, PostChangedSource},
+    models::notification::{NotificationBody, PostChangedSource},
     types::Pagination,
 };
 use pubky::Keypair;
@@ -65,8 +66,10 @@ async fn test_delete_tagged_post_notification() -> Result<()> {
     // User A deletes their post
     test.cleanup_post(&user_a_kp, &post_path).await?;
 
+    let notification_store = NotificationStore::process_wide()?;
     // Verify that User B receives a notification about the deletion
-    let notifications = Notification::get_by_id(&user_b_id, Pagination::default())
+    let notifications = notification_store
+        .list(&user_b_id, Pagination::default())
         .await
         .unwrap();
 

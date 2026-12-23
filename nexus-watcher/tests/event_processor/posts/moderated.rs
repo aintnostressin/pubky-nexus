@@ -7,7 +7,7 @@ use crate::event_processor::{
 };
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::models::notification::Notification;
+use nexus_common::models::notification::NotificationStore;
 use nexus_common::models::post::PostStore;
 use nexus_common::models::takedown::record_takedown;
 use nexus_common::types::Pagination;
@@ -548,7 +548,10 @@ async fn test_reply_taken_down_before_it_is_read_notifies_no_one() -> Result<()>
     reply.parent = Some(post_uri_builder(author_id.clone(), parent_id));
     test.put(&replier_kp, &reply_path, reply).await?;
 
-    let notifications = Notification::get_by_id(&author_id, Pagination::default()).await?;
+    let notification_store = NotificationStore::process_wide()?;
+    let notifications = notification_store
+        .list(&author_id, Pagination::default())
+        .await?;
     assert!(
         notifications.is_empty(),
         "nothing was written, so no one was notified: {notifications:?}"

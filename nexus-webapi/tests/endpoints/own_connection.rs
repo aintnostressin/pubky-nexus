@@ -290,3 +290,21 @@ async fn posts_by_ids_need_no_process_wide_connection() -> Result<()> {
     assert_eq!(body.as_array().map(Vec::len), Some(1), "{body}");
     Ok(())
 }
+
+#[tokio::test]
+async fn notifications_and_bootstrap_need_no_process_wide_connection() -> Result<()> {
+    let files_dir = TempDir::new()?;
+    let app = app(&files_dir).await?;
+    for path in [
+        format!("/user/{OBSERVER}/notifications"),
+        format!("/user/{OBSERVER}/notifications?types=follow"),
+        format!("/bootstrap/{OBSERVER}"),
+    ] {
+        let request = Request::get(format!("/v0{path}")).body(Body::empty())?;
+
+        let (status, body) = json_response(app.clone(), request).await?;
+
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    }
+    Ok(())
+}

@@ -1,10 +1,8 @@
 use crate::utils::{get_request, invalid_get_request};
 use anyhow::Result;
 use axum::http::StatusCode;
-use nexus_common::{
-    db::RedisOps,
-    models::notification::{Notification, NotificationBody},
-};
+use nexus_common::models::notification::NotificationBody;
+use nexus_common::utils::test_utils::put_in_sorted_set;
 use serde_json::Value;
 
 async fn env_init() {
@@ -18,11 +16,9 @@ async fn seed_follow(recipient_id: &str, follower_id: &str, timestamp: i64) -> R
         followed_by: follower_id.to_string(),
     };
     let json = serde_json::to_string(&body).unwrap();
-    Notification::put_index_sorted_set(
+    put_in_sorted_set(
         &["Notification", recipient_id],
         &[(timestamp as f64, json.as_str())],
-        None,
-        None,
     )
     .await
     .map_err(|e| anyhow::anyhow!("{e}"))
@@ -311,11 +307,9 @@ async fn test_notification_post_kind_wire_and_backcompat() -> Result<()> {
         post_uri: format!("pubky://{TEST_USER}/pub/pubky.app/posts/0000000000000"),
         post_kind: nexus_common::models::post::PostKind::Collection,
     };
-    Notification::put_index_sorted_set(
+    put_in_sorted_set(
         &["Notification", TEST_USER],
         &[(2000.0, serde_json::to_string(&new_body).unwrap().as_str())],
-        None,
-        None,
     )
     .await
     .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -324,14 +318,9 @@ async fn test_notification_post_kind_wire_and_backcompat() -> Result<()> {
     let old_json = format!(
         r#"{{"type":"tag_post","tagged_by":"{TAGGER}","tag_label":"legacy","post_uri":"pubky://{TEST_USER}/pub/pubky.app/posts/0000000000001"}}"#
     );
-    Notification::put_index_sorted_set(
-        &["Notification", TEST_USER],
-        &[(1000.0, old_json.as_str())],
-        None,
-        None,
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    put_in_sorted_set(&["Notification", TEST_USER], &[(1000.0, old_json.as_str())])
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let res = get_request(&format!("/v0/user/{TEST_USER}/notifications")).await?;
     let items = res.as_array().unwrap();
@@ -351,11 +340,9 @@ async fn test_notification_post_kind_wire_and_backcompat() -> Result<()> {
 /// Inserts one raw notification body with an explicit timestamp.
 async fn seed_body(recipient_id: &str, body: &NotificationBody, timestamp: i64) -> Result<()> {
     let json = serde_json::to_string(body).unwrap();
-    Notification::put_index_sorted_set(
+    put_in_sorted_set(
         &["Notification", recipient_id],
         &[(timestamp as f64, json.as_str())],
-        None,
-        None,
     )
     .await
     .map_err(|e| anyhow::anyhow!("{e}"))
@@ -487,7 +474,7 @@ async fn test_get_notifications_filtered_scan_cap_returns_cursor() -> Result<()>
         })
         .collect();
     let refs: Vec<(f64, &str)> = follows.iter().map(|(s, b)| (*s, b.as_str())).collect();
-    Notification::put_index_sorted_set(&["Notification", TEST_USER], &refs, None, None)
+    put_in_sorted_set(&["Notification", TEST_USER], &refs)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
@@ -544,7 +531,7 @@ async fn test_get_notifications_filtered_ties_across_chunks() -> Result<()> {
         serde_json::to_string(&reply_body(OTHER, 9)).unwrap(),
     ));
     let refs: Vec<(f64, &str)> = rows.iter().map(|(s, b)| (*s, b.as_str())).collect();
-    Notification::put_index_sorted_set(&["Notification", TEST_USER], &refs, None, None)
+    put_in_sorted_set(&["Notification", TEST_USER], &refs)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 

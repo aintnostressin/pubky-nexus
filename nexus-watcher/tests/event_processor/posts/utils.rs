@@ -1,6 +1,6 @@
 use anyhow::Result;
 use nexus_common::db::graph::Query;
-use nexus_common::models::notification::Notification;
+use nexus_common::models::notification::NotificationStore;
 use nexus_common::models::post::PostStore;
 use nexus_common::types::Pagination;
 use nexus_common::utils::test_utils::sorted_set_score;
@@ -273,7 +273,9 @@ pub fn resource_key(owner_id: &str, resource_id: &str) -> Result<ResourceKey> {
 
 /// Assert that `user_id` currently has exactly `expected` notifications.
 pub async fn assert_notification_count(user_id: &str, expected: usize, ctx: &str) {
-    let notifs = Notification::get_by_id(user_id, Pagination::default())
+    let notification_store = NotificationStore::process_wide().unwrap();
+    let notifs = notification_store
+        .list(user_id, Pagination::default())
         .await
         .unwrap();
     assert_eq!(notifs.len(), expected, "{ctx}");

@@ -3,7 +3,7 @@ use chrono::Utc;
 use nexus_common::db::kv::ScoreAction;
 use nexus_common::db::OperationOutcome;
 use nexus_common::models::event::resource_changes::{ResourceChange, ResourceChangeOp};
-use nexus_common::models::notification::Notification;
+use nexus_common::models::notification::NotificationStore;
 use nexus_common::models::post::{PostStore, PostStreamStore};
 use nexus_common::models::resource::tag::{TagResource, RESOURCE_TAG_TARGET_MAX_LENGTH};
 use nexus_common::models::tag::{TagStore, Tagged};
@@ -205,6 +205,7 @@ async fn put_sync_post(
     let tags = TagStore::process_wide()?;
     let tagged = Tagged::post(&author_id, post_id);
     let posts = PostStore::process_wide()?;
+    let notification_store = NotificationStore::process_wide()?;
     match tags
         .put_to_graph(
             &tagger_user_id,
@@ -275,7 +276,7 @@ async fn put_sync_post(
                 // Kind lookup rides the join, not the critical path before it.
                 async {
                     let tagged_post_kind = post_kind(&author_id, post_id).await?;
-                    Notification::new_post_tag(
+                    notification_store.new_post_tag(
                         &tagger_user_id,
                         &author_id,
                         tag_label,
@@ -323,6 +324,7 @@ async fn put_sync_user(
     let users = UserStore::process_wide()?;
     let tags = TagStore::process_wide()?;
     let tagged = Tagged::User(&tagged_user_id);
+    let notification_store = NotificationStore::process_wide()?;
     match tags
         .put_to_graph(
             &tagger_user_id,
@@ -366,7 +368,7 @@ async fn put_sync_user(
                 // Add tagger to the user taggers list
                 tags.add_tagger(tagged, tag_label, &tagger_user_id),
                 // Save new notification
-                Notification::new_user_tag(&tagger_user_id, &tagged_user_id, tag_label),
+                notification_store.new_user_tag(&tagger_user_id, &tagged_user_id, tag_label),
                 // Add tag to search index
                 tags.add_labels(tag_label_slice)
             );
@@ -521,6 +523,7 @@ async fn del_sync_user(
 ) -> Result<(), EventProcessorError> {
     let users = UserStore::process_wide()?;
     let tagged = Tagged::User(tagged_id);
+    let notification_store = NotificationStore::process_wide()?;
     let indexing_results = nexus_common::traced_join!(
         tracing::info_span!("index.delete", phase = "tag_user");
         // Guarded: Decrement label count to the user profile tag
@@ -538,7 +541,7 @@ async fn del_sync_user(
         // Guarded: notification
         async {
             if tagger_in_index {
-                Notification::new_user_untag(&tagger_id, tagged_id, tag_label).await?;
+                notification_store.new_user_untag(&tagger_id, tagged_id, tag_label).await?;
             }
             Ok::<(), EventProcessorError>(())
         }
@@ -567,6 +570,7 @@ async fn del_sync_post(
     let tagged = Tagged::post(author_id, post_id);
 
     let posts = PostStore::process_wide()?;
+    let notification_store = NotificationStore::process_wide()?;
     let indexing_results = nexus_common::traced_join!(
         tracing::info_span!("index.delete", phase = "tag_post");
         async {
@@ -601,7 +605,7 @@ async fn del_sync_post(
         async {
             if tagger_in_index {
                 let tagged_post_kind = post_kind(author_id, post_id).await?;
-                Notification::new_post_untag(
+                notification_store.new_post_untag(
                     &tagger_id,
                     author_id,
                     tag_label,

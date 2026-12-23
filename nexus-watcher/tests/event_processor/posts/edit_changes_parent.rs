@@ -6,7 +6,7 @@ use super::utils::{
 use crate::event_processor::users::utils::find_user_counts;
 use crate::event_processor::utils::watcher::{retrieve_and_handle_event_line, WatcherTest};
 use anyhow::Result;
-use nexus_common::models::notification::{Notification, NotificationBody};
+use nexus_common::models::notification::{NotificationBody, NotificationStore};
 use nexus_common::models::post::{PostParent, PostStore};
 use nexus_common::types::Pagination;
 use nexus_watcher::events::retry::RetryScheduler;
@@ -317,7 +317,9 @@ async fn test_delete_after_a_rejected_parent_edit_cleans_up_as_a_root_post() -> 
         p_engagement_before,
         "P's engagement score must not move"
     );
-    let deleted = Notification::get_by_id(&parent_author_id, Pagination::default())
+    let notification_store = NotificationStore::process_wide()?;
+    let deleted = notification_store
+        .list(&parent_author_id, Pagination::default())
         .await?
         .into_iter()
         .filter(|notification| matches!(notification.body, NotificationBody::PostDeleted { .. }))

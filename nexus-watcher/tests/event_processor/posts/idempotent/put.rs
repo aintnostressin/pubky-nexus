@@ -6,7 +6,7 @@ use crate::event_processor::posts::utils::{
 use crate::event_processor::users::utils::find_user_counts;
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
-use nexus_common::models::notification::Notification;
+use nexus_common::models::notification::NotificationStore;
 use nexus_common::models::post::PostStore;
 use nexus_common::types::Pagination;
 use nexus_common::utils::test_utils::default_ingestor_tests;
@@ -704,7 +704,10 @@ async fn test_post_put_recovery_keeps_a_delivered_notification_timestamp() -> Re
 
     let post = short_post(format!("Hello pubky{bob_id} — a mention"));
     let (post_id, _post_path) = test.create_post(&alice_kp, &post).await?;
-    let delivered = Notification::get_by_id(&bob_id, Pagination::default()).await?;
+    let notification_store = NotificationStore::process_wide()?;
+    let delivered = notification_store
+        .list(&bob_id, Pagination::default())
+        .await?;
     assert_eq!(delivered.len(), 1, "the mention was delivered");
 
     // Redis lost the post but kept Bob's notification.
@@ -720,7 +723,9 @@ async fn test_post_put_recovery_keeps_a_delivered_notification_timestamp() -> Re
     )
     .await?;
 
-    let after = Notification::get_by_id(&bob_id, Pagination::default()).await?;
+    let after = notification_store
+        .list(&bob_id, Pagination::default())
+        .await?;
     assert_eq!(after.len(), 1, "recovery adds no second mention");
     assert_eq!(
         after[0].timestamp, delivered[0].timestamp,
@@ -781,7 +786,10 @@ async fn assert_recovery_keeps_parent_notification_timestamp(is_reply: bool) -> 
     };
     let (child_id, _child_path) = test.create_post(&bob_kp, &child).await?;
 
-    let delivered = Notification::get_by_id(&alice_id, Pagination::default()).await?;
+    let notification_store = NotificationStore::process_wide()?;
+    let delivered = notification_store
+        .list(&alice_id, Pagination::default())
+        .await?;
     assert_eq!(delivered.len(), 1, "the {label} notification was delivered");
 
     // Redis lost Bob's post but kept Alice's notification.
@@ -802,7 +810,9 @@ async fn assert_recovery_keeps_parent_notification_timestamp(is_reply: bool) -> 
     )
     .await?;
 
-    let after = Notification::get_by_id(&alice_id, Pagination::default()).await?;
+    let after = notification_store
+        .list(&alice_id, Pagination::default())
+        .await?;
     assert_eq!(
         after.len(),
         1,

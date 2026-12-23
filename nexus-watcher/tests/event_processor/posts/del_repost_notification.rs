@@ -1,8 +1,9 @@
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
+use nexus_common::models::notification::NotificationStore;
 use nexus_common::models::post::PostKind;
 use nexus_common::{
-    models::notification::{Notification, NotificationBody, PostChangedSource},
+    models::notification::{NotificationBody, PostChangedSource},
     types::Pagination,
 };
 use pubky::Keypair;
@@ -64,8 +65,10 @@ async fn test_delete_post_that_reposted_notification() -> Result<()> {
     // Delete the repost
     test.cleanup_post(&reposter_kp, &repost_path).await?;
 
+    let notification_store = NotificationStore::process_wide()?;
     // Verify that the poster gets the correct notification
-    let notifications = Notification::get_by_id(&poster_id, Pagination::default())
+    let notifications = notification_store
+        .list(&poster_id, Pagination::default())
         .await
         .unwrap();
 

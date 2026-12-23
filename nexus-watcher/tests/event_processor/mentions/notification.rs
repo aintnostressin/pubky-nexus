@@ -1,10 +1,8 @@
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
+use nexus_common::models::notification::NotificationStore;
 use nexus_common::models::post::PostKind;
-use nexus_common::{
-    models::notification::{Notification, NotificationBody},
-    types::Pagination,
-};
+use nexus_common::{models::notification::NotificationBody, types::Pagination};
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{PubkyAppPost, PubkyAppPostKind, PubkyAppUser};
 
@@ -65,8 +63,10 @@ async fn test_homeserver_mentions_notifications() -> Result<()> {
 
     let (post_id, post_path) = test.create_post(&author_kp, &post).await?;
 
+    let notification_store = NotificationStore::process_wide()?;
     // Check if mentioned User 1 received a Mention notification
-    let notifications_1 = Notification::get_by_id(&mentioned_user_1_id, Pagination::default())
+    let notifications_1 = notification_store
+        .list(&mentioned_user_1_id, Pagination::default())
         .await
         .unwrap();
     assert_eq!(
@@ -101,7 +101,8 @@ async fn test_homeserver_mentions_notifications() -> Result<()> {
     }
 
     // Check if mentioned User 2 received a Mention notification
-    let notifications_2 = Notification::get_by_id(&mentioned_user_2_id, Pagination::default())
+    let notifications_2 = notification_store
+        .list(&mentioned_user_2_id, Pagination::default())
         .await
         .unwrap();
     assert_eq!(

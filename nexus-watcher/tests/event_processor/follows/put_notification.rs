@@ -1,9 +1,7 @@
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
-use nexus_common::{
-    models::notification::{Notification, NotificationBody},
-    types::Pagination,
-};
+use nexus_common::models::notification::NotificationStore;
+use nexus_common::{models::notification::NotificationBody, types::Pagination};
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::PubkyAppUser;
 
@@ -38,8 +36,10 @@ async fn test_homeserver_follow_notification() -> Result<()> {
     // Step 3: Follower follows the followee
     test.create_follow(&follower_kp, &followee_id).await?;
 
+    let notification_store = NotificationStore::process_wide()?;
     // Verify the followee gets a "New Follow" notification
-    let notifications = Notification::get_by_id(&followee_id, Pagination::default())
+    let notifications = notification_store
+        .list(&followee_id, Pagination::default())
         .await
         .unwrap();
 
@@ -64,7 +64,8 @@ async fn test_homeserver_follow_notification() -> Result<()> {
     test.create_follow(&followee_kp, &follower_id).await?;
 
     // Verify the follower gets a "New Friend" notification
-    let notifications_follower = Notification::get_by_id(&follower_id, Pagination::default())
+    let notifications_follower = notification_store
+        .list(&follower_id, Pagination::default())
         .await
         .unwrap();
 

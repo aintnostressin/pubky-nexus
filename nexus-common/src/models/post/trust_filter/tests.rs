@@ -84,6 +84,7 @@ mod live {
     use crate::models::bootstrap::{AttachmentFiles, ViewType};
     use crate::models::error::ModelResult;
     use crate::models::file::FileStore;
+    use crate::models::notification::NotificationStore;
     use crate::models::post::PostKind;
     use crate::models::post::{KindFilter, PostStreamInput, PostStreamStore, StreamSource};
     use crate::models::tag::TagStore;
@@ -678,6 +679,7 @@ mod live {
         let rank = rank.ok_or("the fixture ranks the newest post's author")?;
         let bootstrap = BootstrapService::new(
             FileStore::new(get_neo4j_graph()?),
+            NotificationStore::process_wide()?,
             PostStreamStore::process_wide()?,
             TagStore::process_wide()?,
             UserStore::process_wide()?,

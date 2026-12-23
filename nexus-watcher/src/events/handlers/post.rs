@@ -7,7 +7,9 @@ use nexus_common::db::{
     exec_single_row, execute_graph_operation, fetch_key_from_graph, OperationOutcome,
 };
 use nexus_common::models::event::resource_changes::ResourceChange;
-use nexus_common::models::notification::{Notification, PostChangedSource, PostChangedType};
+use nexus_common::models::notification::{
+    NotificationStore, PostChange, PostChangedSource, PostChangedType,
+};
 use nexus_common::models::post::{
     collection_item_keys, PostCounts, PostDetails, PostParent, PostParents, PostRelationships,
     PostStore,
@@ -427,6 +429,7 @@ async fn sync_put_details(
     // Use that index wrapper to add a post reply
     let mut reply_parent_post_key_wrapper: Option<(String, String)> = None;
 
+    let notification_store = NotificationStore::process_wide()?;
     // PHASE 2: Process POST REPLIES indexes
     if let Some(PostParent {
         uri: replied_uri_str,
@@ -467,7 +470,7 @@ async fn sync_put_details(
             ),
             async {
                 let parent_kind = post_kind(&parent_author_id, &parent_post_id).await?;
-                Notification::new_post_reply(
+                notification_store.new_post_reply(
                     &author_id,
                     &replied_uri_str,
                     &post_details.uri,
@@ -515,7 +518,7 @@ async fn sync_put_details(
             },
             async {
                 let embed_kind = post_kind(&parent_author_id, &parent_post_id).await?;
-                Notification::new_repost(
+                notification_store.new_repost(
                     &author_id,
                     &reposted_uri_str,
                     &post_details.uri,
@@ -590,6 +593,7 @@ async fn recover_post_index_state(
             )
         })?;
 
+    let notification_store = NotificationStore::process_wide()?;
     // Invalidate the replies/reposts cache of any parent this post points at, so
     // the next read recomputes those counts from the now-durable graph edges.
     // Invalidate-only is sufficient and safe on missing keys. Run before the child
@@ -616,23 +620,25 @@ async fn recover_post_index_state(
 
             let parent_kind = post_kind(&key.owner_id, &key.resource_id).await?;
             if is_reply {
-                Notification::new_post_reply(
-                    author_id,
-                    &parent_uri,
-                    &post_details.uri,
-                    &key.owner_id,
-                    parent_kind,
-                )
-                .await?;
+                notification_store
+                    .new_post_reply(
+                        author_id,
+                        &parent_uri,
+                        &post_details.uri,
+                        &key.owner_id,
+                        parent_kind,
+                    )
+                    .await?;
             } else {
-                Notification::new_repost(
-                    author_id,
-                    &parent_uri,
-                    &post_details.uri,
-                    &key.owner_id,
-                    parent_kind,
-                )
-                .await?;
+                notification_store
+                    .new_repost(
+                        author_id,
+                        &parent_uri,
+                        &post_details.uri,
+                        &key.owner_id,
+                        parent_kind,
+                    )
+                    .await?;
             }
         }
     }
@@ -705,28 +711,35 @@ async fn sync_edit(
         PostChangedType::Edited => post_details.kind,
     };
 
+    let notification_store = NotificationStore::process_wide()?;
     // Send notifications to users who interacted with the post
-    Notification::changed_post(
-        &author_id,
-        &post_id,
-        &post_details.uri,
-        &change_type,
-        changed_kind,
-    )
-    .await?;
+    notification_store
+        .changed_post(
+            &author_id,
+            &post_id,
+            PostChange {
+                uri: &post_details.uri,
+                changed_type: change_type.clone(),
+                post_kind: changed_kind,
+            },
+        )
+        .await?;
 
     // Handle "A reply to your post was edited/deleted"
     if let Some(parent) = replied {
-        Notification::post_children_changed(
-            &author_id,
-            &parent.uri,
-            &parent.key.owner_id,
-            &post_details.uri,
-            PostChangedSource::Reply,
-            &change_type,
-            changed_kind,
-        )
-        .await?;
+        notification_store
+            .post_children_changed(
+                &author_id,
+                &parent.uri,
+                &parent.key.owner_id,
+                PostChangedSource::Reply,
+                PostChange {
+                    uri: &post_details.uri,
+                    changed_type: change_type,
+                    post_kind: changed_kind,
+                },
+            )
+            .await?;
     };
 
     Ok(())
@@ -778,13 +791,15 @@ async fn put_mentioned_relationships_for_prefix(
     prefix: &str,
     post_kind: PostKind,
 ) -> Result<(), EventProcessorError> {
+    let notification_store = NotificationStore::process_wide()?;
     for pubky_id in find_mentioned_ids(content, prefix) {
         // Create the MENTIONED relationship in the graph
         let query = queries::put::create_mention_relationship(author_id, post_id, &pubky_id);
         exec_single_row(query).await?;
 
-        let maybe_mentioned_id =
-            Notification::new_mention(author_id, &pubky_id, post_uri, post_kind).await?;
+        let maybe_mentioned_id = notification_store
+            .new_mention(author_id, &pubky_id, post_uri, post_kind)
+            .await?;
         if let Some(mentioned_user_id) = maybe_mentioned_id {
             relationships.mentioned.push(mentioned_user_id);
         }
@@ -986,6 +1001,7 @@ pub async fn sync_del(
     // before the node is gone lets a concurrent read recache the pre-delete count.
     let mut parents_to_invalidate: Vec<[String; 2]> = Vec::new();
 
+    let notification_store = NotificationStore::process_wide()?;
     // PHASE 2: Process POST REPLIES indexes
     // Decrement counts for parent post if replied
     if let Some(PostParent {
@@ -1020,14 +1036,16 @@ pub async fn sync_del(
             // prevent duplicate notifications on retry.
             async {
                 if run_once {
-                    Notification::post_children_changed(
+                    notification_store.post_children_changed(
                         &author_id,
                         &replied_uri_str,
                         &parent_user_id,
-                        &deleted_uri,
                         PostChangedSource::Reply,
-                        &PostChangedType::Deleted,
-                        deleted_kind,
+                        PostChange {
+                            uri: &deleted_uri,
+                            changed_type: PostChangedType::Deleted,
+                            post_kind: deleted_kind,
+                        },
                     )
                     .await?;
                 }
@@ -1070,14 +1088,16 @@ pub async fn sync_del(
             // Notification "a repost of your post was deleted", guarded.
             async {
                 if run_once {
-                    Notification::post_children_changed(
+                    notification_store.post_children_changed(
                         &author_id,
                         &reposted_uri_str,
                         &parent_user_id,
-                        &deleted_uri,
                         PostChangedSource::Repost,
-                        &PostChangedType::Deleted,
-                        deleted_kind,
+                        PostChange {
+                            uri: &deleted_uri,
+                            changed_type: PostChangedType::Deleted,
+                            post_kind: deleted_kind,
+                        },
                     )
                     .await?;
                 }

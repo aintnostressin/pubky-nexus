@@ -3,7 +3,7 @@ use crate::event_processor::users::utils::find_user_counts;
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
 use nexus_common::{
-    models::{follow::FollowStore, notification::Notification},
+    models::{follow::FollowStore, notification::NotificationStore},
     types::Pagination,
     utils::test_utils::default_ingestor_tests,
 };
@@ -65,8 +65,11 @@ async fn test_follow_put_idempotent() -> Result<()> {
         "Followee should be in follower's following set"
     );
 
+    let notification_store = NotificationStore::process_wide()?;
     // Count notifications before retry
-    let notifications_before = Notification::get_by_id(&followee_id, Pagination::default()).await?;
+    let notifications_before = notification_store
+        .list(&followee_id, Pagination::default())
+        .await?;
     let notification_count_before = notifications_before.len();
 
     // Simulate retry: call sync_put directly with the same follower/followee
@@ -99,7 +102,9 @@ async fn test_follow_put_idempotent() -> Result<()> {
     );
 
     // Verify no duplicate notifications
-    let notifications_after = Notification::get_by_id(&followee_id, Pagination::default()).await?;
+    let notifications_after = notification_store
+        .list(&followee_id, Pagination::default())
+        .await?;
     assert_eq!(
         notifications_after.len(),
         notification_count_before,
@@ -207,7 +212,10 @@ async fn test_follow_put_recovers_missing_indexes() -> Result<()> {
 
     // Record counters and notifications before recovery
     let counts_before = find_user_counts(&followee_id).await;
-    let notifications_before = Notification::get_by_id(&followee_id, Pagination::default()).await?;
+    let notification_store = NotificationStore::process_wide()?;
+    let notifications_before = notification_store
+        .list(&followee_id, Pagination::default())
+        .await?;
 
     // Simulate retry: sync_put hits Updated (graph edge exists) and runs recovery
     let follower_pubky = PubkyId::from(follower_kp.clone());
@@ -234,7 +242,9 @@ async fn test_follow_put_recovers_missing_indexes() -> Result<()> {
     );
 
     // Verify no duplicate notifications
-    let notifications_after = Notification::get_by_id(&followee_id, Pagination::default()).await?;
+    let notifications_after = notification_store
+        .list(&followee_id, Pagination::default())
+        .await?;
     assert_eq!(
         notifications_before.len(),
         notifications_after.len(),

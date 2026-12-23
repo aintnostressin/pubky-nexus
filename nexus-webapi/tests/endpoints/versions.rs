@@ -8,11 +8,11 @@
 //! and the label on every route that takes one, alone or in a `tags=` list.
 
 use crate::utils::{get_request, host_url, invalid_get_request, post_request};
+use nexus_common::utils::test_utils::put_in_sorted_set;
 
 use anyhow::Result;
 use axum::http::StatusCode;
-use nexus_common::db::RedisOps;
-use nexus_common::models::notification::{Notification, NotificationBody};
+use nexus_common::models::notification::NotificationBody;
 use nexus_common::models::post::PostKind;
 use nexus_common::models::tag::TagStore;
 use nexus_webapi::routes::v0::endpoints::{V0_PREFIX, V1_PREFIX};
@@ -100,7 +100,7 @@ async fn seed_parity_notifications() -> Result<()> {
         .enumerate()
         .map(|(i, body)| ((i as f64 + 1.0) * 1000.0, body.as_str()))
         .collect();
-    Notification::put_index_sorted_set(&["Notification", NOTIFIED_USER], &members, None, None)
+    put_in_sorted_set(&["Notification", NOTIFIED_USER], &members)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))
 }
@@ -331,15 +331,13 @@ async fn test_notifications_name_the_post_kind_per_version() -> Result<()> {
     let legacy = format!(
         r#"{{"type":"tag_post","tagged_by":"{REPLIER}","tag_label":"legacy","post_uri":"pubky://{RECIPIENT}/pub/pubky.app/posts/0000000000001"}}"#
     );
-    Notification::put_index_sorted_set(
+    put_in_sorted_set(
         &["Notification", RECIPIENT],
         &[
             (3000.0, serde_json::to_string(&reply)?.as_str()),
             (2000.0, serde_json::to_string(&mention)?.as_str()),
             (1000.0, legacy.as_str()),
         ],
-        None,
-        None,
     )
     .await
     .map_err(|e| anyhow::anyhow!("{e}"))?;

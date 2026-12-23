@@ -4,7 +4,7 @@ use crate::db::kv::SortOrder;
 use crate::models::bootstrap::{AttachmentFiles, Bootstrap, ViewType};
 use crate::models::error::ModelResult;
 use crate::models::file::{FileDetails, FileStore};
-use crate::models::notification::Notification;
+use crate::models::notification::NotificationStore;
 use crate::models::post::{PostStream, PostStreamInput, PostStreamStore, StreamSource};
 use crate::models::tag::{TagStore, TaggedType};
 use crate::models::user::{UserStore, UserStreamStore};
@@ -22,6 +22,7 @@ pub const BOOTSTRAP_HOT_TAGS_LIMIT: usize = 5;
 #[derive(Clone)]
 pub struct BootstrapService {
     file_store: FileStore,
+    notification_store: NotificationStore,
     post_stream_store: PostStreamStore,
     tag_store: TagStore,
     user_store: UserStore,
@@ -31,6 +32,7 @@ pub struct BootstrapService {
 impl BootstrapService {
     pub fn new(
         file_store: FileStore,
+        notification_store: NotificationStore,
         post_stream_store: PostStreamStore,
         tag_store: TagStore,
         user_store: UserStore,
@@ -38,6 +40,7 @@ impl BootstrapService {
     ) -> Self {
         Self {
             file_store,
+            notification_store,
             post_stream_store,
             tag_store,
             user_store,
@@ -121,7 +124,8 @@ impl BootstrapService {
             .await?;
 
         // Add user's notifications
-        Self::add_notifications(&mut bootstrap, maybe_viewer_id).await?;
+        self.add_notifications(&mut bootstrap, maybe_viewer_id)
+            .await?;
 
         Ok(bootstrap)
     }
@@ -262,18 +266,21 @@ impl BootstrapService {
     }
 
     async fn add_notifications(
+        &self,
         bootstrap: &mut Bootstrap,
         maybe_viewer_id: Option<&str>,
     ) -> ModelResult<()> {
         if let Some(viewer_id) = maybe_viewer_id {
-            bootstrap.notifications = Notification::get_by_id(
-                viewer_id,
-                Pagination {
-                    limit: Some(BOOTSTRAP_NOTIFICATIONS_LIMIT),
-                    ..Default::default()
-                },
-            )
-            .await?;
+            bootstrap.notifications = self
+                .notification_store
+                .list(
+                    viewer_id,
+                    Pagination {
+                        limit: Some(BOOTSTRAP_NOTIFICATIONS_LIMIT),
+                        ..Default::default()
+                    },
+                )
+                .await?;
         }
         Ok(())
     }

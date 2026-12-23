@@ -2681,7 +2681,7 @@ async fn a_deleted_posts_view_names_no_relationships() -> Result<()> {
 #[tokio_shared_rt::test(shared)]
 async fn a_put_between_a_half_done_delete_and_its_retry_runs_no_step_twice() -> Result<()> {
     use super::posts::utils::{check_member_total_engagement_user_posts, short_post, test_user};
-    use nexus_common::models::notification::{Notification, NotificationBody};
+    use nexus_common::models::notification::{NotificationBody, NotificationStore};
     use pubky_social_specs::legacy_v0::{
         post_uri_builder, PubkyAppPost, PubkyAppPostEmbed, PubkyAppPostKind,
     };
@@ -2718,11 +2718,13 @@ async fn a_put_between_a_half_done_delete_and_its_retry_runs_no_step_twice() -> 
         check_member_total_engagement_user_posts(&root_key).await?,
         Some(1)
     );
+    let notification_store = NotificationStore::process_wide()?;
     // The "a reply was deleted" notices, by time: a second send of the same notice keeps one
     // entry under a new time.
     let deleted_notices = || async {
         anyhow::Ok(
-            Notification::get_by_id(&parent_author, Pagination::default())
+            notification_store
+                .list(&parent_author, Pagination::default())
                 .await?
                 .into_iter()
                 .filter(|n| matches!(n.body, NotificationBody::PostDeleted { .. }))

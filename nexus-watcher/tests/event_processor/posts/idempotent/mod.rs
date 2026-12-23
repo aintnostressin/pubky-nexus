@@ -9,11 +9,11 @@ use crate::event_processor::posts::utils::{
     check_member_user_post_timeline,
 };
 use anyhow::Result;
+use nexus_common::db::exec_single_row;
 use nexus_common::db::graph::Query;
 use nexus_common::db::kv::ScoreAction;
-use nexus_common::db::{exec_single_row, RedisOps};
-use nexus_common::models::notification::Notification;
 use nexus_common::models::post::PostStore;
+use nexus_common::utils::test_utils::replace_sorted_set;
 
 mod del;
 mod put;
@@ -26,7 +26,7 @@ mod recache;
 /// Drop every notification of `user_id`, as if the attempt that wrote a post to
 /// the graph had stopped before sending them (#1149).
 pub(super) async fn clear_notifications(user_id: &str) -> Result<()> {
-    Notification::replace_index_sorted_set(&["Notification", user_id], &[], None, None).await?;
+    replace_sorted_set(&["Notification", user_id], &[]).await?;
     Ok(())
 }
 

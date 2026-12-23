@@ -1,7 +1,7 @@
 use crate::event_processor::users::utils::find_user_counts;
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
-use nexus_common::models::notification::{Notification, NotificationBody};
+use nexus_common::models::notification::{NotificationBody, NotificationStore};
 use nexus_common::models::user::UserStore;
 use nexus_common::types::Pagination;
 use pubky::Keypair;
@@ -125,7 +125,9 @@ async fn test_homeserver_sequential_unfollow() -> Result<()> {
         "Danonino should be following Followee"
     );
 
-    let notifications_danonino = Notification::get_by_id(&danonino_id, Pagination::default())
+    let notification_store = NotificationStore::process_wide()?;
+    let notifications_danonino = notification_store
+        .list(&danonino_id, Pagination::default())
         .await
         .unwrap();
 

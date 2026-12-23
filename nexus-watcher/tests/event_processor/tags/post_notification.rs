@@ -2,11 +2,9 @@ use super::utils::find_post_tag;
 use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
+use nexus_common::models::notification::NotificationStore;
 use nexus_common::models::post::PostKind;
-use nexus_common::{
-    models::notification::{Notification, NotificationBody},
-    types::Pagination,
-};
+use nexus_common::{models::notification::NotificationBody, types::Pagination};
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{post_uri_builder, PubkyAppPost, PubkyAppTag, PubkyAppUser};
 
@@ -74,8 +72,10 @@ async fn test_homeserver_tag_post_notification() -> Result<()> {
     assert_eq!(post_tag.taggers_count, 1);
     assert_eq!(post_tag.taggers[0], tagger_id);
 
+    let notification_store = NotificationStore::process_wide()?;
     // Check if the author of the post has a new notification
-    let notifications = Notification::get_by_id(&author_id, Pagination::default())
+    let notifications = notification_store
+        .list(&author_id, Pagination::default())
         .await
         .unwrap();
     assert_eq!(

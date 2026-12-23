@@ -2,7 +2,7 @@ use super::utils::find_post_details;
 use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::models::notification::Notification;
+use nexus_common::models::notification::NotificationStore;
 use nexus_common::models::post::PostStore;
 use nexus_common::types::Pagination;
 use pubky::Keypair;
@@ -122,7 +122,9 @@ async fn test_lock_only_edit_sends_no_notification() -> Result<()> {
     // Lock-only change (content unchanged): must not notify the tagger.
     post.lock = Some("pubky://lockserver.example/pub/pubky.app/locks/abc".to_string());
     test.put(&author_kp, &post_path, &post).await?;
-    let after_lock = Notification::get_by_id(&tagger_id, Pagination::default())
+    let notification_store = NotificationStore::process_wide()?;
+    let after_lock = notification_store
+        .list(&tagger_id, Pagination::default())
         .await
         .unwrap();
     assert!(
@@ -133,7 +135,8 @@ async fn test_lock_only_edit_sends_no_notification() -> Result<()> {
     // Content edit: the notification path still works.
     post.content = "Lock notif test (edited)".to_string();
     test.put(&author_kp, &post_path, &post).await?;
-    let after_edit = Notification::get_by_id(&tagger_id, Pagination::default())
+    let after_edit = notification_store
+        .list(&tagger_id, Pagination::default())
         .await
         .unwrap();
     assert_eq!(

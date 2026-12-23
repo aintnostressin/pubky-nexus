@@ -14,7 +14,7 @@ use nexus_common::db::PubkyConnector;
 use nexus_common::media::file_folder;
 use nexus_common::models::follow::FollowStore;
 use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
-use nexus_common::models::notification::Notification;
+use nexus_common::models::notification::NotificationStore;
 use nexus_common::models::post::{PostStore, PostStreamStore, PostView};
 use nexus_common::models::tag::TagDetails;
 use nexus_common::models::user::{Epoch, UserIngestor, UserStore, UserView};
@@ -553,7 +553,9 @@ pub async fn following(user: &User) -> Result<Vec<String>> {
 /// moves that entry's time to the latest; a reply, repost or mention issued again keeps its
 /// first time, so it shows no change at all.
 pub async fn notifications(user: &User) -> Result<Vec<(i64, Value)>> {
-    let list = Notification::get_by_id(&user.id(), Pagination::default())
+    let notification_store = NotificationStore::process_wide()?;
+    let list = notification_store
+        .list(&user.id(), Pagination::default())
         .await
         .map_err(|e| anyhow!("{e}"))?;
     list.into_iter()

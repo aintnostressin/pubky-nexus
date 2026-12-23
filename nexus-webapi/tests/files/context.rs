@@ -1,5 +1,6 @@
 //! The API runs on any [`WebApiContext`], and a route asks it only for what it uses.
 
+use nexus_common::models::notification::NotificationStore;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -33,6 +34,9 @@ impl WebApiContext for OnlyFiles {
         &self.0
     }
     fn follow_store(&self) -> &FollowStore {
+        unimplemented!()
+    }
+    fn notification_store(&self) -> &NotificationStore {
         unimplemented!()
     }
     fn post_store(&self) -> &PostStore {

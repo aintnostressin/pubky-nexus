@@ -3,11 +3,9 @@ use crate::event_processor::users::utils::find_user_counts;
 use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
+use nexus_common::models::notification::NotificationStore;
 use nexus_common::{
-    models::{
-        notification::Notification,
-        tag::{TagPage, TagStore, Tagged},
-    },
+    models::tag::{TagPage, TagStore, Tagged},
     types::Pagination,
 };
 use pubky::Keypair;
@@ -218,7 +216,9 @@ async fn test_homeserver_multi_user_tags() -> Result<()> {
         assert_eq!(user_counts.tagged, 0);
     }
 
-    let notifications = Notification::get_by_id(tagged_id, Pagination::default())
+    let notification_store = NotificationStore::process_wide()?;
+    let notifications = notification_store
+        .list(tagged_id, Pagination::default())
         .await
         .unwrap();
     assert_eq!(

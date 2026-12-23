@@ -16,7 +16,7 @@ use nexus_common::db::graph::Query;
 use nexus_common::db::kv::AuthorFilter;
 use nexus_common::db::{exec_single_row, fetch_key_from_graph};
 use nexus_common::models::event::EventLine;
-use nexus_common::models::notification::{Notification, NotificationBody, PostChangedSource};
+use nexus_common::models::notification::{NotificationBody, NotificationStore, PostChangedSource};
 use nexus_common::models::post::{PostStore, PostStreamStore};
 use nexus_common::models::user::{Epoch, UserStore};
 use nexus_common::types::Pagination;
@@ -365,7 +365,10 @@ async fn test_flip_keeps_edit_and_reply_delete_notifications() -> Result<()> {
         )
         .await?;
 
-    let notifications = Notification::get_by_id(&replier_id, Pagination::default()).await?;
+    let notification_store = NotificationStore::process_wide()?;
+    let notifications = notification_store
+        .list(&replier_id, Pagination::default())
+        .await?;
     assert_eq!(notifications.len(), 1, "the replier is told of the edit");
     match &notifications[0].body {
         NotificationBody::PostEdited {
@@ -384,7 +387,9 @@ async fn test_flip_keeps_edit_and_reply_delete_notifications() -> Result<()> {
     // The replier, still at `v0`, deletes the reply
     test.cleanup_post(&replier_kp, &reply_path).await?;
 
-    let notifications = Notification::get_by_id(&author_id, Pagination::default()).await?;
+    let notifications = notification_store
+        .list(&author_id, Pagination::default())
+        .await?;
     assert_eq!(
         notifications.len(),
         2,

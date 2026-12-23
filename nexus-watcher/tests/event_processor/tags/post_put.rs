@@ -8,7 +8,7 @@ use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
 use nexus_common::models::event::EventLine;
-use nexus_common::models::notification::Notification;
+use nexus_common::models::notification::NotificationStore;
 use nexus_common::models::post::PostStore;
 use nexus_common::models::tag::search::PrefixFold;
 use nexus_common::models::tag::{TagPage, TagStore, Tagged};
@@ -137,10 +137,12 @@ async fn test_homeserver_put_tag_post() -> Result<()> {
     );
     assert_eq!(total_engagement.unwrap(), 1);
 
+    let notification_store = NotificationStore::process_wide()?;
     // Assert if the author user does not have a new notification
     // Self-tagging posts should not trigger notifications.
     // Sorted:Notification:user_id
-    let notifications = Notification::get_by_id(&tagger_user_id, Pagination::default())
+    let notifications = notification_store
+        .list(&tagger_user_id, Pagination::default())
         .await
         .unwrap();
     assert_eq!(

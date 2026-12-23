@@ -1,8 +1,9 @@
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
+use nexus_common::models::notification::NotificationStore;
 use nexus_common::models::post::PostKind;
 use nexus_common::{
-    models::notification::{Notification, NotificationBody, PostChangedSource},
+    models::notification::{NotificationBody, PostChangedSource},
     types::Pagination,
 };
 use pubky::Keypair;
@@ -67,8 +68,10 @@ async fn test_edit_reposted_post_notification() -> Result<()> {
     // Overwrite existing post in the homeserver for the edited one
     test.put(&user_a_kp, &post_path, &post).await?;
 
+    let notification_store = NotificationStore::process_wide()?;
     // Verify that User B receives a notification about the edit
-    let notifications = Notification::get_by_id(&user_b_id, Pagination::default())
+    let notifications = notification_store
+        .list(&user_b_id, Pagination::default())
         .await
         .unwrap();
 
