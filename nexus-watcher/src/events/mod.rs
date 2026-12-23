@@ -17,7 +17,7 @@ use crate::errors::EventProcessorError;
 use crate::homeserver::HomeserverClient;
 use crate::service::indexer::HsMapping;
 use crate::METER_NAME;
-use nexus_common::models::takedown::is_taken_down;
+use nexus_common::models::takedown::TakedownStore;
 use nexus_common::WatcherConfig;
 use opentelemetry::{global, metrics::Counter};
 use pubky::PubkyResource;
@@ -432,7 +432,8 @@ pub async fn remove_if_taken_down(
     ingestor: &UserIngestor,
 ) -> Result<bool, EventProcessorError> {
     let key = route::takedown_key(uri).unwrap_or_else(|_| uri.to_string());
-    if !is_taken_down(&key).await? {
+    let takedown_store = TakedownStore::process_wide()?;
+    if !takedown_store.is_taken_down(&key).await? {
         return Ok(false);
     }
     let target = resolve_reference(uri).target;

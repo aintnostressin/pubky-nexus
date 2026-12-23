@@ -12,39 +12,63 @@
 //! now: lifting one is not implemented. `tag_uri` is kept so it can be, by matching the
 //! DEL of that moderator tag to its takedown.
 
-use crate::db::{exec_single_row, fetch_key_from_graph, queries};
+use std::sync::Arc;
+
+use crate::db::graph::error::GraphError;
+use crate::db::{get_neo4j_graph, queries, Graph};
 use crate::models::error::ModelResult;
 
-/// Remembers that the moderator tag at `tag_uri` took down `uri`, a canonical address.
-pub async fn record_takedown(uri: &str, tag_uri: &str) -> ModelResult<()> {
-    exec_single_row(queries::put::record_takedown(uri, tag_uri)).await?;
-    Ok(())
+/// Records what the moderator took down, and looks it up. In the graph only.
+#[derive(Clone)]
+pub struct TakedownStore {
+    graph: Arc<dyn Graph>,
 }
 
-/// Whether the moderator took down `uri`, a canonical address.
-pub async fn is_taken_down(uri: &str) -> ModelResult<bool> {
-    let query = queries::get::is_taken_down(uri);
-    Ok(fetch_key_from_graph(query, "taken_down")
-        .await?
-        .unwrap_or(false))
-}
-
-/// Whether the moderator took down any of `uris`, canonical addresses, in one graph read.
-pub async fn is_any_taken_down(uris: &[String]) -> ModelResult<bool> {
-    if uris.is_empty() {
-        return Ok(false);
+impl TakedownStore {
+    pub fn new(graph: Arc<dyn Graph>) -> Self {
+        Self { graph }
     }
-    let query = queries::get::is_any_taken_down(uris);
-    Ok(fetch_key_from_graph(query, "taken_down")
-        .await?
-        .unwrap_or(false))
+
+    /// Over the process-wide connection, for the callers that are given no store.
+    pub fn process_wide() -> ModelResult<Self> {
+        Ok(Self::new(get_neo4j_graph()?))
+    }
+
+    /// Remembers that the moderator tag at `tag_uri` took down `uri`, a canonical address.
+    pub async fn record(&self, uri: &str, tag_uri: &str) -> ModelResult<()> {
+        let query = queries::put::record_takedown(uri, tag_uri);
+        Ok(self.graph.run(query).await.map_err(GraphError::from)?)
+    }
+
+    /// Whether the moderator took down `uri`, a canonical address.
+    pub async fn is_taken_down(&self, uri: &str) -> ModelResult<bool> {
+        let query = queries::get::is_taken_down(uri);
+        Ok(self
+            .graph
+            .fetch_key(query, "taken_down")
+            .await?
+            .unwrap_or(false))
+    }
+
+    /// Whether the moderator took down any of `uris`, canonical addresses, in one graph read.
+    pub async fn is_any_taken_down(&self, uris: &[String]) -> ModelResult<bool> {
+        if uris.is_empty() {
+            return Ok(false);
+        }
+        let query = queries::get::is_any_taken_down(uris);
+        Ok(self
+            .graph
+            .fetch_key(query, "taken_down")
+            .await?
+            .unwrap_or(false))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::fetch_row_from_graph;
     use crate::db::graph::Query;
+    use crate::db::{exec_single_row, fetch_row_from_graph};
     use crate::types::DynError;
     use crate::{StackConfig, StackManager};
 
@@ -58,16 +82,23 @@ mod tests {
 
         let other = format!("pubky://{user}/pub/pubky.app/posts/0034FJVRPG4V1");
 
-        assert!(!is_taken_down(&uri).await?);
-        assert!(!is_any_taken_down(&[uri.clone(), other.clone()]).await?);
-        record_takedown(&uri, &tag_uri).await?;
-        assert!(is_taken_down(&uri).await?);
+        let takedown_store = TakedownStore::process_wide()?;
+        assert!(!takedown_store.is_taken_down(&uri).await?);
         assert!(
-            is_any_taken_down(&[other.clone(), uri.clone()]).await?,
+            !takedown_store
+                .is_any_taken_down(&[uri.clone(), other.clone()])
+                .await?
+        );
+        takedown_store.record(&uri, &tag_uri).await?;
+        assert!(takedown_store.is_taken_down(&uri).await?);
+        assert!(
+            takedown_store
+                .is_any_taken_down(&[other.clone(), uri.clone()])
+                .await?,
             "one taken-down address of the list is enough"
         );
-        assert!(!is_any_taken_down(&[other]).await?);
-        assert!(!is_any_taken_down(&[]).await?);
+        assert!(!takedown_store.is_any_taken_down(&[other]).await?);
+        assert!(!takedown_store.is_any_taken_down(&[]).await?);
 
         let query = Query::new(
             "test_takedown_tag_uri",

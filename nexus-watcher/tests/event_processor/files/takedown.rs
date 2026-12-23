@@ -13,7 +13,7 @@ use anyhow::Result;
 use chrono::Utc;
 use nexus_common::db::get_neo4j_graph;
 use nexus_common::models::file::FileStore;
-use nexus_common::models::takedown::is_taken_down;
+use nexus_common::models::takedown::TakedownStore;
 use nexus_watcher::events::handlers::file::blob_takedown_key;
 use pubky::{recovery_file, Keypair, ResourcePath};
 use pubky_social_specs::legacy_v0::traits::{HasIdPath, HashId as _};
@@ -118,8 +118,11 @@ async fn test_takedown_of_a_v1_file_removes_its_folder_and_holds_against_a_later
     moderate(&mut test, &moderator_kp, &uri).await?;
 
     assert!(!main.exists(), "the takedown must remove the v1 folder");
+    let takedown_store = TakedownStore::process_wide()?;
     assert!(
-        is_taken_down(&blob_takedown_key(&author_id, file.hash())).await?,
+        takedown_store
+            .is_taken_down(&blob_takedown_key(&author_id, file.hash()))
+            .await?,
         "the takedown must be recorded under the blob's key"
     );
 
@@ -198,8 +201,11 @@ async fn test_takedown_of_a_tsid_address_takes_the_owners_v1_upload_of_its_bytes
         !v1_main.exists(),
         "the owner's v1 upload of the same bytes must go with the takedown"
     );
+    let takedown_store = TakedownStore::process_wide()?;
     assert!(
-        is_taken_down(&blob_takedown_key(&author_id, v1_file.hash())).await?,
+        takedown_store
+            .is_taken_down(&blob_takedown_key(&author_id, v1_file.hash()))
+            .await?,
         "the blob the flip would copy the file to is taken down"
     );
 
@@ -248,7 +254,8 @@ async fn test_takedown_of_a_v1_address_leaves_the_legacy_file_alone() -> Result<
         v0_file_node_exists(&author_id, &file_id).await?,
         "the File node must be left alone"
     );
-    assert!(!is_taken_down(&v0_uri).await?);
+    let takedown_store = TakedownStore::process_wide()?;
+    assert!(!takedown_store.is_taken_down(&v0_uri).await?);
 
     // Back to `v0`, so the gate lets the `pubky.app` cleanup through.
     set_user_epoch(&author_id, "v0").await?;

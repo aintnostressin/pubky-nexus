@@ -23,7 +23,7 @@ use crate::events::handlers::file::{blob_takedown_key, main_path, write_v1_main}
 use crate::events::translation::social_v1::read_v1_file;
 use crate::events::EventProcessorError;
 use nexus_common::media::file_folder;
-use nexus_common::models::takedown::is_any_taken_down;
+use nexus_common::models::takedown::TakedownStore;
 use pubky_social_specs::legacy_v0::file_uri_builder as v0_file_uri_builder;
 use pubky_social_specs::{file_uri_builder, PubkyId};
 use std::future::Future;
@@ -40,7 +40,9 @@ pub async fn copy(
     files_path: &Path,
 ) -> Result<(), EventProcessorError> {
     copy_with(owner, files, files_path, |uris| async move {
-        Ok(is_any_taken_down(&uris).await?)
+        Ok(TakedownStore::process_wide()?
+            .is_any_taken_down(&uris)
+            .await?)
     })
     .await
 }

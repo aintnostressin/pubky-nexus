@@ -8,7 +8,7 @@ use crate::events::inputs::{Reference, ReferenceTarget};
 use crate::events::route::{route, takedown_key, Routed};
 use crate::events::v0_to_v1::files::FileMap;
 use nexus_common::media::is_v1_file_id;
-use nexus_common::models::takedown::record_takedown;
+use nexus_common::models::takedown::TakedownStore;
 use nexus_common::models::user::UserIngestor;
 use nexus_common::WatcherConfig;
 use pubky_social_specs::legacy_v0::validate_crockford_id;
@@ -96,6 +96,7 @@ impl Moderation {
                 // written right now by another loop (see `handle_put_event`): each has an
                 // address of its own.
                 info!("Moderation tag '{label}' on {uri} detected. Taking down {address}");
+                let takedown_store = TakedownStore::process_wide()?;
                 // A v0 file's blob goes with it, keyed by `blob_takedown_key`, so the takedown
                 // holds against the flip's copy whichever comes first. The map is read before
                 // anything is recorded: once the address is, another loop's
@@ -106,12 +107,12 @@ impl Moderation {
                         if let Some(hash) = files.hash_of(&key.resource_id) {
                             let blob_key = blob_takedown_key(key.owner_id.as_ref(), hash);
                             info!("Taking down {blob_key}, the bytes of {address}");
-                            record_takedown(&blob_key, tag_uri).await?;
+                            takedown_store.record(&blob_key, tag_uri).await?;
                             handlers::file::del_blob(&key.owner_id, hash, files_path).await?;
                         }
                     }
                 }
-                record_takedown(&address, tag_uri).await?;
+                takedown_store.record(&address, tag_uri).await?;
                 Self::remove_taken_down(target, &address, files_path, ingestor).await
             }
         }

@@ -13,7 +13,7 @@ use anyhow::Result;
 use chrono::Utc;
 use nexus_common::media::file_folder;
 use nexus_common::models::post::PostStore;
-use nexus_common::models::takedown::is_taken_down;
+use nexus_common::models::takedown::TakedownStore;
 use nexus_watcher::events::handlers::file::blob_takedown_key;
 use nexus_watcher::EventProcessorError;
 use pubky::{recovery_file, Keypair, ResourcePath};
@@ -561,6 +561,7 @@ async fn test_a_tsid_takedown_before_the_flip_takes_its_blob_down_shared_or_not(
 
     assert_eq!(find_user_epoch(&author_id).await.as_deref(), Some("v1"));
     let files_path = test.temp_dir.path();
+    let takedown_store = TakedownStore::process_wide()?;
     for (file, what) in [(&lone, "a lone blob"), (&shared, "a shared blob")] {
         for ext in ["png", "txt"] {
             assert!(
@@ -569,7 +570,9 @@ async fn test_a_tsid_takedown_before_the_flip_takes_its_blob_down_shared_or_not(
             );
         }
         assert!(
-            is_taken_down(&blob_takedown_key(&author_id, &file.hash)).await?,
+            takedown_store
+                .is_taken_down(&blob_takedown_key(&author_id, &file.hash))
+                .await?,
             "{what}: the takedown must be recorded under the blob's key"
         );
     }
@@ -624,8 +627,11 @@ async fn test_a_tsid_takedown_after_the_flip_removes_the_copy() -> Result<()> {
 
     assert!(!down.main.exists(), "the legacy folder is removed");
     assert!(!copy.exists(), "the copy is removed with it");
+    let takedown_store = TakedownStore::process_wide()?;
     assert!(
-        is_taken_down(&blob_takedown_key(&author_id, &down.hash)).await?,
+        takedown_store
+            .is_taken_down(&blob_takedown_key(&author_id, &down.hash))
+            .await?,
         "the blob's key is recorded, so a later PUT of its bytes stays down"
     );
     assert_eq!(

@@ -9,7 +9,7 @@ use anyhow::Result;
 use chrono::Utc;
 use nexus_common::models::notification::NotificationStore;
 use nexus_common::models::post::PostStore;
-use nexus_common::models::takedown::record_takedown;
+use nexus_common::models::takedown::TakedownStore;
 use nexus_common::types::Pagination;
 use nexus_common::utils::test_utils::default_ingestor_tests;
 use nexus_watcher::events::inputs::{Reference, ReferenceTarget, ResourceKey};
@@ -452,7 +452,8 @@ async fn test_post_written_after_its_takedown_was_recorded_is_removed() -> Resul
 
     // The takedown, recorded by another loop that found nothing to delete yet.
     let post_uri = post_uri_builder(user_id.clone(), post_id.clone());
-    record_takedown(&post_uri, MODERATOR_TAG_URI).await?;
+    let takedown_store = TakedownStore::process_wide()?;
+    takedown_store.record(&post_uri, MODERATOR_TAG_URI).await?;
 
     remove_if_taken_down(
         &post_uri,
