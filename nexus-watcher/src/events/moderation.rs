@@ -146,8 +146,18 @@ impl Moderation {
 mod tests {
     use super::*;
     use crate::events::route::resolve_reference;
+    use nexus_common::utils::test_utils::{
+        default_cache_tests, default_graph_tests, ingestor_tests,
+    };
 
     const USER_ID: &str = "8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo";
+
+    /// An ingestor over connections of its own. The tests here set no stack up, so whatever
+    /// reached for the process-wide connections would fail.
+    async fn own_ingestor() -> UserIngestor {
+        let ingestor = ingestor_tests(default_graph_tests().await, default_cache_tests().await);
+        UserIngestor::clone(&ingestor)
+    }
 
     /// A moderator tag on a target Nexus never deletes is a no-op, so the warn line here is
     /// the only trace an unapplied takedown leaves on the live path.
@@ -171,7 +181,7 @@ mod tests {
                     resolve_reference(&address),
                     &tag_uri,
                     Path::new("/nonexistent"),
-                    &nexus_common::utils::test_utils::default_ingestor_tests(),
+                    &own_ingestor().await,
                 )
                 .await;
 
@@ -206,7 +216,7 @@ mod tests {
                 resolve_reference(&address),
                 &format!("pubky://{USER_ID}/pub/pubky.app/tags/ABCDEFGHJK"),
                 files.path(),
-                &nexus_common::utils::test_utils::default_ingestor_tests(),
+                &own_ingestor().await,
             )
             .await;
 
@@ -248,7 +258,7 @@ mod tests {
             }),
             &format!("pubky://{USER_ID}/pub/social/v1/files/{hash}.png"),
             files.path(),
-            &nexus_common::utils::test_utils::default_ingestor_tests(),
+            &own_ingestor().await,
         )
         .await
         .unwrap();

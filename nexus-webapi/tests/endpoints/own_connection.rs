@@ -3,18 +3,26 @@
 //! read that reached for the process-wide connection would find none and answer 500. That
 //! needs a process per test, which nextest gives.
 
+use std::sync::Arc;
+
+use crate::user::bootstrap::HostedOn;
 use anyhow::Result;
 use axum::body::{to_bytes, Body};
 use axum::http::{header::CONTENT_TYPE, Request, StatusCode};
 use axum::Router;
+use nexus_common::db::{Cache, Graph};
+use nexus_common::models::homeserver::{Homeserver, HomeserverStore};
+use nexus_common::models::user::{UserIngestor, UserStore};
 use nexus_common::utils::test_utils::{
-    default_cache_tests, default_graph_tests, default_ingestor_tests,
+    default_cache_tests, default_graph_tests, ingestor_tests, random_pubky_id,
 };
 use nexus_common::RateLimitConfig;
 use nexus_webapi::media::test_utils::default_subprocess_tests;
 use nexus_webapi::media::MediaPermits;
 use nexus_webapi::routes::{app_routes, build_app, AppState};
+use pubky::Keypair;
 use pubky_social_specs::legacy_v0::file_uri_builder;
+use pubky_social_specs::PubkyId;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::sync::watch;
@@ -25,17 +33,28 @@ const OWNER: &str = "y4euc58gnmxun9wo87gwmanu6kztt9pgw1zz1yp1azp7trrsjamy";
 const FILE_ID: &str = "2ZK2H8P2T5NG0";
 
 async fn app(files_dir: &TempDir) -> Result<Router> {
+    let (graph, cache) = (default_graph_tests().await, default_cache_tests().await);
+    let ingestor = ingestor_tests(graph.clone(), cache.clone());
+    Ok(app_with(graph, cache, files_dir, ingestor))
+}
+
+fn app_with(
+    graph: Arc<dyn Graph>,
+    cache: Arc<dyn Cache>,
+    files_dir: &TempDir,
+    ingestor: Arc<UserIngestor>,
+) -> Router {
     let state = AppState::new(
-        default_graph_tests().await,
-        default_cache_tests().await,
+        graph,
+        cache,
         files_dir.path().to_path_buf(),
-        default_ingestor_tests(),
+        ingestor,
         MediaPermits::new(1),
         default_subprocess_tests(),
     );
     let (_tx, rx) = watch::channel(false);
     let routes = app_routes(state.clone(), &RateLimitConfig::default(), rx);
-    Ok(build_app(routes, state, 30, 10 * 1024 * 1024))
+    build_app(routes, state, 30, 10 * 1024 * 1024)
 }
 
 async fn json_response(app: Router, request: Request<Body>) -> Result<(StatusCode, Value)> {
@@ -354,5 +373,34 @@ async fn resources_need_no_process_wide_connection() -> Result<()> {
 
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body[0]["details"]["id"], RESOURCE);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ingesting_a_user_needs_no_process_wide_connection() -> Result<()> {
+    let files_dir = TempDir::new()?;
+    let user = Keypair::random();
+    let user_id = PubkyId::from(user.public_key());
+    let homeserver = random_pubky_id();
+    let (graph, cache) = (default_graph_tests().await, default_cache_tests().await);
+    let homeserver_store = HomeserverStore::new(graph.clone(), cache.clone());
+    homeserver_store
+        .put_to_graph(&Homeserver::new(homeserver.clone()))
+        .await?;
+    let users = UserStore::new(graph.clone(), cache.clone());
+    let ingestor = UserIngestor::new(
+        [],
+        Arc::new(HostedOn { user, homeserver }),
+        users.clone(),
+        homeserver_store,
+    );
+    let request = Request::put(format!("/v0/ingest/{user_id}")).body(Body::empty())?;
+
+    let response = app_with(graph, cache, &files_dir, Arc::new(ingestor))
+        .oneshot(request)
+        .await?;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(users.exist(&[&user_id]).await?);
     Ok(())
 }

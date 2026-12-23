@@ -419,10 +419,10 @@ async fn test_v1_file_of_a_blacklisted_homeserver_is_refused() -> Result<()> {
     file.upload(&mut test, &user_kp).await?;
 
     // An ingestor blacklisting the homeserver that hosts the owner: the test homeserver.
-    let ingestor = UserIngestor::new(
+    let ingestor = UserIngestor::process_wide(
         [test.homeserver_id.clone()],
         test.event_processor_runner.client.clone(),
-    );
+    )?;
     let key = ResourceKey {
         owner_id: PubkyId::from(user_kp.public_key()),
         resource_id: file.filename.clone(),

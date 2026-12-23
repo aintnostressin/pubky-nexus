@@ -10,6 +10,8 @@ use axum::http::{header::ETAG, HeaderName, Request, StatusCode};
 use axum::Json as AxumJson;
 use axum::Router;
 use nexus_common::db::{Cache, Graph};
+use nexus_common::models::homeserver::HomeserverStore;
+use nexus_common::models::user::{PubkyConnectorResolver, UserIngestor, UserStore};
 use nexus_common::RateLimitConfig;
 use tokio::sync::watch::Receiver;
 use tower_http::compression::CompressionLayer;
@@ -86,11 +88,22 @@ pub fn routes(
     cache: Arc<dyn Cache>,
     shutdown_rx: Receiver<bool>,
 ) -> Router {
+    let ingestor = UserIngestor::new(
+        ctx.api_config
+            .stack
+            .net
+            .external_hs_pk_blacklist
+            .iter()
+            .cloned(),
+        Arc::new(PubkyConnectorResolver),
+        UserStore::new(graph.clone(), cache.clone()),
+        HomeserverStore::new(graph.clone(), cache.clone()),
+    );
     let state = AppState::new(
         graph,
         cache,
         ctx.api_config.stack.files_path.clone(),
-        ctx.ingestor.clone(),
+        Arc::new(ingestor),
         MediaPermits::new(ctx.api_config.stack.media.max_concurrency),
         MediaSubprocess::new(Duration::from_secs(
             ctx.api_config.stack.media.process_timeout_secs,

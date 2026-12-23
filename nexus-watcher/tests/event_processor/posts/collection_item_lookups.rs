@@ -111,7 +111,7 @@ async fn a_collection_put_looks_up_item_authors_only_when_it_writes_or_changes_t
         homeserver: random_pubky_id(),
         calls: Mutex::new(HashMap::new()),
     });
-    let ingestor = UserIngestor::new([], resolver.clone());
+    let ingestor = UserIngestor::process_wide([], resolver.clone())?;
     let put = |author: &str, id: &str, post: &PubkyAppPost| {
         let ingestor = ingestor.clone();
         let input = PostInput::from_v0(post.clone(), post_uri_builder(author.into(), id.into()));
@@ -240,7 +240,7 @@ async fn a_collection_put_looks_up_item_authors_when_a_later_step_fails_and_afte
         homeserver: random_pubky_id(),
         calls: Mutex::new(HashMap::new()),
     });
-    let ingestor = UserIngestor::new([], resolver.clone());
+    let ingestor = UserIngestor::process_wide([], resolver.clone())?;
     let put = |id: &str, post: &PubkyAppPost| {
         let ingestor = ingestor.clone();
         let input = PostInput::from_v0(post.clone(), post_uri_builder(author.clone(), id.into()));

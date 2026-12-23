@@ -29,10 +29,10 @@ async fn test_maybe_ingest_user_aborts_on_blacklisted_homeserver() -> Result<()>
     let user_id = user_kp.public_key().to_z32();
     test.register_user_in_hs(&user_kp, &hs_pk).await?;
 
-    let ingestor = UserIngestor::new(
+    let ingestor = UserIngestor::process_wide(
         [PubkyId::from(hs_pk.clone())],
         test.event_processor_runner.client.clone(),
-    );
+    )?;
     let user_pubky_id = PubkyId::from(user_kp.public_key());
 
     let err = ingestor
@@ -65,7 +65,7 @@ async fn test_maybe_ingest_user_ingests_when_not_blacklisted() -> Result<()> {
     test.register_user_in_hs(&user_kp, &hs_pk).await?;
 
     let user_pubky_id = PubkyId::from(user_kp.public_key());
-    UserIngestor::new([], test.event_processor_runner.client.clone())
+    UserIngestor::process_wide([], test.event_processor_runner.client.clone())?
         .maybe_ingest_user(&user_pubky_id)
         .await?;
 
@@ -97,10 +97,10 @@ async fn test_follow_of_user_on_blacklisted_homeserver_is_dropped() -> Result<()
     };
     test.create_user(&follower_kp, &follower_user).await?;
 
-    let ingestor = UserIngestor::new(
+    let ingestor = UserIngestor::process_wide(
         [PubkyId::from(hs_pk.clone())],
         test.event_processor_runner.client.clone(),
-    );
+    )?;
     let err = handlers::follow::sync_put(
         PubkyId::from(follower_kp.public_key()),
         PubkyId::from(followee_kp.public_key()),
@@ -154,10 +154,10 @@ async fn test_reply_to_post_on_blacklisted_homeserver_is_dropped() -> Result<()>
     };
     let reply_id = reply.create_id();
 
-    let ingestor = UserIngestor::new(
+    let ingestor = UserIngestor::process_wide(
         [PubkyId::from(parent_hs_pk.clone())],
         test.event_processor_runner.client.clone(),
-    );
+    )?;
     let author_id = random_pubky_id();
     let uri = post_uri_builder(author_id.to_string(), reply_id.clone());
     let key = ResourceKey {
@@ -220,10 +220,10 @@ async fn test_repost_of_post_on_blacklisted_homeserver_is_dropped() -> Result<()
     };
     let repost_id = repost.create_id();
 
-    let ingestor = UserIngestor::new(
+    let ingestor = UserIngestor::process_wide(
         [PubkyId::from(original_hs_pk.clone())],
         test.event_processor_runner.client.clone(),
-    );
+    )?;
     let author_id = random_pubky_id();
     let uri = post_uri_builder(author_id.to_string(), repost_id.clone());
     let key = ResourceKey {
@@ -280,10 +280,10 @@ async fn test_tag_post_on_blacklisted_homeserver_is_dropped() -> Result<()> {
     };
     let tag_id = tag.create_id();
 
-    let ingestor = UserIngestor::new(
+    let ingestor = UserIngestor::process_wide(
         [PubkyId::from(post_hs_pk.clone())],
         test.event_processor_runner.client.clone(),
-    );
+    )?;
     let tagger_id = random_pubky_id();
     let tag_uri = tag_uri_builder(tagger_id.to_string(), tag_id.clone());
     let key = ResourceKey {
@@ -329,10 +329,10 @@ async fn test_tag_user_on_blacklisted_homeserver_is_dropped() -> Result<()> {
     };
     let tag_id = tag.create_id();
 
-    let ingestor = UserIngestor::new(
+    let ingestor = UserIngestor::process_wide(
         [PubkyId::from(tagged_hs_pk.clone())],
         test.event_processor_runner.client.clone(),
-    );
+    )?;
     let tagger_id = random_pubky_id();
     let tag_uri = tag_uri_builder(tagger_id.to_string(), tag_id.clone());
     let key = ResourceKey {

@@ -1,3 +1,4 @@
+use nexus_common::models::homeserver::HomeserverStore;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -9,7 +10,7 @@ use nexus_common::db::{exec_single_row, graph::Query, queries, PubkyClientResult
 use nexus_common::models::bootstrap::Bootstrap;
 use nexus_common::models::notification::NotificationBody;
 use nexus_common::models::notification::NotificationStore;
-use nexus_common::models::user::{PkdnsHomeserverResolver, PkdnsRecord, UserIngestor};
+use nexus_common::models::user::{PkdnsHomeserverResolver, PkdnsRecord, UserIngestor, UserStore};
 use nexus_common::services::BOOTSTRAP_HOT_TAGS_LIMIT;
 use nexus_common::utils::test_utils::{
     default_cache_tests, default_graph_tests, random_pubky_id, replace_sorted_set,
@@ -177,9 +178,9 @@ async fn test_api_start_initialises_the_pubky_client() -> Result<()> {
 }
 
 /// Answers every lookup with `user`'s own record naming `homeserver`.
-struct HostedOn {
-    user: Keypair,
-    homeserver: PubkyId,
+pub struct HostedOn {
+    pub user: Keypair,
+    pub homeserver: PubkyId,
 }
 
 #[async_trait::async_trait]
@@ -204,11 +205,17 @@ async fn test_ingest_refuses_a_user_of_a_blacklisted_homeserver() -> Result<()> 
         user,
         homeserver: homeserver.clone(),
     };
+    let (graph, cache) = (default_graph_tests().await, default_cache_tests().await);
     let state = AppState::new(
-        default_graph_tests().await,
-        default_cache_tests().await,
+        graph.clone(),
+        cache.clone(),
         std::env::temp_dir(),
-        Arc::new(UserIngestor::new([homeserver], Arc::new(resolver))),
+        Arc::new(UserIngestor::new(
+            [homeserver],
+            Arc::new(resolver),
+            UserStore::new(graph.clone(), cache.clone()),
+            HomeserverStore::new(graph, cache),
+        )),
         MediaPermits::new(1),
         default_subprocess_tests(),
     );

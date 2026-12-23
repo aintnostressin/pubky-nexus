@@ -8,9 +8,7 @@ use axum::http::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_LENGTH, ORIGIN};
 use axum::http::{Method, Request, StatusCode};
 use axum::routing::{get, post};
 use axum::Router;
-use nexus_common::utils::test_utils::{
-    default_cache_tests, default_graph_tests, default_ingestor_tests,
-};
+use nexus_common::utils::test_utils::{default_cache_tests, default_graph_tests, ingestor_tests};
 use nexus_common::{RateLimitBucketConfig, RateLimitConfig};
 use nexus_webapi::media::test_utils::default_subprocess_tests;
 use nexus_webapi::media::MediaPermits;
@@ -26,11 +24,12 @@ use tower::ServiceExt;
 #[tokio::test]
 async fn test_request_body_size_limit() -> Result<()> {
     let temp_dir = TempDir::new()?;
+    let (graph, cache) = (default_graph_tests().await, default_cache_tests().await);
     let state = AppState::new(
-        default_graph_tests().await,
-        default_cache_tests().await,
+        graph.clone(),
+        cache.clone(),
         temp_dir.path().to_path_buf(),
-        default_ingestor_tests(),
+        ingestor_tests(graph, cache),
         MediaPermits::new(1),
         default_subprocess_tests(),
     );
@@ -70,11 +69,12 @@ async fn test_request_body_size_limit() -> Result<()> {
 #[tokio::test]
 async fn test_both_versions_share_the_expensive_bucket() -> Result<()> {
     let temp_dir = TempDir::new()?;
+    let (graph, cache) = (default_graph_tests().await, default_cache_tests().await);
     let state = AppState::new(
-        default_graph_tests().await,
-        default_cache_tests().await,
+        graph.clone(),
+        cache.clone(),
         temp_dir.path().to_path_buf(),
-        default_ingestor_tests(),
+        ingestor_tests(graph, cache),
         MediaPermits::new(1),
         default_subprocess_tests(),
     );
@@ -134,11 +134,12 @@ async fn bytes_handler(_body: axum::body::Bytes) -> StatusCode {
 #[tokio::test]
 async fn test_request_body_size_limit_without_content_length() -> Result<()> {
     let temp_dir = TempDir::new()?;
+    let (graph, cache) = (default_graph_tests().await, default_cache_tests().await);
     let state = AppState::new(
-        default_graph_tests().await,
-        default_cache_tests().await,
+        graph.clone(),
+        cache.clone(),
         temp_dir.path().to_path_buf(),
-        default_ingestor_tests(),
+        ingestor_tests(graph, cache),
         MediaPermits::new(1),
         default_subprocess_tests(),
     );
@@ -175,11 +176,12 @@ async fn sleep_handler(Path(millis): Path<u64>) -> StatusCode {
 #[tokio::test]
 async fn test_request_timeout_returns_408() -> Result<()> {
     let temp_dir = TempDir::new()?;
+    let (graph, cache) = (default_graph_tests().await, default_cache_tests().await);
     let state = AppState::new(
-        default_graph_tests().await,
-        default_cache_tests().await,
+        graph.clone(),
+        cache.clone(),
         temp_dir.path().to_path_buf(),
-        default_ingestor_tests(),
+        ingestor_tests(graph, cache),
         MediaPermits::new(1),
         default_subprocess_tests(),
     );
@@ -219,11 +221,12 @@ async fn ok_handler() -> StatusCode {
 #[tokio::test]
 async fn test_body_size_limit_response_has_cors_header() -> Result<()> {
     let temp_dir = TempDir::new()?;
+    let (graph, cache) = (default_graph_tests().await, default_cache_tests().await);
     let state = AppState::new(
-        default_graph_tests().await,
-        default_cache_tests().await,
+        graph.clone(),
+        cache.clone(),
         temp_dir.path().to_path_buf(),
-        default_ingestor_tests(),
+        ingestor_tests(graph, cache),
         MediaPermits::new(1),
         default_subprocess_tests(),
     );
@@ -256,11 +259,12 @@ async fn test_body_size_limit_response_has_cors_header() -> Result<()> {
 #[tokio::test]
 async fn test_request_timeout_response_has_cors_header() -> Result<()> {
     let temp_dir = TempDir::new()?;
+    let (graph, cache) = (default_graph_tests().await, default_cache_tests().await);
     let state = AppState::new(
-        default_graph_tests().await,
-        default_cache_tests().await,
+        graph.clone(),
+        cache.clone(),
         temp_dir.path().to_path_buf(),
-        default_ingestor_tests(),
+        ingestor_tests(graph, cache),
         MediaPermits::new(1),
         default_subprocess_tests(),
     );

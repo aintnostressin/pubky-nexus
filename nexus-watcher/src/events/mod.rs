@@ -1,3 +1,4 @@
+use nexus_common::models::error::ModelResult;
 use nexus_common::models::event::EventStore;
 use nexus_common::models::user::UserIngestor;
 mod classify;
@@ -136,15 +137,19 @@ impl DefaultEventHandler {
     /// Builds a handler that fetches through `client`, deriving its moderation rules
     /// and user ingestor from config, and reading the Redis retry queue. The ingestor
     /// resolves users' homeservers through `client` too.
-    pub fn from_config(config: &WatcherConfig, client: Arc<dyn HomeserverClient>) -> Self {
-        let ingestor = UserIngestor::from_config(&config.stack, client.clone());
-        Self::new(
+    pub fn from_config(
+        config: &WatcherConfig,
+        client: Arc<dyn HomeserverClient>,
+    ) -> ModelResult<Self> {
+        let blacklist = config.stack.net.external_hs_pk_blacklist.iter().cloned();
+        let ingestor = UserIngestor::process_wide(blacklist, client.clone())?;
+        Ok(Self::new(
             Moderation::from_config(config),
             Arc::new(ingestor),
             client,
             config.stack.files_path.clone(),
             Arc::new(RedisRetryStore::new()),
-        )
+        ))
     }
 
     /// Puts the object the path of the DEL `event` holds on `homeserver_id`, as the object's

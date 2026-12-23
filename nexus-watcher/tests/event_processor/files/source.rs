@@ -103,7 +103,7 @@ async fn handle_delivered_over_mock(
     // blacklist check passes and the handler goes on to the blob.
     let handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(
         default_moderation_tests(),
-        Arc::new(UserIngestor::new([], client.clone())),
+        Arc::new(UserIngestor::process_wide([], client.clone())?),
         client.clone(),
         files_path.to_path_buf(),
         new_in_memory_store(),

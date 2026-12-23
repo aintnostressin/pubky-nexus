@@ -1,7 +1,5 @@
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use nexus_common::models::user::{PubkyConnectorResolver, UserIngestor};
 use nexus_common::{types::DynError, ApiConfig};
 use pubky::pkarr::{self, Keypair};
 
@@ -44,7 +42,6 @@ pub struct ApiContext {
     pub(crate) api_config: ApiConfig,
     pub(crate) keypair: pkarr::Keypair,
     pub(crate) pkarr_client: pkarr::Client,
-    pub(crate) ingestor: Arc<UserIngestor>,
 }
 
 pub struct ApiContextBuilder {
@@ -73,9 +70,6 @@ impl ApiContextBuilder {
         // Ensure the dir exists, so a missing secret file can be created in it
         std::fs::create_dir_all(self.secret_dir.clone())?;
 
-        let ingestor =
-            UserIngestor::from_config(&self.api_config.stack, Arc::new(PubkyConnectorResolver));
-
         // An explicit builder (tests) wins; otherwise follow `[stack.net]`, as the API's Pubky
         // client does, so `testnet = true` keeps the key republisher off mainnet
         let pkarr_builder = match &self.pkarr_builder {
@@ -90,7 +84,6 @@ impl ApiContextBuilder {
             api_config: self.api_config.clone(),
             keypair,
             pkarr_client,
-            ingestor: Arc::new(ingestor),
         })
     }
 

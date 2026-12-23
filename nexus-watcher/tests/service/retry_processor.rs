@@ -25,7 +25,10 @@ use nexus_common::models::file::FileStore;
 use nexus_common::models::homeserver::{Homeserver, HomeserverStore};
 use nexus_common::models::post::PostStore;
 use nexus_common::models::user::{Epoch, UserDetails, UserIngestor, UserStore};
-use nexus_common::utils::test_utils::{default_ingestor_tests, random_pubky_id};
+use nexus_common::utils::test_utils::{
+    default_cache_tests, default_graph_tests, default_ingestor_tests, ingestor_tests,
+    random_pubky_id,
+};
 use nexus_watcher::errors::EventProcessorError;
 use nexus_watcher::events::retry::{
     IndexKey, InitialBackoff, RedisRetryStore, RetryEvent, RetryProcessor, RetryScheduler,
@@ -2036,9 +2039,20 @@ fn default_handler(
     store: Arc<dyn RetryStore>,
 ) -> Arc<dyn EventHandler> {
     let client: Arc<MockHomeserverClient> = client.into();
+    let ingestor = UserIngestor::process_wide([], client.clone()).unwrap();
+    handler_with(Arc::new(ingestor), client, files, store)
+}
+
+/// [`default_handler`] with an ingestor of the test's own, for one that sets no stack up.
+fn handler_with(
+    ingestor: Arc<UserIngestor>,
+    client: Arc<MockHomeserverClient>,
+    files: &tempfile::TempDir,
+    store: Arc<dyn RetryStore>,
+) -> Arc<dyn EventHandler> {
     Arc::new(DefaultEventHandler::new(
         default_moderation_tests(),
-        Arc::new(UserIngestor::new([], client.clone())),
+        ingestor,
         client,
         files.path().to_path_buf(),
         store,
@@ -4044,11 +4058,13 @@ async fn test_a_failed_mapping_read_keeps_the_entry_and_stops_the_batch() -> Res
     let entry = ready_put_entry(&post_uri, 3);
     store.put(&entry).await?;
 
+    let ingestor = ingestor_tests(default_graph_tests().await, default_cache_tests().await);
+    let handler = handler_with(ingestor, Arc::default(), &files, store.clone());
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
     let processor = build_processor(
         store.clone(),
         create_test_config(MAX_RETRIES, 50, 60, 3600, 600, 7200),
-        default_handler(MockHomeserverClient::default(), &files, store.clone()),
+        handler,
         shutdown_rx,
     );
 

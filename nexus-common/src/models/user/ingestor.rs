@@ -6,7 +6,6 @@ use super::{PkdnsHomeserverResolver, StoredRecord};
 use crate::models::error::{ModelError, ModelResult};
 use crate::models::homeserver::{HomeserverStore, HsBlacklist};
 use crate::models::user::UserStore;
-use crate::StackConfig;
 
 /// Ingests previously-unknown users unless their HS is blacklisted.
 #[derive(Clone)]
@@ -14,9 +13,11 @@ pub struct UserIngestor {
     hs_blacklist: HsBlacklist,
     /// Looks up the HS a user publishes.
     resolver: Arc<dyn PkdnsHomeserverResolver>,
+    user_store: UserStore,
+    homeserver_store: HomeserverStore,
 }
 
-/// Names the blacklist only: the resolver is a trait object.
+/// Names the blacklist only: the rest is connections.
 impl std::fmt::Debug for UserIngestor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UserIngestor")
@@ -27,24 +28,32 @@ impl std::fmt::Debug for UserIngestor {
 
 impl UserIngestor {
     /// Builds an ingestor enforcing the given HS blacklist, looking users' homeservers up
-    /// through `resolver`.
+    /// through `resolver` and storing the users it ingests in the given stores.
     pub fn new(
         external_hs_pk_blacklist: impl IntoIterator<Item = PubkyId>,
         resolver: Arc<dyn PkdnsHomeserverResolver>,
+        user_store: UserStore,
+        homeserver_store: HomeserverStore,
     ) -> Self {
         Self {
             hs_blacklist: HsBlacklist::new(external_hs_pk_blacklist),
             resolver,
+            user_store,
+            homeserver_store,
         }
     }
 
-    /// Builds an ingestor enforcing `config`'s HS blacklist, looking users' homeservers up
-    /// through `resolver`.
-    pub fn from_config(config: &StackConfig, resolver: Arc<dyn PkdnsHomeserverResolver>) -> Self {
-        Self::new(
-            config.net.external_hs_pk_blacklist.iter().cloned(),
+    /// [`Self::new`] over the process-wide connections, for the callers that are given no store.
+    pub fn process_wide(
+        external_hs_pk_blacklist: impl IntoIterator<Item = PubkyId>,
+        resolver: Arc<dyn PkdnsHomeserverResolver>,
+    ) -> ModelResult<Self> {
+        Ok(Self::new(
+            external_hs_pk_blacklist,
             resolver,
-        )
+            UserStore::process_wide()?,
+            HomeserverStore::process_wide()?,
+        ))
     }
 
     /// Resolves the HS hosting `user_id` and refuses it if blacklisted.
@@ -109,12 +118,11 @@ impl UserIngestor {
     /// Returns [`ModelError::HsBlacklisted`] if the user's resolved HS is blacklisted.
     #[tracing::instrument(name = "user.ingest", skip_all)]
     pub async fn maybe_ingest_user(&self, user_id: &PubkyId) -> ModelResult<()> {
-        let users = UserStore::process_wide()?;
         let user_id_str = user_id.to_string();
         // Whether the node exists, not whether it reads: one that does not
         // deserialize is still a known user, and must not be looked up and
         // bound to a homeserver again.
-        if users.exist(&[&user_id_str]).await? {
+        if self.user_store.exist(&[&user_id_str]).await? {
             tracing::debug!("Skipping ingestion: {user_id_str} already known");
             return Ok(());
         }
@@ -133,20 +141,21 @@ impl UserIngestor {
         // Only create stub graph node for HS-resolver to store user-HS mapping. The write
         // creates and never overwrites: the lookup above takes time, and a profile indexed
         // during it is no longer the unknown user the check saw.
-        users
+        self.user_store
             .create_stub(user_id)
             .await
             .inspect(|_| tracing::info!("Ingested user {user_id} from HS {hs_id}"))
             .inspect_err(|e| tracing::error!("Failed to ingest user {user_id}: {e}"))?;
 
         // Bind the user to their HS (HOSTED_BY + resolved_at) from the record just resolved
-        users
+        self.user_store
             .set_homeserver_from_record(&user_id_str, &hs_id, &record)
             .await?;
 
-        let homeserver_store = HomeserverStore::process_wide()?;
         // Seed the user's HS cursor floor (no-op if we're already tracking them).
-        homeserver_store.seed_user_cursor(user_id, &hs_id).await?;
+        self.homeserver_store
+            .seed_user_cursor(user_id, &hs_id)
+            .await?;
 
         Ok(())
     }
@@ -189,13 +198,13 @@ mod tests {
         let user = Keypair::random();
         let user_id = PubkyId::from(user.public_key());
         let homeserver = random_pubky_id();
-        let ingestor = UserIngestor::new(
+        let ingestor = UserIngestor::process_wide(
             [],
             Arc::new(SigningResolver {
                 keypair: user,
                 homeserver: homeserver.clone(),
             }),
-        );
+        )?;
 
         ingestor.maybe_ingest_user(&user_id).await?;
 
@@ -261,7 +270,7 @@ mod tests {
             ..UserDetails::from_pubky(user_id.clone())
         };
         let uri = format!("pubky://{user_id}/pub/pubky.app/profile.json");
-        let ingestor = UserIngestor::new(
+        let ingestor = UserIngestor::process_wide(
             [],
             Arc::new(ProfileIndexedDuringLookup {
                 answer: SigningResolver {
@@ -271,7 +280,7 @@ mod tests {
                 profile: profile.clone(),
                 uri: uri.clone(),
             }),
-        );
+        )?;
 
         // Remove the node before asserting, so a failure cannot leave it in the graph.
         let ingested = ingestor.maybe_ingest_user(&user_id).await;
@@ -299,20 +308,22 @@ mod tests {
     }
 
     /// The blacklist check looks the user's homeserver up through the injected resolver.
-    #[tokio::test]
+    #[tokio_shared_rt::test(shared)]
     async fn blacklist_check_uses_the_injected_resolver() {
+        StackManager::setup(&StackConfig::default()).await.unwrap();
         let blacklisted = random_pubky_id();
         let allowed = random_pubky_id();
         let user = Keypair::random();
         let user_id = PubkyId::from(user.public_key());
 
-        let refusing = UserIngestor::new(
+        let refusing = UserIngestor::process_wide(
             [blacklisted.clone()],
             Arc::new(SigningResolver {
                 keypair: user.clone(),
                 homeserver: blacklisted.clone(),
             }),
-        );
+        )
+        .unwrap();
         let err = refusing
             .ensure_hs_not_blacklisted(&user_id)
             .await
@@ -321,29 +332,32 @@ mod tests {
             matches!(err, ModelError::HsBlacklisted { hs_id } if hs_id == blacklisted.to_string())
         );
 
-        let accepting = UserIngestor::new(
+        let accepting = UserIngestor::process_wide(
             [blacklisted],
             Arc::new(SigningResolver {
                 keypair: user,
                 homeserver: allowed.clone(),
             }),
-        );
+        )
+        .unwrap();
         let hs_id = accepting.ensure_hs_not_blacklisted(&user_id).await.unwrap();
         assert_eq!(hs_id, Some(allowed.to_string()));
     }
 
     /// A lookup answered with another key's record fails, so the user is not
     /// taken to be hosted where that record points.
-    #[tokio::test]
+    #[tokio_shared_rt::test(shared)]
     async fn record_signed_by_another_key_is_refused() {
+        StackManager::setup(&StackConfig::default()).await.unwrap();
         let user_id = random_pubky_id();
-        let ingestor = UserIngestor::new(
+        let ingestor = UserIngestor::process_wide(
             [],
             Arc::new(SigningResolver {
                 keypair: Keypair::random(),
                 homeserver: random_pubky_id(),
             }),
-        );
+        )
+        .unwrap();
 
         let err = ingestor
             .ensure_hs_not_blacklisted(&user_id)

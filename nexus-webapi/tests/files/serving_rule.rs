@@ -8,9 +8,7 @@ use axum::body::Body;
 use axum::http::{header, Request, Response, StatusCode};
 use axum::Router;
 use nexus_common::models::file::{FileDetails, FileStore};
-use nexus_common::utils::test_utils::{
-    default_cache_tests, default_graph_tests, default_ingestor_tests,
-};
+use nexus_common::utils::test_utils::{default_cache_tests, default_graph_tests, ingestor_tests};
 use nexus_common::RateLimitConfig;
 use nexus_webapi::media::test_utils::default_subprocess_tests;
 use nexus_webapi::media::MediaPermits;
@@ -92,11 +90,12 @@ pub(crate) async fn test_app(files_dir: &Path) -> Router {
 /// [`test_app`] over a chosen number of media permits: none, and a derived variant sheds before
 /// any subprocess starts.
 pub(crate) async fn test_app_with_permits(files_dir: &Path, permits: usize) -> Router {
+    let (graph, cache) = (default_graph_tests().await, default_cache_tests().await);
     let state = AppState::new(
-        default_graph_tests().await,
-        default_cache_tests().await,
+        graph.clone(),
+        cache.clone(),
         files_dir.to_path_buf(),
-        default_ingestor_tests(),
+        ingestor_tests(graph, cache),
         MediaPermits::new(permits),
         default_subprocess_tests(),
     );

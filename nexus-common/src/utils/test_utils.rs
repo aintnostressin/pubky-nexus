@@ -18,7 +18,8 @@ use crate::db::{
     get_redis_cache, Cache, DatabaseConfig, Graph, Neo4JConfig, Neo4jConnector, RedisConnector,
 };
 use crate::models::error::{ModelError, ModelResult};
-use crate::models::user::{PubkyConnectorResolver, UserIngestor};
+use crate::models::homeserver::HomeserverStore;
+use crate::models::user::{PubkyConnectorResolver, UserIngestor, UserStore};
 
 /// Authors whose resource changes feed del lines fail right after they are appended: see
 /// [`fail_feed_dels_after_append`].
@@ -206,7 +207,19 @@ pub async fn default_cache_tests() -> Arc<dyn Cache> {
     Arc::new(connector)
 }
 
-/// Default user ingestor for tests: empty HS blacklist (ingest everything).
+/// Default user ingestor for tests: empty HS blacklist (ingest everything), over the
+/// process-wide connections, so set the stack up first.
 pub fn default_ingestor_tests() -> Arc<UserIngestor> {
-    Arc::new(UserIngestor::new([], Arc::new(PubkyConnectorResolver)))
+    let ingestor = UserIngestor::process_wide([], Arc::new(PubkyConnectorResolver));
+    Arc::new(ingestor.expect("the stack is set up"))
+}
+
+/// [`default_ingestor_tests`] over the given connections instead of the process-wide ones.
+pub fn ingestor_tests(graph: Arc<dyn Graph>, cache: Arc<dyn Cache>) -> Arc<UserIngestor> {
+    Arc::new(UserIngestor::new(
+        [],
+        Arc::new(PubkyConnectorResolver),
+        UserStore::new(graph.clone(), cache.clone()),
+        HomeserverStore::new(graph, cache),
+    ))
 }

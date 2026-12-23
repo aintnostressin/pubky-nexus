@@ -1144,7 +1144,7 @@ async fn test_handler_from_config_resolves_homeservers_through_its_client() -> R
     config.stack.net.external_hs_pk_blacklist = vec![blacklisted_hs.clone()];
     let files = tempfile::TempDir::new()?;
     config.stack.files_path = files.path().to_path_buf();
-    let handler = DefaultEventHandler::from_config(&config, client);
+    let handler = DefaultEventHandler::from_config(&config, client)?;
 
     let ParseResult::Parsed(event) = Event::parse_event(&format!("PUT {file_uri}"))? else {
         panic!("the file event should parse");

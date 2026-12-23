@@ -95,7 +95,7 @@ impl NexusWatcher {
             &config,
         ));
         let event_handler: Arc<dyn EventHandler> =
-            Arc::new(DefaultEventHandler::from_config(&config, client.clone()));
+            Arc::new(DefaultEventHandler::from_config(&config, client.clone())?);
         let retry_scheduler = Arc::new(RetryScheduler::from_config(&config));
 
         let hs_runner = Arc::new(HsEventProcessorRunner::new(
