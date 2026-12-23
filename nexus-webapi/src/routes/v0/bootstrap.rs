@@ -70,7 +70,7 @@ pub async fn ingest_user_handler(
 ) -> Result<()> {
     debug!("PUT {INGEST_USER_ROUTE}, user_id:{user_id}");
 
-    app_state.ingestor.maybe_ingest_user(&user_id).await?;
+    app_state.ingestor().maybe_ingest_user(&user_id).await?;
     Ok(())
 }
 

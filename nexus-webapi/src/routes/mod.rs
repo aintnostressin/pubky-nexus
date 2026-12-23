@@ -1,18 +1,15 @@
+use std::sync::Arc;
 use std::time::Duration;
-use std::{path::PathBuf, sync::Arc};
 
 use crate::api_context::ApiContext;
-use crate::media::{FailFastGate, MediaPermits, MediaSubprocess, QueuedGate, VariantController};
+use crate::media::{MediaPermits, MediaSubprocess};
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, FromRef, FromRequest, FromRequestParts};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts};
 use axum::http::request::Parts;
 use axum::http::{header::ETAG, HeaderName, Request, StatusCode};
 use axum::Json as AxumJson;
 use axum::Router;
 use nexus_common::db::Graph;
-use nexus_common::models::file::FileStore;
-use nexus_common::models::user::UserIngestor;
-use nexus_common::services::BootstrapService;
 use nexus_common::RateLimitConfig;
 use tokio::sync::watch::Receiver;
 use tower_http::compression::CompressionLayer;
@@ -24,7 +21,10 @@ use utoipa_swagger_ui::SwaggerUi;
 pub mod r#static;
 pub mod v0;
 
+mod context;
 pub mod middlewares;
+
+pub use context::{AppState, WebApiContext};
 
 /// JSON extractor that maps Axum rejections to `Error::InvalidInput`.
 pub struct Json<T>(pub T);
@@ -77,64 +77,6 @@ where
             .await
             .map_err(|rejection| crate::Error::invalid_input(rejection.to_string()))?;
         Ok(Query(query.0))
-    }
-}
-
-#[derive(Clone)]
-pub struct AppState {
-    /// Over the API's own connections, not the process-wide ones the watcher uses.
-    pub file_store: FileStore,
-    pub bootstrap_service: BootstrapService,
-    pub files_path: Arc<PathBuf>,
-    /// Shared ingestor enforcing the HS blacklist on API-triggered ingestion.
-    pub ingestor: Arc<UserIngestor>,
-    /// Queues for a media permit before shedding. The default for routes whose only
-    /// other answer is an error.
-    pub queued_variant_controller: VariantController,
-    /// Same permits as `queued_variant_controller`, but sheds instead of queueing. For
-    /// routes with a cheaper fallback than waiting: see `user_avatar_handler`.
-    pub fail_fast_variant_controller: VariantController,
-}
-
-impl AppState {
-    /// Both controllers over one pool of permits, so they bound the same subprocesses.
-    /// Build state through here rather than field-by-field: a second pool would let each
-    /// gate run `max_concurrency` subprocesses of its own.
-    pub fn new(
-        graph: Arc<dyn Graph>,
-        files_path: PathBuf,
-        ingestor: Arc<UserIngestor>,
-        permits: MediaPermits,
-        subprocess: MediaSubprocess,
-    ) -> Self {
-        let file_store = FileStore::new(graph);
-        Self {
-            bootstrap_service: BootstrapService::new(file_store.clone()),
-            file_store,
-            files_path: Arc::new(files_path),
-            ingestor,
-            queued_variant_controller: VariantController::new(
-                QueuedGate::new(permits.clone()),
-                subprocess,
-            ),
-            fail_fast_variant_controller: VariantController::new(
-                FailFastGate::new(permits),
-                subprocess,
-            ),
-        }
-    }
-}
-
-/// Lets a handler take the one store or service it uses instead of the whole state.
-impl FromRef<AppState> for FileStore {
-    fn from_ref(state: &AppState) -> Self {
-        state.file_store.clone()
-    }
-}
-
-impl FromRef<AppState> for BootstrapService {
-    fn from_ref(state: &AppState) -> Self {
-        state.bootstrap_service.clone()
     }
 }
 

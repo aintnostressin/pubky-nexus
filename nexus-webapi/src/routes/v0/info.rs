@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use super::endpoints::INFO_ROUTE;
 use crate::models::info::ServerInfo;
 use crate::routes::AppState;
@@ -21,7 +19,7 @@ use utoipa::OpenApi;
     )
 )]
 pub async fn info_handler(State(app_state): State<AppState>) -> impl IntoResponse {
-    let file_path: &PathBuf = &app_state.files_path;
+    let file_path = app_state.files_path();
     let info = ServerInfo::new(file_path.clone()).await;
     Json(info)
 }

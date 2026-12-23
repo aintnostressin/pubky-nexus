@@ -66,7 +66,7 @@ impl AvatarBenchSetup {
 
     fn small_variant_path(&self) -> PathBuf {
         self.app_state
-            .files_path
+            .files_path()
             .join(USER_PUBKY)
             .join(FILE_ID)
             .join("small")

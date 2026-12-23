@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use axum::{
     extract::{Query, Request, State},
     response::Response,
@@ -161,10 +159,10 @@ async fn serve_legacy_file(
     variant: &FileVariant,
     download: bool,
 ) -> Result<Response<ServeFileSystemResponseBody>> {
-    let file_path: &PathBuf = &app_state.files_path;
+    let file_path = app_state.files_path();
 
     let file = app_state
-        .file_store
+        .file_store()
         .get(owner_id, file_id)
         .await
         .inspect_err(|_| {
@@ -185,7 +183,7 @@ async fn serve_legacy_file(
         variant,
         file_path.clone(),
         download,
-        &app_state.queued_variant_controller,
+        app_state.queued_variant_controller(),
     )
     .await
 }
@@ -202,7 +200,7 @@ async fn serve_v1_file(
     variant: &FileVariant,
     download: bool,
 ) -> Result<Response<ServeFileSystemResponseBody>> {
-    let files_path: &PathBuf = &app_state.files_path;
+    let files_path = app_state.files_path();
 
     if !file.main_is_on_disk(files_path).await? {
         return Err(Error::FileNotFound {});
@@ -221,7 +219,7 @@ async fn serve_v1_file(
         variant,
         files_path.clone(),
         download,
-        &app_state.queued_variant_controller,
+        app_state.queued_variant_controller(),
     )
     .await
 }

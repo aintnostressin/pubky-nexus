@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use super::endpoints::{USER_AVATAR_ROUTE, V1_USER_AVATAR_ROUTE};
 use super::serve_dir::serve_file_variant;
 use crate::media::MediaFile;
@@ -82,7 +80,7 @@ async fn serve_avatar(
     app_state: AppState,
     request: Request,
 ) -> Result<Response<ServeFileSystemResponseBody>> {
-    let file_path: &PathBuf = &app_state.files_path;
+    let file_path = app_state.files_path();
 
     let details = match UserDetails::get_by_id(&user_id).await? {
         None => return Err(Error::user_not_found(user_id)),
@@ -102,7 +100,7 @@ async fn serve_avatar(
     // 5s of latency on an avatar — and `small` is only deferred, not lost: the short
     // cache TTL brings the client back, and whichever request gets a permit writes the
     // variant to disk for every request after it.
-    let controller = &app_state.fail_fast_variant_controller;
+    let controller = app_state.fail_fast_variant_controller();
     let variant = match controller
         .ensure_variant(&file, &FileVariant::Small, file_path)
         .await
@@ -152,7 +150,7 @@ async fn avatar_file(image_uri: &str, app_state: &AppState) -> Result<Option<Med
     };
     match file_ref {
         FileRef::Legacy(file_id) => {
-            let file = app_state.file_store.get(&owner_id, &file_id).await?;
+            let file = app_state.file_store().get(&owner_id, &file_id).await?;
             Ok(file.as_ref().map(MediaFile::from).filter(is_image))
         }
         FileRef::V1 { filename, ext } => {
@@ -161,7 +159,7 @@ async fn avatar_file(image_uri: &str, app_state: &AppState) -> Result<Option<Med
                 return Ok(None);
             }
             Ok(file
-                .main_is_on_disk(&app_state.files_path)
+                .main_is_on_disk(app_state.files_path())
                 .await?
                 .then_some(file))
         }
