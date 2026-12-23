@@ -2,9 +2,9 @@ use crate::models::FileUris;
 use crate::routes::v0::endpoints::FILE_LIST_ROUTE;
 use crate::routes::Json as RequestJson;
 use crate::Result;
+use axum::extract::State;
 use axum::Json;
-use nexus_common::models::file::FileDetails;
-use nexus_common::models::traits::Collection;
+use nexus_common::models::file::{FileDetails, FileStore};
 use serde::Deserialize;
 use tracing::{debug, warn};
 use utoipa::ToSchema;
@@ -28,6 +28,7 @@ pub struct FilesByIdsBody {
     )
 )]
 pub async fn file_details_by_uris_handler(
+    State(file_store): State<FileStore>,
     RequestJson(body): RequestJson<FilesByIdsBody>,
 ) -> Result<Json<Vec<FileDetails>>> {
     debug!("GET {FILE_LIST_ROUTE} uris:{:?}", body.uris);
@@ -44,14 +45,7 @@ pub async fn file_details_by_uris_handler(
         })
         .collect();
 
-    let key_refs: Vec<[&str; 2]> = keys
-        .iter()
-        .map(|(owner, id)| [owner.as_str(), id.as_str()])
-        .collect();
-
-    let slice_keys: Vec<&[&str]> = key_refs.iter().map(|arr| arr.as_slice()).collect();
-
-    let files = FileDetails::get_by_ids(&slice_keys).await?;
+    let files = file_store.get_many(&keys).await?;
     let data: Vec<FileDetails> = files.into_iter().flatten().collect();
     Ok(Json(data))
 }

@@ -4,7 +4,9 @@ use crate::routes::v0::version::{versioned_handlers, ApiVersion};
 use crate::routes::Path;
 use crate::routes::Query;
 use crate::{Error, Result};
+use axum::extract::State;
 use axum::Json;
+use nexus_common::models::file::FileStore;
 use nexus_common::models::tag::post::TagPost;
 use nexus_common::models::tag::TagDetails;
 use serde::Deserialize;
@@ -33,6 +35,7 @@ pub struct PostViewQuery<V: ApiVersion> {
 /// The one body behind `post_view_handler_v0` and `post_view_handler_v1`: the view in the
 /// version's shape.
 pub async fn post_view<V: ApiVersion>(
+    State(file_store): State<FileStore>,
     Path(PostPath { author_id, post_id }): Path<PostPath>,
     Query(query): Query<PostViewQuery<V>>,
 ) -> Result<Json<V::PostView>> {
@@ -52,6 +55,7 @@ pub async fn post_view<V: ApiVersion>(
         query.limit_tags.map(|l| l.value()),
         query.limit_taggers.map(|l| l.value()),
         query.include_attachment_metadata.into(),
+        &file_store,
     )
     .await?
     {
@@ -61,7 +65,7 @@ pub async fn post_view<V: ApiVersion>(
 }
 
 versioned_handlers! {
-    post_view_handler_v0 / post_view_handler_v1 => post_view(path: Path<PostPath>, query: Query<shapes::PostViewQuery>) -> shapes::PostView;
+    post_view_handler_v0 / post_view_handler_v1 => post_view(file_store: State<FileStore>, path: Path<PostPath>, query: Query<shapes::PostViewQuery>) -> shapes::PostView;
     #[utoipa::path(
         get,
         path = POST_ROUTE,

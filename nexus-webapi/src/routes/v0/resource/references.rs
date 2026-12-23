@@ -4,15 +4,14 @@
 //! the `/v1` post views: `social/v1` kind names, no `bookmark`, no `attachments_metadata` and
 //! tags without `relationship`.
 
-use crate::models::{
-    v1, BoundedLimit, BoundedPagination, BoundedSkip, PostViewDetailed, PubkyId, ResourceId,
-};
+use crate::models::{v1, BoundedLimit, BoundedPagination, BoundedSkip, PubkyId, ResourceId};
 use crate::routes::v0::endpoints::{RESOURCE_EMBEDS_ROUTE, RESOURCE_REPLIES_ROUTE};
 use crate::routes::{Path, Query};
 use crate::{Error, Result};
 use axum::Json;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use nexus_common::models::event::resource_changes::ResourceChangeKind;
+use nexus_common::models::post::PostView;
 use nexus_common::models::resource::references;
 use serde::Deserialize;
 
@@ -64,10 +63,9 @@ pub async fn post_views(
     limit_tags: Option<usize>,
     limit_taggers: Option<usize>,
 ) -> Result<Vec<v1::PostView>> {
-    let views: Vec<Option<PostViewDetailed>> = stream::iter(keys)
+    let views: Vec<Option<PostView>> = stream::iter(keys)
         .map(|(author, id)| async move {
-            PostViewDetailed::get_by_id(&author, &id, viewer_id, limit_tags, limit_taggers, false)
-                .await
+            PostView::get_by_id(&author, &id, viewer_id, limit_tags, limit_taggers).await
         })
         .buffered(PAGE_CONCURRENCY)
         .try_collect()

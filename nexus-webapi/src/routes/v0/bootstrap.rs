@@ -10,20 +10,26 @@ use axum::extract::State;
 use axum::routing::put;
 use axum::Json;
 use axum::Router;
-use nexus_common::models::bootstrap::{Bootstrap, ViewType};
+use nexus_common::models::bootstrap::ViewType;
+use nexus_common::services::BootstrapService;
 use tracing::debug;
 use utoipa::OpenApi;
 
 /// The one body behind `bootstrap_handler_v0` and `bootstrap_handler_v1`: the payload in the
 /// version's shape, its `files` read only where the version serves them.
-pub async fn bootstrap<V: ApiVersion>(Path(user_id): Path<PubkyId>) -> Result<Json<V::Bootstrap>> {
+pub async fn bootstrap<V: ApiVersion>(
+    State(service): State<BootstrapService>,
+    Path(user_id): Path<PubkyId>,
+) -> Result<Json<V::Bootstrap>> {
     debug!("GET {BOOTSTRAP_ROUTE}, user_id:{}", user_id);
-    let bootstrap = Bootstrap::get_by_id(&user_id, ViewType::Full, V::ATTACHMENT_FILES).await?;
+    let bootstrap = service
+        .get_by_id(&user_id, ViewType::Full, V::ATTACHMENT_FILES)
+        .await?;
     Ok(Json(V::Bootstrap::from(bootstrap)))
 }
 
 versioned_handlers! {
-    bootstrap_handler_v0 / bootstrap_handler_v1 => bootstrap(path: Path<PubkyId>) -> shapes::Bootstrap;
+    bootstrap_handler_v0 / bootstrap_handler_v1 => bootstrap(service: State<BootstrapService>, path: Path<PubkyId>) -> shapes::Bootstrap;
     #[utoipa::path(
         get,
         path = BOOTSTRAP_ROUTE,
@@ -64,7 +70,7 @@ pub async fn ingest_user_handler(
 ) -> Result<()> {
     debug!("PUT {INGEST_USER_ROUTE}, user_id:{user_id}");
 
-    app_state.ingestor.maybe_ingest_user(&user_id).await?;
+    app_state.ingestor().maybe_ingest_user(&user_id).await?;
     Ok(())
 }
 

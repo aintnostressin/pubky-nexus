@@ -13,6 +13,7 @@ use pubky::{Keypair, PublicKey};
 use pubky_social_specs::PubkyId;
 
 use crate::db::kv::{RedisError, RedisResult};
+use crate::db::{Graph, Neo4JConfig, Neo4jConnector};
 use crate::models::error::{ModelError, ModelResult};
 use crate::models::user::{PubkyConnectorResolver, UserIngestor};
 
@@ -158,6 +159,14 @@ pub fn signed_packet_naming(
         None => builder,
     };
     builder.sign(keypair).expect("a signed packet")
+}
+
+/// A [`Graph`] for tests, with a pool of its own on the default stack's Neo4j.
+pub async fn default_graph_tests() -> Arc<dyn Graph> {
+    Neo4jConnector::connect(&Neo4JConfig::default())
+        .await
+        .expect("the test Neo4j answers")
+        .graph()
 }
 
 /// Default user ingestor for tests: empty HS blacklist (ingest everything).

@@ -3,13 +3,12 @@
 //! download. Driven through the router with `File` nodes written to the graph and bytes seeded on
 //! disk, so each row is a real request and its headers.
 
-use crate::utils::server::TestServiceServer;
 use anyhow::{ensure, Result};
 use axum::body::Body;
 use axum::http::{header, Request, Response, StatusCode};
 use axum::Router;
-use nexus_common::models::{file::FileDetails, traits::Collection};
-use nexus_common::utils::test_utils::default_ingestor_tests;
+use nexus_common::models::file::{FileDetails, FileStore};
+use nexus_common::utils::test_utils::{default_graph_tests, default_ingestor_tests};
 use nexus_common::RateLimitConfig;
 use nexus_webapi::media::test_utils::default_subprocess_tests;
 use nexus_webapi::media::MediaPermits;
@@ -59,7 +58,9 @@ impl SeededFile {
             content_type: content_type.to_string(),
             ..Default::default()
         };
-        details.put_to_graph().await?;
+        FileStore::new(default_graph_tests().await)
+            .put(&details)
+            .await?;
 
         let folder = files_dir.join(OWNER).join(id);
         create_dir_all(&folder).await?;
@@ -73,7 +74,9 @@ impl SeededFile {
     }
 
     pub(crate) async fn remove(self) -> Result<()> {
-        self.details.delete().await?;
+        FileStore::new(default_graph_tests().await)
+            .delete(&self.details.owner_id, &self.details.id)
+            .await?;
         Ok(())
     }
 }
@@ -87,10 +90,8 @@ pub(crate) async fn test_app(files_dir: &Path) -> Router {
 /// [`test_app`] over a chosen number of media permits: none, and a derived variant sheds before
 /// any subprocess starts.
 pub(crate) async fn test_app_with_permits(files_dir: &Path, permits: usize) -> Router {
-    // Initialises the shared DB connectors; the router below never touches the shared server.
-    let _ = TestServiceServer::get_test_server().await;
-
     let state = AppState::new(
+        default_graph_tests().await,
         files_dir.to_path_buf(),
         default_ingestor_tests(),
         MediaPermits::new(permits),

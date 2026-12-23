@@ -7,7 +7,7 @@ use axum::body::{to_bytes, Body};
 use axum::http::Request;
 use nexus_common::media::file_folder;
 use nexus_common::models::user::UserDetails;
-use nexus_common::utils::test_utils::default_ingestor_tests;
+use nexus_common::utils::test_utils::{default_graph_tests, default_ingestor_tests};
 use nexus_common::RateLimitConfig;
 use nexus_webapi::media::test_utils::default_subprocess_tests;
 use nexus_webapi::media::MediaPermits;
@@ -44,7 +44,7 @@ const TEXT_FILE_ID: &str = "2ZK2H8P2T5NG0";
 // defined in docker/test-graph/mocks/files.cypher.
 //
 // USER_PUBKY/FILE_ID is intentionally shared across the avatar tests: the
-// handler resolves the file via FileDetails::get_by_ids, so it needs a real
+// handler resolves the file via FileStore::get, so it needs a real
 // FileDetails that exists in the graph rather than a synthetic on-disk-only file.
 const USER_PUBKY: &str = "4snwyct86m383rsduhw5xgcxpw7c63j3pq8x4ycqikxgik8y64ro";
 const FILE_ID: &str = "003286NSMY490";
@@ -337,6 +337,7 @@ async fn test_user_avatar_degrades_to_main_when_at_capacity() -> Result<()> {
     // acquire timeout stays in place on purpose, so the assertion below catches a
     // fallback that queues for it instead of failing fast.
     let state = AppState::new(
+        default_graph_tests().await,
         files_dir.path().to_path_buf(),
         default_ingestor_tests(),
         MediaPermits::new(0),
@@ -405,6 +406,7 @@ async fn test_user_avatar_serves_small_variant_when_gate_available() -> Result<(
 
     // An available permit lets variant generation proceed.
     let state = AppState::new(
+        default_graph_tests().await,
         files_dir.path().to_path_buf(),
         default_ingestor_tests(),
         MediaPermits::new(1),

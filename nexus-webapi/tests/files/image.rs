@@ -4,7 +4,8 @@ use crate::utils::host_url;
 use crate::utils::server::TestServiceServer;
 use anyhow::Result;
 use nexus_common::media::FileVariant;
-use nexus_common::models::{file::FileDetails, traits::Collection};
+use nexus_common::models::file::FileStore;
+use nexus_common::utils::test_utils::default_graph_tests;
 use tokio::fs::{copy, create_dir_all};
 
 const IMAGE_BLOB_NAME: &str = "SynonymLogo.png";
@@ -32,11 +33,12 @@ async fn test_static_image_serving_main() -> Result<()> {
     )
     .await?;
 
-    let files = FileDetails::get_by_ids(vec![vec![USER_PUBKY, FILE_ID].as_slice()].as_slice())
+    let stored = FileStore::new(default_graph_tests().await)
+        .get(USER_PUBKY, FILE_ID)
         .await
         .expect("Failed to fetch files from Nexus");
 
-    let result_file = files[0].as_ref().expect("Created file was not found.");
+    let result_file = stored.as_ref().expect("Created file was not found.");
 
     let test_file_version_name = FileVariant::Main.to_string();
     let test_file_path = format!("static/files/{USER_PUBKY}/{FILE_ID}/{test_file_version_name}");
@@ -76,11 +78,12 @@ async fn test_static_image_serving_feed() -> Result<()> {
     )
     .await?;
 
-    let files = FileDetails::get_by_ids(vec![vec![USER_PUBKY, FILE_ID].as_slice()].as_slice())
+    let stored = FileStore::new(default_graph_tests().await)
+        .get(USER_PUBKY, FILE_ID)
         .await
         .expect("Failed to fetch files from Nexus");
 
-    let result_file = files[0].as_ref().expect("Created file was not found.");
+    let result_file = stored.as_ref().expect("Created file was not found.");
 
     let test_file_version_name = FileVariant::Feed.to_string();
     let test_file_path = format!("static/files/{USER_PUBKY}/{FILE_ID}/{test_file_version_name}");
@@ -127,11 +130,12 @@ async fn test_static_image_serving_large() -> Result<()> {
     )
     .await?;
 
-    let files = FileDetails::get_by_ids(vec![vec![USER_PUBKY, FILE_ID].as_slice()].as_slice())
+    let stored = FileStore::new(default_graph_tests().await)
+        .get(USER_PUBKY, FILE_ID)
         .await
         .expect("Failed to fetch files from Nexus");
 
-    let result_file = files[0].as_ref().expect("Created file was not found.");
+    let result_file = stored.as_ref().expect("Created file was not found.");
 
     let test_file_version_name = FileVariant::Large.to_string();
     let test_file_path = format!("static/files/{USER_PUBKY}/{FILE_ID}/{test_file_version_name}");
@@ -179,11 +183,12 @@ async fn test_static_image_serving_small() -> Result<()> {
     )
     .await?;
 
-    let files = FileDetails::get_by_ids(vec![vec![USER_PUBKY, FILE_ID].as_slice()].as_slice())
+    let stored = FileStore::new(default_graph_tests().await)
+        .get(USER_PUBKY, FILE_ID)
         .await
         .expect("Failed to fetch files from Nexus");
 
-    let result_file = files[0].as_ref().expect("Created file was not found.");
+    let result_file = stored.as_ref().expect("Created file was not found.");
 
     let test_file_version_name = FileVariant::Small.to_string();
     let test_file_path = format!("static/files/{USER_PUBKY}/{FILE_ID}/{test_file_version_name}");

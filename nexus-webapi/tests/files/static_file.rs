@@ -5,8 +5,8 @@ use crate::utils::{host_url, invalid_get_request};
 use anyhow::Result;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use nexus_common::models::{file::FileDetails, traits::Collection};
-use nexus_common::utils::test_utils::default_ingestor_tests;
+use nexus_common::models::file::FileStore;
+use nexus_common::utils::test_utils::{default_graph_tests, default_ingestor_tests};
 use nexus_common::RateLimitConfig;
 use nexus_webapi::media::test_utils::default_subprocess_tests;
 use nexus_webapi::media::MediaPermits;
@@ -24,12 +24,12 @@ async fn test_static_serving() -> Result<()> {
     let test_file_id = "2ZK2H8P2T5NG0";
     let test_file_user = "y4euc58gnmxun9wo87gwmanu6kztt9pgw1zz1yp1azp7trrsjamy";
 
-    let files =
-        FileDetails::get_by_ids(vec![vec![test_file_user, test_file_id].as_slice()].as_slice())
-            .await
-            .expect("Failed to fetch files from Nexus");
+    let stored = FileStore::new(default_graph_tests().await)
+        .get(test_file_user, test_file_id)
+        .await
+        .expect("Failed to fetch files from Nexus");
 
-    let result_file = files[0].as_ref().expect("Created file was not found.");
+    let result_file = stored.as_ref().expect("Created file was not found.");
 
     let test_file_dir = TestServiceServer::get_test_server()
         .await
@@ -77,12 +77,12 @@ async fn test_static_serving_dl_param() -> Result<()> {
     let test_file_id = "2ZKH7K7B2RY00";
     let test_file_user = "y4euc58gnmxun9wo87gwmanu6kztt9pgw1zz1yp1azp7trrsjamy";
 
-    let files =
-        FileDetails::get_by_ids(vec![vec![test_file_user, test_file_id].as_slice()].as_slice())
-            .await
-            .expect("Failed to fetch files from Nexus");
+    let stored = FileStore::new(default_graph_tests().await)
+        .get(test_file_user, test_file_id)
+        .await
+        .expect("Failed to fetch files from Nexus");
 
-    let result_file = files[0].as_ref().expect("Created file was not found.");
+    let result_file = stored.as_ref().expect("Created file was not found.");
 
     let test_file_dir = TestServiceServer::get_test_server()
         .await
@@ -144,6 +144,7 @@ async fn test_static_serving_at_capacity_returns_503() -> Result<()> {
 
     // Zero permits: a pool that can never grant one sheds with AtCapacity immediately.
     let state = AppState::new(
+        default_graph_tests().await,
         files_dir.path().to_path_buf(),
         default_ingestor_tests(),
         MediaPermits::new(0),

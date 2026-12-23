@@ -1,15 +1,15 @@
+use std::sync::Arc;
 use std::time::Duration;
-use std::{path::PathBuf, sync::Arc};
 
 use crate::api_context::ApiContext;
-use crate::media::{FailFastGate, MediaPermits, MediaSubprocess, QueuedGate, VariantController};
+use crate::media::{MediaPermits, MediaSubprocess};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts};
 use axum::http::request::Parts;
 use axum::http::{header::ETAG, HeaderName, Request, StatusCode};
 use axum::Json as AxumJson;
 use axum::Router;
-use nexus_common::models::user::UserIngestor;
+use nexus_common::db::Graph;
 use nexus_common::RateLimitConfig;
 use tokio::sync::watch::Receiver;
 use tower_http::compression::CompressionLayer;
@@ -21,7 +21,10 @@ use utoipa_swagger_ui::SwaggerUi;
 pub mod r#static;
 pub mod v0;
 
+mod context;
 pub mod middlewares;
+
+pub use context::{AppState, WebApiContext};
 
 /// JSON extractor that maps Axum rejections to `Error::InvalidInput`.
 pub struct Json<T>(pub T);
@@ -77,46 +80,9 @@ where
     }
 }
 
-#[derive(Clone)]
-pub struct AppState {
-    pub files_path: Arc<PathBuf>,
-    /// Shared ingestor enforcing the HS blacklist on API-triggered ingestion.
-    pub ingestor: Arc<UserIngestor>,
-    /// Queues for a media permit before shedding. The default for routes whose only
-    /// other answer is an error.
-    pub queued_variant_controller: VariantController,
-    /// Same permits as `queued_variant_controller`, but sheds instead of queueing. For
-    /// routes with a cheaper fallback than waiting: see `user_avatar_handler`.
-    pub fail_fast_variant_controller: VariantController,
-}
-
-impl AppState {
-    /// Both controllers over one pool of permits, so they bound the same subprocesses.
-    /// Build state through here rather than field-by-field: a second pool would let each
-    /// gate run `max_concurrency` subprocesses of its own.
-    pub fn new(
-        files_path: PathBuf,
-        ingestor: Arc<UserIngestor>,
-        permits: MediaPermits,
-        subprocess: MediaSubprocess,
-    ) -> Self {
-        Self {
-            files_path: Arc::new(files_path),
-            ingestor,
-            queued_variant_controller: VariantController::new(
-                QueuedGate::new(permits.clone()),
-                subprocess,
-            ),
-            fail_fast_variant_controller: VariantController::new(
-                FailFastGate::new(permits),
-                subprocess,
-            ),
-        }
-    }
-}
-
-pub fn routes(ctx: &ApiContext, shutdown_rx: Receiver<bool>) -> Router {
+pub fn routes(ctx: &ApiContext, graph: Arc<dyn Graph>, shutdown_rx: Receiver<bool>) -> Router {
     let state = AppState::new(
+        graph,
         ctx.api_config.stack.files_path.clone(),
         ctx.ingestor.clone(),
         MediaPermits::new(ctx.api_config.stack.media.max_concurrency),

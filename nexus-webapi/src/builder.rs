@@ -15,7 +15,7 @@ use axum::Router;
 use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use axum_server::Handle;
 use futures_util::TryFutureExt;
-use nexus_common::db::{DatabaseConfig, PubkyConnector};
+use nexus_common::db::{DatabaseConfig, Neo4jConnector, PubkyConnector};
 use nexus_common::file::ConfigLoader;
 use nexus_common::types::DynError;
 use nexus_common::utils::create_shutdown_rx;
@@ -176,8 +176,15 @@ impl NexusApi {
         enable_key_republisher: bool,
         shutdown_rx: Receiver<bool>,
     ) -> Result<Self, DynError> {
+        // The API's own connections, so it does not wait behind the watcher and the jobs for one.
+        // On top of the process-wide pool, which the models not yet on a store still read
+        // through: until they move, a standalone API can open twice the connections too.
+        let graph = Neo4jConnector::connect(&ctx.api_config.stack.db.neo4j)
+            .await?
+            .graph();
+
         // Create all the routes of the API
-        let router = routes::routes(&ctx, shutdown_rx);
+        let router = routes::routes(&ctx, graph, shutdown_rx);
         debug!(?ctx.api_config, "Running NexusAPI with config");
 
         let (icann_http_handle, icann_http_socket) =

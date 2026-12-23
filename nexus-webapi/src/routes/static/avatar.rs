@@ -1,5 +1,3 @@
-use std::path::{Path as FsPath, PathBuf};
-
 use super::endpoints::{USER_AVATAR_ROUTE, V1_USER_AVATAR_ROUTE};
 use super::serve_dir::serve_file_variant;
 use crate::media::MediaFile;
@@ -11,7 +9,7 @@ use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue};
 use axum::response::Response;
 use nexus_common::media::{FileVariant, MediaKind};
-use nexus_common::models::{file::FileDetails, traits::Collection, user::UserDetails};
+use nexus_common::models::user::UserDetails;
 use tower_http::services::fs::ServeFileSystemResponseBody;
 use tracing::{debug, warn};
 use utoipa::OpenApi;
@@ -82,7 +80,7 @@ async fn serve_avatar(
     app_state: AppState,
     request: Request,
 ) -> Result<Response<ServeFileSystemResponseBody>> {
-    let file_path: &PathBuf = &app_state.files_path;
+    let file_path = app_state.files_path();
 
     let details = match UserDetails::get_by_id(&user_id).await? {
         None => return Err(Error::user_not_found(user_id)),
@@ -93,7 +91,7 @@ async fn serve_avatar(
         return Err(Error::FileNotFound {});
     };
 
-    let Some(file) = avatar_file(&image_uri, file_path).await? else {
+    let Some(file) = avatar_file(&image_uri, &app_state).await? else {
         return Err(Error::FileNotFound {});
     };
 
@@ -102,7 +100,7 @@ async fn serve_avatar(
     // 5s of latency on an avatar — and `small` is only deferred, not lost: the short
     // cache TTL brings the client back, and whichever request gets a permit writes the
     // variant to disk for every request after it.
-    let controller = &app_state.fail_fast_variant_controller;
+    let controller = app_state.fail_fast_variant_controller();
     let variant = match controller
         .ensure_variant(&file, &FileVariant::Small, file_path)
         .await
@@ -146,27 +144,24 @@ async fn serve_avatar(
 /// or no variant can be derived from it. A v0 file is read from its `File` node, whose declared
 /// type decides. A `social/v1` file has no node: its type is the one its extension names, and
 /// its `main` must be on disk, checked here so a missing file starts no conversion.
-async fn avatar_file(image_uri: &str, files_path: &FsPath) -> Result<Option<MediaFile>> {
+async fn avatar_file(image_uri: &str, app_state: &AppState) -> Result<Option<MediaFile>> {
     let Some((owner_id, file_ref)) = FileRef::parse_uri(image_uri) else {
         return Ok(None);
     };
     match file_ref {
         FileRef::Legacy(file_id) => {
-            let files = FileDetails::get_by_ids(&[&[owner_id.as_ref(), &file_id]]).await?;
-            Ok(files
-                .into_iter()
-                .flatten()
-                .next()
-                .as_ref()
-                .map(MediaFile::from)
-                .filter(is_image))
+            let file = app_state.file_store().get(&owner_id, &file_id).await?;
+            Ok(file.as_ref().map(MediaFile::from).filter(is_image))
         }
         FileRef::V1 { filename, ext } => {
             let file = MediaFile::v1(&owner_id, filename, &ext);
             if !is_image(&file) {
                 return Ok(None);
             }
-            Ok(file.main_is_on_disk(files_path).await?.then_some(file))
+            Ok(file
+                .main_is_on_disk(app_state.files_path())
+                .await?
+                .then_some(file))
         }
     }
 }

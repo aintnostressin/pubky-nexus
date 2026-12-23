@@ -2,11 +2,11 @@ use crate::event_processor::utils::default_moderation_tests;
 use anyhow::{anyhow, Error, Result};
 use base32::{encode, Alphabet};
 use chrono::Utc;
+use nexus_common::db::get_neo4j_graph;
 use nexus_common::db::{PubkyConnector, RedisOps};
-use nexus_common::models::file::FileDetails;
+use nexus_common::models::file::{FileDetails, FileStore};
 use nexus_common::models::homeserver::Homeserver;
 use nexus_common::models::post::PostStream;
-use nexus_common::models::traits::Collection;
 use nexus_common::models::user::USER_SOCIAL_GRAPH_KEY_PARTS;
 use nexus_common::utils::test_utils::default_ingestor_tests;
 use nexus_common::WatcherConfig;
@@ -610,11 +610,12 @@ pub async fn assert_file_details(
 ) -> FileDetails {
     let file_absolute_url = file_uri_builder(user_id.into(), file_id.into());
 
-    let files = FileDetails::get_by_ids(vec![vec![user_id, file_id].as_slice()].as_slice())
+    let stored = FileStore::new(get_neo4j_graph().expect("the stack is set up"))
+        .get(user_id, file_id)
         .await
         .expect("Failed to fetch files from Nexus");
 
-    let result_file = files[0].as_ref().expect("Created file was not found.");
+    let result_file = stored.as_ref().expect("Created file was not found.");
 
     assert_eq!(result_file.id, file_id);
     assert_eq!(result_file.src, blob_absolute_url);

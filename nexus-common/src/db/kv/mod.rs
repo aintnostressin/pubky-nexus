@@ -1,3 +1,4 @@
+mod cache;
 mod error;
 mod flush;
 mod index;
@@ -6,6 +7,7 @@ mod lock;
 pub(crate) mod setup;
 mod traits;
 
+pub use cache::Cache;
 pub use error::{ensure_cursor_not_backwards, RedisError, RedisResult};
 pub use flush::clear_redis;
 pub(crate) use index::search;

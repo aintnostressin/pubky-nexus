@@ -2,7 +2,8 @@ use super::utils::find_post_details;
 use crate::event_processor::utils::watcher::{assert_file_details, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::models::{file::FileDetails, traits::Collection};
+use nexus_common::db::get_neo4j_graph;
+use nexus_common::models::file::FileStore;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{
     blob_uri_builder, file_uri_builder,
@@ -96,11 +97,12 @@ async fn test_homeserver_del_post_with_attachments() -> Result<()> {
     );
 
     for file_id in &file_ids {
-        let files = FileDetails::get_by_ids(&[&[&user_id, file_id]])
+        let stored = FileStore::new(get_neo4j_graph()?)
+            .get(&user_id, file_id)
             .await
             .expect("Failed to fetch files from Nexus");
 
-        let result_file = files[0].as_ref();
+        let result_file = stored.as_ref();
         assert!(result_file.is_none());
 
         // Assert: Ensure it's deleted from filesystem

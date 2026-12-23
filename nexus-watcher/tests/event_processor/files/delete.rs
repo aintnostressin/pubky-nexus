@@ -2,8 +2,9 @@ use crate::event_processor::posts::utils::resource_key;
 use crate::event_processor::utils::watcher::{assert_file_details, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
+use nexus_common::db::get_neo4j_graph;
 use nexus_common::models::event::EventLine;
-use nexus_common::models::{file::FileDetails, traits::Collection};
+use nexus_common::models::file::FileStore;
 use nexus_watcher::events::handlers;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{
@@ -59,11 +60,13 @@ async fn test_delete_pubkyapp_file() -> Result<()> {
     );
 
     // Act
-    let files_before_delete = FileDetails::get_by_ids(&[&[&user_id, &file_id]])
+    let file_store = FileStore::new(get_neo4j_graph()?);
+    let stored_before_delete = file_store
+        .get(&user_id, &file_id)
         .await
         .expect("Failed to fetch files from Nexus");
 
-    let file_before_delete = files_before_delete[0].as_ref();
+    let file_before_delete = stored_before_delete.as_ref();
     assert!(file_before_delete.is_some());
 
     let (_, events_in_redis_after) = EventLine::get_from_index(None, usize::MAX).await.unwrap();
@@ -72,11 +75,12 @@ async fn test_delete_pubkyapp_file() -> Result<()> {
     test.cleanup_file(&user_kp, &file_path).await?;
 
     // Assert
-    let files = FileDetails::get_by_ids(&[&[&user_id, &file_id]])
+    let stored = file_store
+        .get(&user_id, &file_id)
         .await
         .expect("Failed to fetch files from Nexus");
 
-    let result_file = files[0].as_ref();
+    let result_file = stored.as_ref();
     assert!(result_file.is_none());
 
     // Assert: Ensure it's deleted
@@ -124,8 +128,10 @@ async fn test_delete_pubkyapp_file_is_idempotent() -> Result<()> {
     // First deletion via the normal event path
     test.cleanup_file(&user_kp, &file_path).await?;
 
-    let files = FileDetails::get_by_ids(&[&[&user_id, &file_id]]).await?;
-    assert!(files[0].is_none(), "File should be gone after first delete");
+    let stored = FileStore::new(get_neo4j_graph()?)
+        .get(&user_id, &file_id)
+        .await?;
+    assert!(stored.is_none(), "File should be gone after first delete");
 
     // Simulate a replay: call the DEL handler again directly (e.g. crash between FS delete and store_event)
     let key = resource_key(&user_id, &file_id)?;

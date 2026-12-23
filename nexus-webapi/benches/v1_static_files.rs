@@ -14,7 +14,7 @@ use axum::{
 use criterion::{criterion_group, criterion_main, Criterion};
 use http_body_util::BodyExt;
 use nexus_common::media::file_folder;
-use nexus_common::utils::test_utils::default_ingestor_tests;
+use nexus_common::utils::test_utils::{default_graph_tests, default_ingestor_tests};
 use nexus_common::RateLimitConfig;
 use nexus_webapi::media::test_utils::default_subprocess_tests;
 use nexus_webapi::media::MediaPermits;
@@ -61,6 +61,7 @@ impl FilesBenchSetup {
         fs::write(v1_dir.join("main"), &bytes).await.unwrap();
 
         let state = AppState::new(
+            default_graph_tests().await,
             files_path.clone(),
             default_ingestor_tests(),
             MediaPermits::new(1),

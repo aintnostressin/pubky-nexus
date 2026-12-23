@@ -10,9 +10,11 @@ use crate::routes::v0::version::{versioned_handlers, ApiVersion};
 use crate::routes::Json as RequestJson;
 use crate::routes::Query;
 use crate::{Error, Result as AppResult};
+use axum::extract::State;
 use axum::Json;
 use const_format::concatcp;
 use nexus_common::db::kv::SortOrder;
+use nexus_common::models::file::FileStore;
 use nexus_common::types::StreamSorting;
 use nexus_common::{
     models::post::{KindFilter, PostKeyStream, PostStream, StreamSource},
@@ -317,6 +319,7 @@ impl<V: ApiVersion> PostStreamQuery<V> {
 /// The one body behind `stream_posts_handler_v0` and `stream_posts_handler_v1`: the page in
 /// the version's shape, filtered by the kinds in the version's names.
 pub async fn stream_posts<V: ApiVersion>(
+    State(file_store): State<FileStore>,
     Query(mut query): Query<PostStreamQuery<V>>,
 ) -> AppResult<Json<V::PostStream>> {
     debug!("GET {STREAM_POSTS_ROUTE}");
@@ -340,7 +343,8 @@ pub async fn stream_posts<V: ApiVersion>(
     .await?
     {
         Some(stream) => {
-            PostStreamDetailed::from_post_views(stream.0, include_attachment_metadata).await?
+            PostStreamDetailed::from_post_views(stream.0, include_attachment_metadata, &file_store)
+                .await?
         }
         None => PostStreamDetailed::default(),
     };
@@ -348,7 +352,7 @@ pub async fn stream_posts<V: ApiVersion>(
 }
 
 versioned_handlers! {
-    stream_posts_handler_v0 / stream_posts_handler_v1 => stream_posts(query: Query<shapes::PostStreamQuery>) -> shapes::PostStream;
+    stream_posts_handler_v0 / stream_posts_handler_v1 => stream_posts(file_store: State<FileStore>, query: Query<shapes::PostStreamQuery>) -> shapes::PostStream;
     #[utoipa::path(
         get,
         path = STREAM_POSTS_ROUTE,
@@ -491,6 +495,7 @@ pub struct PostStreamByIdsRequest {
 /// The one body behind `stream_posts_by_ids_handler_v0` and `stream_posts_by_ids_handler_v1`:
 /// the listed posts in the version's shape, from the body in the version's shape.
 pub async fn stream_posts_by_ids<V: ApiVersion>(
+    State(file_store): State<FileStore>,
     RequestJson(request): RequestJson<V::PostStreamByIdsRequest>,
 ) -> AppResult<Json<V::PostStream>> {
     let request: PostStreamByIdsRequest = request.into();
@@ -505,8 +510,12 @@ pub async fn stream_posts_by_ids<V: ApiVersion>(
     let stream =
         match PostStream::from_listed_post_ids(request.viewer_id.as_deref(), &post_ids).await? {
             Some(stream) => {
-                PostStreamDetailed::from_post_views(stream.0, request.include_attachment_metadata)
-                    .await?
+                PostStreamDetailed::from_post_views(
+                    stream.0,
+                    request.include_attachment_metadata,
+                    &file_store,
+                )
+                .await?
             }
             None => PostStreamDetailed::default(),
         };
@@ -514,7 +523,7 @@ pub async fn stream_posts_by_ids<V: ApiVersion>(
 }
 
 versioned_handlers! {
-    stream_posts_by_ids_handler_v0 / stream_posts_by_ids_handler_v1 => stream_posts_by_ids(request: RequestJson<shapes::PostStreamByIdsRequest>) -> shapes::PostStream;
+    stream_posts_by_ids_handler_v0 / stream_posts_by_ids_handler_v1 => stream_posts_by_ids(file_store: State<FileStore>, request: RequestJson<shapes::PostStreamByIdsRequest>) -> shapes::PostStream;
     #[utoipa::path(
         post,
         path = STREAM_POSTS_BY_IDS_ROUTE,

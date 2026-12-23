@@ -11,9 +11,9 @@ use crate::event_processor::utils::watcher::{
 };
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::models::file::FileDetails;
+use nexus_common::db::get_neo4j_graph;
+use nexus_common::models::file::FileStore;
 use nexus_common::models::takedown::is_taken_down;
-use nexus_common::models::traits::Collection;
 use nexus_watcher::events::handlers::file::blob_takedown_key;
 use pubky::{recovery_file, Keypair, ResourcePath};
 use pubky_social_specs::legacy_v0::traits::{HasIdPath, HashId as _};
@@ -97,8 +97,10 @@ async fn create_v1_file(
 
 /// Whether the owner's `File` node for `file_id` exists.
 async fn v0_file_node_exists(user_id: &str, file_id: &str) -> Result<bool> {
-    let nodes = FileDetails::get_by_ids(&[&[user_id, file_id]]).await?;
-    Ok(!nodes.is_empty() && nodes[0].is_some())
+    let node = FileStore::new(get_neo4j_graph()?)
+        .get(user_id, file_id)
+        .await?;
+    Ok(node.is_some())
 }
 
 /// A tag on a v1 file's address removes its folder and records the takedown under the blob's

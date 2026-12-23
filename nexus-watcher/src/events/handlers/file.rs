@@ -8,9 +8,10 @@ use crate::events::translation::social_v1::read_v1_file;
 use crate::events::EventProcessorError;
 use crate::homeserver::HomeserverClient;
 
+use nexus_common::db::get_neo4j_graph;
 use nexus_common::media::{file_folder, is_v1_file_id, FileVariant, V1_FILES_DIR};
+use nexus_common::models::file::FileStore;
 use nexus_common::models::user::UserIngestor;
-use nexus_common::models::{file::FileDetails, traits::Collection};
 use pubky::PubkyResource;
 use pubky_social_specs::{file_uri_builder, PubkyId};
 use std::path::{Path, PathBuf};
@@ -53,7 +54,9 @@ pub async fn sync_put(
     .await?;
 
     let file_details = file.into_details(&key);
-    file_details.put_to_graph().await?;
+    FileStore::new(get_neo4j_graph()?)
+        .put(&file_details)
+        .await?;
 
     Ok(())
 }
@@ -248,15 +251,9 @@ pub(crate) async fn temp_files(files_path: &Path) -> Vec<String> {
 pub async fn del(key: ResourceKey, files_path: &Path) -> Result<(), EventProcessorError> {
     debug!("Deleting file");
     if !is_v1_file_id(&key.resource_id) {
-        let result = FileDetails::get_by_ids(&[&[&key.owner_id, &key.resource_id]]).await?;
-
-        if result.is_empty() {
-            return Ok(());
-        }
-
-        if let Some(file_details) = &result[0] {
-            file_details.delete().await?;
-        }
+        FileStore::new(get_neo4j_graph()?)
+            .delete(&key.owner_id, &key.resource_id)
+            .await?;
     }
 
     let full_path = files_path.join(file_folder(key.owner_id.as_ref(), &key.resource_id));
