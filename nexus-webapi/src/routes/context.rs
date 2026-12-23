@@ -6,6 +6,7 @@ use axum::extract::FromRef;
 use nexus_common::db::{Cache, Graph};
 use nexus_common::models::file::FileStore;
 use nexus_common::models::follow::FollowStore;
+use nexus_common::models::tag::TagStore;
 use nexus_common::models::user::UserIngestor;
 use nexus_common::services::BootstrapService;
 
@@ -20,6 +21,8 @@ pub trait WebApiContext: Send + Sync {
     fn file_store(&self) -> &FileStore;
 
     fn follow_store(&self) -> &FollowStore;
+
+    fn tag_store(&self) -> &TagStore;
 
     fn bootstrap_service(&self) -> &BootstrapService;
 
@@ -43,6 +46,7 @@ struct ApiDependencies {
     // The stores are over the API's own connections, not the process-wide ones the watcher uses.
     file_store: FileStore,
     follow_store: FollowStore,
+    tag_store: TagStore,
     bootstrap_service: BootstrapService,
     files_path: PathBuf,
     ingestor: Arc<UserIngestor>,
@@ -57,6 +61,10 @@ impl WebApiContext for ApiDependencies {
 
     fn follow_store(&self) -> &FollowStore {
         &self.follow_store
+    }
+
+    fn tag_store(&self) -> &TagStore {
+        &self.tag_store
     }
 
     fn bootstrap_service(&self) -> &BootstrapService {
@@ -97,10 +105,12 @@ impl AppState {
         subprocess: MediaSubprocess,
     ) -> Self {
         let file_store = FileStore::new(graph.clone());
+        let tag_store = TagStore::new(graph.clone(), cache.clone());
         Self::from_context(Arc::new(ApiDependencies {
-            bootstrap_service: BootstrapService::new(file_store.clone()),
+            bootstrap_service: BootstrapService::new(file_store.clone(), tag_store.clone()),
             file_store,
             follow_store: FollowStore::new(graph, cache),
+            tag_store,
             files_path,
             ingestor,
             queued_variant_controller: VariantController::new(
@@ -138,6 +148,12 @@ impl FromRef<AppState> for FileStore {
 impl FromRef<AppState> for FollowStore {
     fn from_ref(state: &AppState) -> Self {
         state.follow_store().clone()
+    }
+}
+
+impl FromRef<AppState> for TagStore {
+    fn from_ref(state: &AppState) -> Self {
+        state.tag_store().clone()
     }
 }
 

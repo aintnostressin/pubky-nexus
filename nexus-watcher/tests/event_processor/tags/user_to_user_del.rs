@@ -6,13 +6,14 @@ use crate::event_processor::{
 use anyhow::Result;
 use chrono::Utc;
 use nexus_common::models::event::EventLine;
-use nexus_common::models::tag::{traits::TagCollection, user::TagUser};
+use nexus_common::models::tag::{TagPage, TagStore, Tagged};
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{PubkyAppTag, PubkyAppUser};
 
 #[tokio_shared_rt::test(shared)]
 async fn test_homeserver_del_tag_to_another_user() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let tags = TagStore::process_wide()?;
 
     // Step 1: Create the users
     let tagged_kp = Keypair::random();
@@ -64,10 +65,10 @@ async fn test_homeserver_del_tag_to_another_user() -> Result<()> {
     // CACHE_OP: Check if the tag is correctly updated in the cache
     let (_, events_in_redis_after) = EventLine::get_from_index(None, usize::MAX).await.unwrap();
     assert!(events_in_redis_after > events_in_redis_before);
-    let cache_user_tag =
-        TagUser::get_from_index(&tagged_user_id, None, None, None, None, None, false)
-            .await
-            .expect("Failed to get tag from cache");
+    let cache_user_tag = tags
+        .cached_tags(Tagged::User(&tagged_user_id), TagPage::default())
+        .await
+        .expect("Failed to get tag from cache");
 
     assert!(
         cache_user_tag.unwrap().is_empty(),

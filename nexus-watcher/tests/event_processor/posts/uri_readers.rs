@@ -6,7 +6,7 @@ use anyhow::Result;
 use chrono::Utc;
 use nexus_common::models::notification::{Notification, NotificationBody, PostChangedSource};
 use nexus_common::models::post::PostRelationships;
-use nexus_common::models::tag::view::TagView;
+use nexus_common::models::tag::TagStore;
 use nexus_common::types::Pagination;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::traits::HashId;
@@ -32,6 +32,7 @@ fn stored_uri(author_id: &str, post_id: &str) -> String {
 #[tokio_shared_rt::test(shared)]
 async fn test_tag_view_returns_target_post_stored_uri() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let tags = TagStore::process_wide()?;
 
     let author_kp = Keypair::random();
     let author_id = test
@@ -63,9 +64,7 @@ async fn test_tag_view_returns_target_post_stored_uri() -> Result<()> {
     let stored = stored_uri(&author_id, &post_id);
     set_post_uri(&author_id, &post_id, Some(&stored)).await?;
 
-    let view = TagView::get_by_tagger_and_id(&tagger_id, &tag_id)
-        .await?
-        .expect("tag view");
+    let view = tags.view(&tagger_id, &tag_id).await?.expect("tag view");
     assert_eq!(view.uri, stored);
 
     test.del(&tagger_kp, &tag_path).await?;

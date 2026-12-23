@@ -3,11 +3,10 @@ use crate::event_processor::users::utils::find_user_counts;
 use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::models::tag::user::TagUser;
 use nexus_common::{
     models::{
         notification::Notification,
-        tag::traits::{TagCollection, TaggersCollection},
+        tag::{TagPage, TagStore, Tagged},
     },
     types::Pagination,
 };
@@ -17,6 +16,7 @@ use pubky_social_specs::legacy_v0::{PubkyAppTag, PubkyAppUser};
 #[tokio_shared_rt::test(shared)]
 async fn test_homeserver_multi_user_tags() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let tags = TagStore::process_wide()?;
 
     // Step 1: Write in the homeserver and index in nexus
     let mut user_ids_and_kps = Vec::with_capacity(4);
@@ -97,10 +97,10 @@ async fn test_homeserver_multi_user_tags() -> Result<()> {
     assert!(post_fire_tag.taggers.contains(&tagger_c_id_kp.0));
 
     // CACHE_OP: Check if the tag is correctly cached
-    let cache_user_tag =
-        <TagUser as TagCollection>::get_from_index(tagged_id, None, None, None, None, None, false)
-            .await
-            .unwrap();
+    let cache_user_tag = tags
+        .cached_tags(Tagged::User(tagged_id), TagPage::default())
+        .await
+        .unwrap();
 
     assert!(cache_user_tag.is_some());
     let cache_tag_details = cache_user_tag.unwrap();
@@ -169,10 +169,10 @@ async fn test_homeserver_multi_user_tags() -> Result<()> {
 
     // CACHE_OP: Check if the tag is correctly deleted from cache
     // Sorted:Users:Tag:author_id
-    let cache_post_tag =
-        <TagUser as TagCollection>::get_from_index(tagged_id, None, None, None, None, None, false)
-            .await
-            .expect("Failed to get tag from cache");
+    let cache_post_tag = tags
+        .cached_tags(Tagged::User(tagged_id), TagPage::default())
+        .await
+        .expect("Failed to get tag from cache");
 
     assert!(
         cache_post_tag.unwrap().is_empty(),
@@ -180,19 +180,17 @@ async fn test_homeserver_multi_user_tags() -> Result<()> {
     );
 
     // User:Taggers:author_id:label
-    let wind_label_key = vec![tagged_id.as_str(), label_wind];
-    let (wind_taggers_result, _) =
-        <TagUser as TaggersCollection>::get_from_index(wind_label_key, None, None, None, None)
-            .await
-            .unwrap();
-    assert!(wind_taggers_result.is_empty());
+    let wind_taggers_result = tags
+        .has_taggers(Tagged::User(tagged_id), label_wind)
+        .await
+        .unwrap();
+    assert!(!wind_taggers_result);
 
-    let earth_label_key = vec![tagged_id.as_str(), label_earth];
-    let (earth_taggers_result, _) =
-        <TagUser as TaggersCollection>::get_from_index(earth_label_key, None, None, None, None)
-            .await
-            .unwrap();
-    assert!(earth_taggers_result.is_empty());
+    let earth_taggers_result = tags
+        .has_taggers(Tagged::User(tagged_id), label_earth)
+        .await
+        .unwrap();
+    assert!(!earth_taggers_result);
 
     // Sorted:Tags:Global:User:Taggers:{label} members must be gone as well
     let wind_score = check_member_user_tag_taggers(tagged_id, label_wind)

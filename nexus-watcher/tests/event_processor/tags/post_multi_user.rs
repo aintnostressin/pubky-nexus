@@ -12,10 +12,7 @@ use chrono::Utc;
 use nexus_common::{
     models::{
         notification::Notification,
-        tag::{
-            post::TagPost,
-            traits::{TagCollection, TaggersCollection},
-        },
+        tag::{TagPage, TagStore, Tagged},
     },
     types::Pagination,
 };
@@ -26,6 +23,7 @@ use pubky_social_specs::legacy_v0::{PubkyAppPost, PubkyAppTag, PubkyAppUser};
 #[tokio_shared_rt::test(shared)]
 async fn test_homeserver_multi_user_posts_tags() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let tags = TagStore::process_wide()?;
 
     // Step 1: Write in the homeserver and index in nexus
     let mut user_kps_and_ids = Vec::with_capacity(4);
@@ -118,17 +116,10 @@ async fn test_homeserver_multi_user_posts_tags() -> Result<()> {
     assert!(post_fire_tag.taggers.contains(&tagger_c_kp_id.1));
 
     // CACHE_OP: Check if the tag is correctly cached
-    let cache_post_tag = <TagPost as TagCollection>::get_from_index(
-        author_id,
-        Some(&post_id),
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let cache_post_tag = tags
+        .cached_tags(Tagged::post(author_id, &post_id), TagPage::default())
+        .await
+        .unwrap();
 
     assert!(cache_post_tag.is_some());
     let cache_tag_details = cache_post_tag.unwrap();
@@ -207,36 +198,27 @@ async fn test_homeserver_multi_user_posts_tags() -> Result<()> {
     // CACHE_OP: Check if the tag is correctly cached.
     // - Post:Taggers:author_id:post_id:label
     // - Sorted:Posts:Tag:author_id:post_id
-    let cache_post_tag = <TagPost as TagCollection>::get_from_index(
-        author_id,
-        Some(&post_id),
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .expect("Failed to get tag from cache");
+    let cache_post_tag = tags
+        .cached_tags(Tagged::post(author_id, &post_id), TagPage::default())
+        .await
+        .expect("Failed to get tag from cache");
     assert!(
         cache_post_tag.unwrap().is_empty(),
         "The SORTED SET index cannot exist for the tag"
     );
 
     // Post:Taggers:author_id:post_id:label
-    let water_label_key = vec![author_id.as_str(), post_id.as_str(), label_water];
-    let (water_taggers_result, _) =
-        <TagPost as TaggersCollection>::get_from_index(water_label_key, None, None, None, None)
-            .await
-            .unwrap();
-    assert!(water_taggers_result.is_empty());
+    let water_taggers_result = tags
+        .has_taggers(Tagged::post(author_id, &post_id), label_water)
+        .await
+        .unwrap();
+    assert!(!water_taggers_result);
 
-    let fire_label_key = vec![author_id.as_str(), post_id.as_str(), label_fire];
-    let (fire_taggers_result, _) =
-        <TagPost as TaggersCollection>::get_from_index(fire_label_key, None, None, None, None)
-            .await
-            .unwrap();
-    assert!(fire_taggers_result.is_empty());
+    let fire_taggers_result = tags
+        .has_taggers(Tagged::post(author_id, &post_id), label_fire)
+        .await
+        .unwrap();
+    assert!(!fire_taggers_result);
 
     // Check if post counts updated: Post:Counts:user_id:post_id
     let post_counts = find_post_counts(author_id, &post_id).await;

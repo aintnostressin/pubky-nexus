@@ -2,12 +2,7 @@ use criterion::{criterion_group, criterion_main};
 use criterion::{BenchmarkId, Criterion};
 use nexus_common::models::resource::tag::TagResource;
 use nexus_common::models::resource::view::ResourceView;
-use nexus_common::models::tag::global::Taggers;
-use nexus_common::models::tag::post::TagPost;
-use nexus_common::models::tag::stream::HotTags;
-use nexus_common::models::tag::traits::{TagCollection, TaggersCollection};
-use nexus_common::models::tag::user::TagUser;
-use nexus_common::models::tag::view::TagView;
+use nexus_common::models::tag::{TagPage, TagStore, Tagged};
 use nexus_common::types::routes::HotTagsInputDTO;
 use nexus_common::types::{Pagination, StreamReach, Timeframe, WotDepth};
 use setup::run_setup;
@@ -25,13 +20,15 @@ fn bench_get_user_tags(c: &mut Criterion) {
 
     let user_id = "4snwyct86m383rsduhw5xgcxpw7c63j3pq8x4ycqikxgik8y64ro";
     let rt = Runtime::new().unwrap();
+    let tags = TagStore::process_wide().unwrap();
 
     c.bench_with_input(
         BenchmarkId::new("bench_get_user_tags", user_id),
         &user_id,
         |b, &id| {
             b.to_async(&rt).iter(|| async {
-                let tag_details_list = TagUser::get_by_id(id, None, None, None, None, None, None)
+                let tag_details_list = tags
+                    .user_tags(id, None, None, TagPage::default())
                     .await
                     .unwrap();
                 std::hint::black_box(tag_details_list);
@@ -49,23 +46,22 @@ fn bench_get_wot_user_tags(c: &mut Criterion) {
 
     let user_id = "c4yotzcb76d31y44jsymtdcowqg7oyqej46jty3yy7ybtzt9x41o";
     let rt = Runtime::new().unwrap();
+    let tags = TagStore::process_wide().unwrap();
 
     c.bench_with_input(
         BenchmarkId::new("bench_get_wot_user_tags", user_id),
         &user_id,
         |b, &id| {
             b.to_async(&rt).iter(|| async {
-                let tag_details_list = TagUser::get_by_id(
-                    id,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some("bbkdkhm97pytrb785rdpornkjpcxi331hpq446ckn6rhb4abiguy"),
-                    Some(WotDepth::new(3).unwrap()),
-                )
-                .await
-                .unwrap();
+                let tag_details_list = tags
+                    .user_tags(
+                        id,
+                        Some("bbkdkhm97pytrb785rdpornkjpcxi331hpq446ckn6rhb4abiguy"),
+                        Some(WotDepth::new(3).unwrap()),
+                        TagPage::default(),
+                    )
+                    .await
+                    .unwrap();
                 std::hint::black_box(tag_details_list);
             });
         },
@@ -81,16 +77,17 @@ fn bench_get_user_tag_taggers(c: &mut Criterion) {
 
     let user_id = "5f4e8eoogmkhqeyo5ijdix3ma6rw9byj8m36yrjp78pnxxc379to";
     let rt = Runtime::new().unwrap();
+    let tags = TagStore::process_wide().unwrap();
 
     c.bench_with_input(
         BenchmarkId::new("bench_get_user_tag_taggers", user_id),
         &user_id,
         |b, &id| {
             b.to_async(&rt).iter(|| async {
-                let taggers =
-                    TagUser::get_tagger_by_id(id, None, "pubky", Pagination::default(), None, None)
-                        .await
-                        .unwrap();
+                let taggers = tags
+                    .taggers(Tagged::User(id), "pubky", None, Pagination::default())
+                    .await
+                    .unwrap();
                 std::hint::black_box(taggers);
             });
         },
@@ -106,22 +103,22 @@ fn bench_get_wot_user_tag_taggers(c: &mut Criterion) {
 
     let user_id = "c4yotzcb76d31y44jsymtdcowqg7oyqej46jty3yy7ybtzt9x41o";
     let rt = Runtime::new().unwrap();
+    let tags = TagStore::process_wide().unwrap();
 
     c.bench_with_input(
         BenchmarkId::new("bench_get_wot_user_tag_taggers", user_id),
         &user_id,
         |b, &id| {
             b.to_async(&rt).iter(|| async {
-                let taggers = TagUser::get_tagger_by_id(
-                    id,
-                    None,
-                    "now",
-                    Pagination::default(),
-                    Some("bbkdkhm97pytrb785rdpornkjpcxi331hpq446ckn6rhb4abiguy"),
-                    Some(WotDepth::new(3).unwrap()),
-                )
-                .await
-                .unwrap();
+                let taggers = tags
+                    .trusted_taggers(
+                        id,
+                        "now",
+                        "bbkdkhm97pytrb785rdpornkjpcxi331hpq446ckn6rhb4abiguy",
+                        Pagination::default(),
+                    )
+                    .await
+                    .unwrap();
                 std::hint::black_box(taggers);
             });
         },
@@ -138,6 +135,7 @@ fn bench_get_post_tags(c: &mut Criterion) {
     let user_id = "4snwyct86m383rsduhw5xgcxpw7c63j3pq8x4ycqikxgik8y64ro";
     let post_id = "2Z1NJPW2QHGG0";
     let rt = Runtime::new().unwrap();
+    let tags = TagStore::process_wide().unwrap();
 
     c.bench_with_input(
         BenchmarkId::new(
@@ -147,10 +145,10 @@ fn bench_get_post_tags(c: &mut Criterion) {
         &[user_id, post_id],
         |b, &params| {
             b.to_async(&rt).iter(|| async {
-                let tag_details_list =
-                    TagPost::get_by_id(params[0], Some(params[1]), None, None, None, None, None)
-                        .await
-                        .unwrap();
+                let tag_details_list = tags
+                    .tags(Tagged::post(params[0], params[1]), None, TagPage::default())
+                    .await
+                    .unwrap();
                 std::hint::black_box(tag_details_list);
             });
         },
@@ -167,6 +165,7 @@ fn bench_get_wot_post_tags(c: &mut Criterion) {
     let post_id = "2Z1NJPW2QHGG0";
     let viewer_id = "bbkdkhm97pytrb785rdpornkjpcxi331hpq446ckn6rhb4abiguy";
     let rt = Runtime::new().unwrap();
+    let tags = TagStore::process_wide().unwrap();
 
     c.bench_with_input(
         BenchmarkId::new(
@@ -176,17 +175,16 @@ fn bench_get_wot_post_tags(c: &mut Criterion) {
         &[author_id, post_id, viewer_id],
         |b, &params| {
             b.to_async(&rt).iter(|| async {
-                let tag_details_list = TagPost::get_wot_tags_by_post(
-                    params[0],
-                    params[1],
-                    params[2],
-                    WotDepth::new(3).unwrap(),
-                    None,
-                    None,
-                    None,
-                )
-                .await
-                .unwrap();
+                let tag_details_list = tags
+                    .trusted_post_tags(
+                        params[0],
+                        params[1],
+                        params[2],
+                        WotDepth::new(3).unwrap(),
+                        TagPage::default(),
+                    )
+                    .await
+                    .unwrap();
                 std::hint::black_box(tag_details_list);
             });
         },
@@ -228,6 +226,7 @@ fn bench_get_post_tag_taggers(c: &mut Criterion) {
     let user_id = "5f4e8eoogmkhqeyo5ijdix3ma6rw9byj8m36yrjp78pnxxc379to";
     let post_id = "0RDV7ABDZDW0";
     let rt = Runtime::new().unwrap();
+    let tags = TagStore::process_wide().unwrap();
 
     c.bench_with_input(
         BenchmarkId::new(
@@ -237,16 +236,15 @@ fn bench_get_post_tag_taggers(c: &mut Criterion) {
         &[user_id, post_id],
         |b, &params| {
             b.to_async(&rt).iter(|| async {
-                let taggers = TagPost::get_tagger_by_id(
-                    params[0],
-                    Some(params[1]),
-                    "free",
-                    Pagination::default(),
-                    None,
-                    None,
-                )
-                .await
-                .unwrap();
+                let taggers = tags
+                    .taggers(
+                        Tagged::post(params[0], params[1]),
+                        "free",
+                        None,
+                        Pagination::default(),
+                    )
+                    .await
+                    .unwrap();
                 std::hint::black_box(taggers);
             });
         },
@@ -286,11 +284,12 @@ fn bench_get_global_hot_tags(c: &mut Criterion) {
     run_setup();
 
     let rt = Runtime::new().unwrap();
+    let tags = TagStore::process_wide().unwrap();
 
     c.bench_function("bench_get_global_hot_tags", |b| {
         b.to_async(&rt).iter(|| async {
             let input = HotTagsInputDTO::new(Timeframe::AllTime, 0, 40, 10, None);
-            let stream_tag = HotTags::get_hot_tags(None, None, &input).await.unwrap();
+            let stream_tag = tags.hot_tags(None, None, &input).await.unwrap();
             std::hint::black_box(stream_tag);
         });
     });
@@ -305,22 +304,17 @@ fn bench_get_global_tag_taggers(c: &mut Criterion) {
 
     let label = "ha";
     let rt: Runtime = Runtime::new().unwrap();
+    let tags = TagStore::process_wide().unwrap();
 
     c.bench_with_input(
         BenchmarkId::new("bench_get_global_tag_taggers", format!("label: {label}")),
         &[label],
         |b, &params| {
             b.to_async(&rt).iter(|| async {
-                let tag_taggers = Taggers::get_global_taggers(
-                    String::from(params[0]),
-                    None,
-                    None,
-                    0,
-                    20,
-                    Timeframe::AllTime,
-                )
-                .await
-                .unwrap();
+                let tag_taggers = tags
+                    .global_taggers(params[0], None, None, 0, 20, Timeframe::AllTime)
+                    .await
+                    .unwrap();
                 std::hint::black_box(tag_taggers);
             });
         },
@@ -339,6 +333,7 @@ fn bench_get_following_reach_hot_tags(c: &mut Criterion) {
     let user_id = "o1gg96ewuojmopcjbz8895478wdtxtzzuxnfjjz8o8e77csa1ngo";
     let reach_by = format!("{:?}", StreamReach::Following);
     let rt: Runtime = Runtime::new().unwrap();
+    let tags = TagStore::process_wide().unwrap();
 
     c.bench_with_input(
         BenchmarkId::new(
@@ -355,13 +350,10 @@ fn bench_get_following_reach_hot_tags(c: &mut Criterion) {
                     taggers_limit: 20,
                     tagged_type: None,
                 };
-                let profile = HotTags::get_hot_tags(
-                    Some(String::from(params[0])),
-                    Some(StreamReach::Following),
-                    &input,
-                )
-                .await
-                .unwrap();
+                let profile = tags
+                    .hot_tags(Some(params[0]), Some(StreamReach::Following), &input)
+                    .await
+                    .unwrap();
                 std::hint::black_box(profile);
             });
         },
@@ -380,6 +372,7 @@ fn bench_get_followers_reach_hot_tags(c: &mut Criterion) {
     let user_id = "o1gg96ewuojmopcjbz8895478wdtxtzzuxnfjjz8o8e77csa1ngo";
     let reach_by = format!("{:?}", StreamReach::Followers);
     let rt: Runtime = Runtime::new().unwrap();
+    let tags = TagStore::process_wide().unwrap();
 
     c.bench_with_input(
         BenchmarkId::new(
@@ -396,13 +389,10 @@ fn bench_get_followers_reach_hot_tags(c: &mut Criterion) {
                     taggers_limit: 20,
                     tagged_type: None,
                 };
-                let profile = HotTags::get_hot_tags(
-                    Some(String::from(params[0])),
-                    Some(StreamReach::Followers),
-                    &input,
-                )
-                .await
-                .unwrap();
+                let profile = tags
+                    .hot_tags(Some(params[0]), Some(StreamReach::Followers), &input)
+                    .await
+                    .unwrap();
                 std::hint::black_box(profile);
             });
         },
@@ -421,6 +411,7 @@ fn bench_get_friends_reach_hot_tags(c: &mut Criterion) {
     let user_id = "o1gg96ewuojmopcjbz8895478wdtxtzzuxnfjjz8o8e77csa1ngo";
     let reach_by = format!("{:?}", StreamReach::Friends);
     let rt: Runtime = Runtime::new().unwrap();
+    let tags = TagStore::process_wide().unwrap();
 
     c.bench_with_input(
         BenchmarkId::new(
@@ -437,13 +428,10 @@ fn bench_get_friends_reach_hot_tags(c: &mut Criterion) {
                     taggers_limit: 20,
                     tagged_type: None,
                 };
-                let profile = HotTags::get_hot_tags(
-                    Some(String::from(params[0])),
-                    Some(StreamReach::Friends),
-                    &input,
-                )
-                .await
-                .unwrap();
+                let profile = tags
+                    .hot_tags(Some(params[0]), Some(StreamReach::Friends), &input)
+                    .await
+                    .unwrap();
                 std::hint::black_box(profile);
             });
         },
@@ -460,15 +448,14 @@ fn bench_get_tag_by_tagger_and_id(c: &mut Criterion) {
     let tagger_id = "78guxwtzgtgpskij51om7t66awmqxznr6p7ogonfohoags6ahc5y";
     let tag_id = "2Z1N8QBQK9EG0";
     let rt = Runtime::new().unwrap();
+    let tags = TagStore::process_wide().unwrap();
 
     c.bench_with_input(
         BenchmarkId::new("bench_get_user_tags", tagger_id),
         &[tagger_id, tag_id],
         |b, &input| {
             b.to_async(&rt).iter(|| async {
-                let tag_details_list = TagView::get_by_tagger_and_id(input[0], input[1])
-                    .await
-                    .unwrap();
+                let tag_details_list = tags.view(input[0], input[1]).await.unwrap();
                 std::hint::black_box(tag_details_list);
             });
         },
@@ -485,15 +472,14 @@ fn bench_get_resource_tag_by_tagger_and_id(c: &mut Criterion) {
     let tagger_id = "emq37ky6fbnaun7q1ris6rx3mqmw3a33so1txfesg9jj3ak9ryoy";
     let tag_id = "RES_TAG_001";
     let rt = Runtime::new().unwrap();
+    let tags = TagStore::process_wide().unwrap();
 
     c.bench_with_input(
         BenchmarkId::new("bench_get_resource_tag", tagger_id),
         &[tagger_id, tag_id],
         |b, &input| {
             b.to_async(&rt).iter(|| async {
-                let tag_view = TagView::get_by_tagger_and_id(input[0], input[1])
-                    .await
-                    .unwrap();
+                let tag_view = tags.view(input[0], input[1]).await.unwrap();
                 std::hint::black_box(tag_view);
             });
         },

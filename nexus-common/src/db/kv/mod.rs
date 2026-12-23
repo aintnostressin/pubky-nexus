@@ -15,6 +15,7 @@ pub use index::search::AuthorFilter;
 pub use index::sets;
 pub use index::sorted_sets::sorted_key;
 pub use index::sorted_sets::{ScoreAction, SortOrder};
+pub(crate) use index::{json, sorted_sets};
 pub use last_save::get_last_rdb_save_time;
 pub use lock::{release_lock, try_acquire_lock};
 pub use setup::setup_cache;

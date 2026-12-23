@@ -83,6 +83,7 @@ mod live {
     use crate::models::file::FileStore;
     use crate::models::post::PostKind;
     use crate::models::post::{KindFilter, PostStream, StreamSource};
+    use crate::models::tag::TagStore;
     use crate::models::user::SocialGraphStatus;
     use crate::services::BootstrapService;
     use crate::types::{DynError, Pagination, StreamSorting};
@@ -634,7 +635,10 @@ mod live {
             .to_string();
         let rank: Option<f64> = conn.zscore(ranking_key(), &author).await?;
         let rank = rank.ok_or("the fixture ranks the newest post's author")?;
-        let bootstrap = BootstrapService::new(FileStore::new(get_neo4j_graph()?));
+        let bootstrap = BootstrapService::new(
+            FileStore::new(get_neo4j_graph()?),
+            TagStore::process_wide()?,
+        );
 
         let _: () = conn.zrem(ranking_key(), &author).await?;
         let hidden = reconcile().await;

@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use nexus_common::models::tag::stream::HotTags;
+use nexus_common::models::tag::TagStore;
 use nexus_common::types::Timeframe;
 use std::error::Error;
 use std::time::Duration;
@@ -41,7 +41,8 @@ impl Job for HotTagsCacheJob {
     }
 
     async fn run(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
-        match timeout(REFRESH_TIMEOUT, HotTags::fetch_and_cache(&self.0)).await {
+        let tags = TagStore::process_wide()?;
+        match timeout(REFRESH_TIMEOUT, tags.refresh_hot_tags(&self.0)).await {
             Ok(result) => Ok(result?),
             Err(_elapsed) => Err(Box::new(RefreshTimedOut {
                 timeframe: self.0.clone(),

@@ -17,7 +17,7 @@
 use std::fmt;
 use std::ops::Deref;
 
-use nexus_common::models::tag::traits::taggers::TaggersTuple;
+use nexus_common::models::tag::TaggersTuple;
 use nexus_common::models::tag::{self, Taggers};
 use pubky_social_specs::{sanitize_tag_label, validate_tag_label};
 use serde::{Deserialize, Serialize};

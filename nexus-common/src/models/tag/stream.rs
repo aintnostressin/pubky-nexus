@@ -1,5 +1,5 @@
-use crate::db::kv::{RedisResult, SortOrder};
-use crate::db::{fetch_key_from_graph, queries, RedisOps};
+use crate::db::kv::{sorted_sets, RedisResult, SortOrder};
+use crate::db::queries;
 use crate::models::error::ModelResult;
 use crate::types::routes::HotTagsInputDTO;
 use crate::types::{StreamReach, Timeframe};
@@ -10,6 +10,7 @@ use tracing::{debug, warn};
 use utoipa::ToSchema;
 
 use super::global::{CachedTaggers, HotTagsTaggers, Taggers};
+use super::store::TagStore;
 use super::TaggedType;
 
 pub const HOT_TAGS_CACHE_PREFIX: &str = "Cache";
@@ -30,8 +31,6 @@ pub struct HotTag {
 #[derive(Serialize, Deserialize, Debug, ToSchema, Default, Clone)]
 pub struct HotTags(pub Vec<HotTag>);
 
-impl RedisOps for HotTags {}
-
 // Implement Deref so TagList can be used like Vec<String>
 impl Deref for HotTags {
     type Target = Vec<HotTag>;
@@ -49,7 +48,7 @@ impl FromIterator<HotTag> for HotTags {
     }
 }
 
-impl HotTags {
+impl TagStore {
     /// It dynamically determines whether to fetch **global hot tags** or **user-specific hot tags**
     /// based on the provided `user_id` and `reach` parameters
     ///
@@ -57,21 +56,18 @@ impl HotTags {
     /// * `user_id` - An optional user ID
     /// * `reach` - An optional `TagStreamReach` value specifying the scope of tag retrieval
     /// * `hot_tags_input` - The input parameters received from the API endpoint
-    pub async fn get_hot_tags(
-        user_id: Option<String>,
+    pub async fn hot_tags(
+        &self,
+        user_id: Option<&str>,
         reach: Option<StreamReach>,
         hot_tags_input: &HotTagsInputDTO,
     ) -> ModelResult<Option<HotTags>> {
         match user_id {
             Some(user_id) => {
-                HotTags::get_hot_tags_by_reach(
-                    user_id,
-                    reach.unwrap_or(StreamReach::Following),
-                    hot_tags_input,
-                )
-                .await
+                let reach = reach.unwrap_or(StreamReach::Following);
+                self.hot_tags_by_reach(user_id, reach, hot_tags_input).await
             }
-            None => HotTags::get_global_hot_tags(hot_tags_input).await,
+            None => self.global_hot_tags(hot_tags_input).await,
         }
     }
 
@@ -83,24 +79,27 @@ impl HotTags {
     /// * `user_id` - The ID of the user whose reach is used for filtering hot tags
     /// * `reach` - The `TagStreamReach` parameter that defines the scope of tag retrieval
     /// * `hot_tags_input` - The input parameters received from the API endpoint
-    async fn get_hot_tags_by_reach(
-        user_id: String,
+    async fn hot_tags_by_reach(
+        &self,
+        user_id: &str,
         reach: StreamReach,
         hot_tags_input: &HotTagsInputDTO,
     ) -> ModelResult<Option<HotTags>> {
-        let query = queries::get::get_hot_tags_by_reach(user_id.as_str(), reach, hot_tags_input);
-        fetch_key_from_graph::<HotTags>(query, "hot_tags")
-            .await
-            .map_err(Into::into)
+        let query = queries::get::get_hot_tags_by_reach(user_id, reach, hot_tags_input);
+        Ok(self.graph.fetch_key(query, "hot_tags").await?)
     }
 
     /// Cache hit, including an empty page. On a missing key, refresh then re-read
     /// so `skip`/`limit`/`taggers_limit` apply to the snapshot, not the graph result.
-    async fn get_global_hot_tags(hot_tags_input: &HotTagsInputDTO) -> ModelResult<Option<HotTags>> {
-        if let Some(cached) =
-            HotTags::get_from_global_cache(hot_tags_input, HOT_TAGS_CACHE_PREFIX).await?
-        {
-            return Ok(Some(cached));
+    async fn global_hot_tags(
+        &self,
+        hot_tags_input: &HotTagsInputDTO,
+    ) -> ModelResult<Option<HotTags>> {
+        let cached = self
+            .cached_hot_tags(hot_tags_input, HOT_TAGS_CACHE_PREFIX)
+            .await?;
+        if cached.is_some() {
+            return Ok(cached);
         }
 
         // A skip past the snapshot is an empty page no matter what the graph holds,
@@ -109,15 +108,15 @@ impl HotTags {
             return Ok(Some(HotTags::default()));
         }
 
-        HotTags::fetch_and_cache(&hot_tags_input.timeframe).await?;
-        HotTags::get_from_global_cache(hot_tags_input, HOT_TAGS_CACHE_PREFIX)
-            .await
-            .map_err(Into::into)
+        self.refresh_hot_tags(&hot_tags_input.timeframe).await?;
+        Ok(self
+            .cached_hot_tags(hot_tags_input, HOT_TAGS_CACHE_PREFIX)
+            .await?)
     }
 
     /// Scan the top [`GLOBAL_HOT_TAGS_CACHE_SIZE`] post tags and replace the cache.
     /// A result with no tags leaves the previous ranking in place.
-    pub async fn fetch_and_cache(timeframe: &Timeframe) -> ModelResult<()> {
+    pub async fn refresh_hot_tags(&self, timeframe: &Timeframe) -> ModelResult<()> {
         let query_input = HotTagsInputDTO::new(
             timeframe.clone(),
             GLOBAL_HOT_TAGS_CACHE_SIZE,
@@ -126,13 +125,15 @@ impl HotTags {
             Some(TaggedType::Post),
         );
         let query = queries::get::get_global_hot_tags(&query_input);
-        let result = fetch_key_from_graph::<HotTags>(query, "hot_tags").await?;
-        HotTags::write_or_preserve_cache(result, timeframe, HOT_TAGS_CACHE_PREFIX).await
+        let result = self.graph.fetch_key(query, "hot_tags").await?;
+        self.write_or_preserve_hot_tags(result, timeframe, HOT_TAGS_CACHE_PREFIX)
+            .await
     }
 
     /// A result with tags replaces both keys; anything else is a no-op.
     /// Tests pass their own `prefix` so they never touch production keys.
-    async fn write_or_preserve_cache(
+    async fn write_or_preserve_hot_tags(
+        &self,
         result: Option<HotTags>,
         timeframe: &Timeframe,
         prefix: &str,
@@ -140,7 +141,7 @@ impl HotTags {
         match result {
             Some(hot_tags) if !hot_tags.is_empty() => {
                 debug!(%timeframe, count = hot_tags.len(), "Writing hot tags cache");
-                HotTags::put_to_global_cache(hot_tags, timeframe, prefix).await?;
+                self.cache_hot_tags(&hot_tags, timeframe, prefix).await?;
             }
             _ => warn!(%timeframe, "Graph returned no hot tags — previous cache left untouched"),
         }
@@ -148,22 +149,22 @@ impl HotTags {
     }
 
     /// `None` if either key is missing. `Some([])` if both exist but this window is empty.
-    async fn get_from_global_cache(
+    async fn cached_hot_tags(
+        &self,
         hot_tags_input: &HotTagsInputDTO,
         prefix: &str,
     ) -> RedisResult<Option<HotTags>> {
-        let timeframe = hot_tags_input.timeframe.to_string();
-        let key_parts = Self::build_hot_tags_key_parts(&timeframe);
-
-        let taggers_by_label = Taggers::get_from_index(&hot_tags_input.timeframe, prefix).await?;
-        let scores = HotTags::try_from_index_sorted_set(
-            &key_parts,
+        let timeframe = &hot_tags_input.timeframe;
+        let taggers_by_label = self.cached_hot_taggers(timeframe, prefix).await?;
+        let scores = sorted_sets::get_range(
+            &*self.cache,
+            prefix,
+            &hot_tags_key(timeframe),
             None,
             None,
             Some(hot_tags_input.skip),
             Some(hot_tags_input.limit),
             SortOrder::Descending,
-            Some(prefix),
         )
         .await?;
 
@@ -177,11 +178,7 @@ impl HotTags {
                 let cached = taggers_by_label.get(&label)?;
                 Some(HotTag {
                     label,
-                    taggers_id: Taggers(Taggers::get_taggers_by_pagination(
-                        &cached.taggers,
-                        0,
-                        hot_tags_input.taggers_limit,
-                    )),
+                    taggers_id: Taggers(cached.taggers.page(0, hot_tags_input.taggers_limit)),
                     tagged_count: score as u64,
                     taggers_count: cached.total,
                 })
@@ -191,13 +188,12 @@ impl HotTags {
     }
 
     /// Overwrite taggers JSON and atomically replace the score set.
-    async fn put_to_global_cache(
-        hot_tags_list: HotTags,
+    async fn cache_hot_tags(
+        &self,
+        hot_tags_list: &HotTags,
         timeframe: &Timeframe,
         prefix: &str,
     ) -> RedisResult<()> {
-        let timeframe_str = timeframe.to_string();
-        let key_parts = Self::build_hot_tags_key_parts(&timeframe_str);
         let scores: Vec<(f64, &str)> = hot_tags_list
             .iter()
             .map(|tag| (tag.tagged_count as f64, tag.label.as_str()))
@@ -215,25 +211,27 @@ impl HotTags {
             })
             .collect();
 
-        Taggers::put_to_index(HotTagsTaggers(taggers), timeframe, prefix).await?;
-        HotTags::replace_index_sorted_set(
-            &key_parts,
+        self.cache_hot_taggers(&HotTagsTaggers(taggers), timeframe, prefix)
+            .await?;
+        sorted_sets::replace(
+            &*self.cache,
+            prefix,
+            &hot_tags_key(timeframe),
             &scores,
-            Some(prefix),
             Some(timeframe.to_cache_period()),
         )
         .await
     }
 
-    fn build_hot_tags_key_parts(timeframe: &str) -> Vec<&str> {
-        [&POST_HOT_TAGS[..], &[timeframe]].concat()
-    }
-
     /// Warm AllTime and ThisMonth from the graph.
-    pub async fn reindex() -> ModelResult<()> {
-        HotTags::fetch_and_cache(&Timeframe::AllTime).await?;
-        HotTags::fetch_and_cache(&Timeframe::ThisMonth).await
+    pub async fn reindex_hot_tags(&self) -> ModelResult<()> {
+        self.refresh_hot_tags(&Timeframe::AllTime).await?;
+        self.refresh_hot_tags(&Timeframe::ThisMonth).await
     }
+}
+
+fn hot_tags_key(timeframe: &Timeframe) -> String {
+    format!("{}:{timeframe}", POST_HOT_TAGS.join(":"))
 }
 
 #[cfg(test)]
@@ -248,9 +246,10 @@ mod tests {
     async fn write_or_preserve_cache_keeps_existing_ranking_on_empty_graph_result(
     ) -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let tags = TagStore::process_wide()?;
         let timeframe = Timeframe::Today;
-        HotTags::put_to_global_cache(
-            HotTags(vec![
+        tags.cache_hot_tags(
+            &HotTags(vec![
                 hot_tag("bitcoin", 10, &["alice"]),
                 hot_tag("nostr", 5, &["bob"]),
             ]),
@@ -259,10 +258,11 @@ mod tests {
         )
         .await?;
 
-        HotTags::write_or_preserve_cache(Some(HotTags::default()), &timeframe, TEST_PREFIX).await?;
-        assert_cached_labels(&timeframe, &["bitcoin", "nostr"]).await?;
+        tags.write_or_preserve_hot_tags(Some(HotTags::default()), &timeframe, TEST_PREFIX)
+            .await?;
+        assert_cached_labels(&tags, &timeframe, &["bitcoin", "nostr"]).await?;
 
-        clear_test_cache(&timeframe).await?;
+        clear_test_cache(&tags, &timeframe).await?;
         Ok(())
     }
 
@@ -270,18 +270,20 @@ mod tests {
     async fn write_or_preserve_cache_keeps_existing_ranking_on_none_graph_result(
     ) -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let tags = TagStore::process_wide()?;
         let timeframe = Timeframe::ThisWeek;
-        HotTags::put_to_global_cache(
-            HotTags(vec![hot_tag("pubky", 20, &["carol"])]),
+        tags.cache_hot_tags(
+            &HotTags(vec![hot_tag("pubky", 20, &["carol"])]),
             &timeframe,
             TEST_PREFIX,
         )
         .await?;
 
-        HotTags::write_or_preserve_cache(None, &timeframe, TEST_PREFIX).await?;
-        assert_cached_labels(&timeframe, &["pubky"]).await?;
+        tags.write_or_preserve_hot_tags(None, &timeframe, TEST_PREFIX)
+            .await?;
+        assert_cached_labels(&tags, &timeframe, &["pubky"]).await?;
 
-        clear_test_cache(&timeframe).await?;
+        clear_test_cache(&tags, &timeframe).await?;
         Ok(())
     }
 
@@ -289,9 +291,10 @@ mod tests {
     async fn write_or_preserve_cache_replaces_existing_ranking_on_non_empty_graph_result(
     ) -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let tags = TagStore::process_wide()?;
         let timeframe = Timeframe::ThisMonth;
-        HotTags::put_to_global_cache(
-            HotTags(vec![
+        tags.cache_hot_tags(
+            &HotTags(vec![
                 hot_tag("stale", 1, &["dave"]),
                 hot_tag("dropped", 2, &["erin"]),
             ]),
@@ -300,31 +303,33 @@ mod tests {
         )
         .await?;
 
-        HotTags::write_or_preserve_cache(
+        tags.write_or_preserve_hot_tags(
             Some(HotTags(vec![hot_tag("fresh", 99, &["frank"])])),
             &timeframe,
             TEST_PREFIX,
         )
         .await?;
-        assert_cached_labels(&timeframe, &["fresh"]).await?;
+        assert_cached_labels(&tags, &timeframe, &["fresh"]).await?;
 
-        clear_test_cache(&timeframe).await?;
+        clear_test_cache(&tags, &timeframe).await?;
         Ok(())
     }
 
     /// The graph caps `taggers_id` at `GLOBAL_HOT_TAGS_TAGGERS_LIMIT` but counts every
     /// distinct tagger, so `taggers_count` has to round-trip the cache on its own. Read
-    /// back through `get_from_global_cache`, since deriving it from the stored sample is
+    /// back through `cached_hot_tags`, since deriving it from the stored sample is
     /// the regression this guards.
     #[tokio_shared_rt::test(shared)]
     async fn tagger_total_round_trips_the_cache_apart_from_the_sample() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let tags = TagStore::process_wide()?;
         let timeframe = Timeframe::AllTime;
         let mut tag = hot_tag("bitcoin", 42, &["alice", "bob"]);
         tag.taggers_count = 137;
-        HotTags::put_to_global_cache(HotTags(vec![tag]), &timeframe, TEST_PREFIX).await?;
+        tags.cache_hot_tags(&HotTags(vec![tag]), &timeframe, TEST_PREFIX)
+            .await?;
 
-        let cached = read_raw_taggers(&timeframe)
+        let cached = read_raw_taggers(&tags, &timeframe)
             .await?
             .expect("cache taggers must exist");
         let bitcoin = cached.get("bitcoin").expect("label must be cached");
@@ -338,7 +343,8 @@ mod tests {
             GLOBAL_HOT_TAGS_TAGGERS_LIMIT,
             Some(TaggedType::Post),
         );
-        let hot_tags = HotTags::get_from_global_cache(&input, TEST_PREFIX)
+        let hot_tags = tags
+            .cached_hot_tags(&input, TEST_PREFIX)
             .await?
             .expect("the snapshot must be a cache hit");
         let [read_back] = &hot_tags.0[..] else {
@@ -354,7 +360,7 @@ mod tests {
             "the score survives the sorted set"
         );
 
-        clear_test_cache(&timeframe).await?;
+        clear_test_cache(&tags, &timeframe).await?;
         Ok(())
     }
 
@@ -368,13 +374,14 @@ mod tests {
     }
 
     async fn assert_cached_labels(
+        tags: &TagStore,
         timeframe: &Timeframe,
         expected: &[&str],
     ) -> Result<(), DynError> {
-        let scores = read_raw_scores(timeframe)
+        let scores = read_raw_scores(tags, timeframe)
             .await?
             .expect("cache scores must exist");
-        let taggers = read_raw_taggers(timeframe)
+        let taggers = read_raw_taggers(tags, timeframe)
             .await?
             .expect("cache taggers must exist");
         assert_eq!(scores.len(), expected.len());
@@ -389,29 +396,40 @@ mod tests {
         Ok(())
     }
 
-    async fn read_raw_scores(timeframe: &Timeframe) -> RedisResult<Option<Vec<(String, f64)>>> {
-        let timeframe_str = timeframe.to_string();
-        let key_parts = HotTags::build_hot_tags_key_parts(&timeframe_str);
-        HotTags::try_from_index_sorted_set(
-            &key_parts,
+    async fn read_raw_scores(
+        tags: &TagStore,
+        timeframe: &Timeframe,
+    ) -> RedisResult<Option<Vec<(String, f64)>>> {
+        sorted_sets::get_range(
+            &*tags.cache,
+            TEST_PREFIX,
+            &hot_tags_key(timeframe),
             None,
             None,
             Some(0),
             Some(GLOBAL_HOT_TAGS_CACHE_SIZE),
             SortOrder::Descending,
-            Some(TEST_PREFIX),
         )
         .await
     }
 
-    async fn read_raw_taggers(timeframe: &Timeframe) -> RedisResult<Option<HotTagsTaggers>> {
-        Taggers::get_from_index(timeframe, TEST_PREFIX).await
+    async fn read_raw_taggers(
+        tags: &TagStore,
+        timeframe: &Timeframe,
+    ) -> RedisResult<Option<HotTagsTaggers>> {
+        tags.cached_hot_taggers(timeframe, TEST_PREFIX).await
     }
 
-    async fn clear_test_cache(timeframe: &Timeframe) -> RedisResult<()> {
-        let timeframe_str = timeframe.to_string();
-        let key_parts = HotTags::build_hot_tags_key_parts(&timeframe_str);
-        HotTags::replace_index_sorted_set(&key_parts, &[], Some(TEST_PREFIX), None).await?;
-        Taggers::put_to_index(HotTagsTaggers(HashMap::new()), timeframe, TEST_PREFIX).await
+    async fn clear_test_cache(tags: &TagStore, timeframe: &Timeframe) -> RedisResult<()> {
+        sorted_sets::replace(
+            &*tags.cache,
+            TEST_PREFIX,
+            &hot_tags_key(timeframe),
+            &[],
+            None,
+        )
+        .await?;
+        tags.cache_hot_taggers(&HotTagsTaggers(HashMap::new()), timeframe, TEST_PREFIX)
+            .await
     }
 }

@@ -6,7 +6,8 @@ use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
 use nexus_common::models::resource::view::ResourceView;
-use nexus_common::models::tag::search::TagSearch;
+use nexus_common::models::tag::search::PrefixFold;
+use nexus_common::models::tag::TagStore;
 use nexus_common::models::user::UserIngestor;
 use nexus_common::types::Pagination;
 use nexus_watcher::events::inputs::{ReferenceTarget, TagInput};
@@ -24,6 +25,7 @@ use pubky_social_specs::{
 #[tokio_shared_rt::test(shared)]
 async fn test_homeserver_put_resource_tag_external_uri() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let tags = TagStore::process_wide()?;
 
     // Create a tagger user
     let user_kp = Keypair::random();
@@ -81,7 +83,9 @@ async fn test_homeserver_put_resource_tag_external_uri() -> Result<()> {
     assert_eq!(tag_details[0].taggers, [tagger_user_id.as_str()]);
 
     // Global tag search index should contain the label
-    let tag_search = TagSearch::get_by_label(label, &Pagination::default()).await?;
+    let tag_search = tags
+        .search_labels(label, PrefixFold::Lowercase, &Pagination::default())
+        .await?;
     assert!(
         tag_search.is_some_and(|v| !v.is_empty()),
         "Label should exist in global tag search"
@@ -89,7 +93,7 @@ async fn test_homeserver_put_resource_tag_external_uri() -> Result<()> {
 
     // Cleanup: resource tag deletes leave the label in tag search
     test.del(&user_kp, &tag_path).await?;
-    TagSearch::del_from_index(label).await?;
+    tags.remove_label(label).await?;
     test.cleanup_user(&user_kp).await?;
 
     Ok(())
@@ -100,6 +104,7 @@ async fn test_homeserver_put_resource_tag_external_uri() -> Result<()> {
 #[tokio_shared_rt::test(shared)]
 async fn test_homeserver_resource_tag_retry_heals_search_index() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let tags = TagStore::process_wide()?;
 
     let user_kp = Keypair::random();
     let user = PubkyAppUser {
@@ -123,7 +128,7 @@ async fn test_homeserver_resource_tag_retry_heals_search_index() -> Result<()> {
 
     // Simulate the partial failure a retry recovers from: the edge exists, but
     // the search index write was lost
-    TagSearch::del_from_index(&label).await?;
+    tags.remove_label(&label).await?;
 
     // Re-put the same tag: the id hashes (uri, label), so it lands on the same
     // path and the graph reports the edge as Updated
@@ -133,7 +138,9 @@ async fn test_homeserver_resource_tag_retry_heals_search_index() -> Result<()> {
     };
     test.put(&user_kp, &tag_path, &retry_tag).await?;
 
-    let tag_search = TagSearch::get_by_label(&label, &Pagination::default()).await?;
+    let tag_search = tags
+        .search_labels(&label, PrefixFold::Lowercase, &Pagination::default())
+        .await?;
     assert!(
         tag_search.is_some_and(|v| !v.is_empty()),
         "The retry should add the label to tag search again"
@@ -141,7 +148,7 @@ async fn test_homeserver_resource_tag_retry_heals_search_index() -> Result<()> {
 
     // Resource tag deletes leave the label in tag search, so remove it here
     test.del(&user_kp, &tag_path).await?;
-    TagSearch::del_from_index(&label).await?;
+    tags.remove_label(&label).await?;
     test.cleanup_user(&user_kp).await?;
 
     Ok(())

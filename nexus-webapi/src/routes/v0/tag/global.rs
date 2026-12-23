@@ -4,11 +4,12 @@ use crate::routes::v0::version::{versioned_handlers, ApiVersion};
 use crate::routes::Path;
 use crate::routes::Query;
 use crate::{Error, Result};
+use axum::extract::State;
 use axum::Json;
 use nexus_common::models::tag::global::Taggers;
 use nexus_common::models::tag::stream::{HotTag, HotTags};
-use nexus_common::models::tag::TaggedType;
 use nexus_common::models::tag::Taggers as TaggersType;
+use nexus_common::models::tag::{TagStore, TaggedType};
 use nexus_common::types::routes::HotTagsInputDTO;
 use nexus_common::types::{StreamReach, Timeframe};
 use serde::Deserialize;
@@ -37,6 +38,7 @@ pub struct TagTaggersQuery {
 /// The one body behind `tag_taggers_handler_v0` and `tag_taggers_handler_v1`: the global
 /// taggers of the label as the version folds it.
 pub async fn tag_taggers<V: ApiVersion>(
+    State(tag_store): State<TagStore>,
     Path(label): Path<V::TagLabel>,
     Query(query): Query<TagTaggersQuery>,
 ) -> Result<Json<TaggersType>> {
@@ -53,15 +55,16 @@ pub async fn tag_taggers<V: ApiVersion>(
     let limit = query.pagination.limit_value();
     let timeframe = query.timeframe.unwrap_or(Timeframe::AllTime);
 
-    match Taggers::get_global_taggers(
-        label.to_string(),
-        query.user_id.map(|id| id.to_string()),
-        query.reach,
-        skip,
-        limit,
-        timeframe,
-    )
-    .await?
+    match tag_store
+        .global_taggers(
+            &label,
+            query.user_id.as_deref(),
+            query.reach,
+            skip,
+            limit,
+            timeframe,
+        )
+        .await?
     {
         Some(post) => Ok(Json(post)),
         None => Ok(Json(vec![])),
@@ -69,7 +72,7 @@ pub async fn tag_taggers<V: ApiVersion>(
 }
 
 versioned_handlers! {
-    tag_taggers_handler_v0 / tag_taggers_handler_v1 => tag_taggers(path: Path<shapes::TagLabel>, query: Query<TagTaggersQuery>) -> TaggersType;
+    tag_taggers_handler_v0 / tag_taggers_handler_v1 => tag_taggers(tag_store: State<TagStore>, path: Path<shapes::TagLabel>, query: Query<TagTaggersQuery>) -> TaggersType;
     #[utoipa::path(
         get,
         path = TAG_TAGGERS_ROUTE,
@@ -113,7 +116,10 @@ versioned_handlers! {
         (status = 500, description = "Internal server error")
     )
 )]
-pub async fn hot_tags_handler(Query(query): Query<HotTagsQuery>) -> Result<Json<HotTags>> {
+pub async fn hot_tags_handler(
+    State(tag_store): State<TagStore>,
+    Query(query): Query<HotTagsQuery>,
+) -> Result<Json<HotTags>> {
     debug!("GET {TAGS_HOT_ROUTE}, query: {:?}", query);
 
     // Check if user_id and reach are provided together
@@ -136,7 +142,9 @@ pub async fn hot_tags_handler(Query(query): Query<HotTagsQuery>) -> Result<Json<
         tagged_type: Some(TaggedType::Post),
     };
 
-    match HotTags::get_hot_tags(query.user_id.map(|id| id.to_string()), query.reach, &input).await?
+    match tag_store
+        .hot_tags(query.user_id.as_deref(), query.reach, &input)
+        .await?
     {
         Some(hot_tags) => Ok(Json(hot_tags)),
         None => Ok(Json(HotTags::default())),

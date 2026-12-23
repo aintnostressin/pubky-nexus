@@ -2,8 +2,8 @@ use super::utils::{check_member_user_tag_taggers, find_user_tag};
 use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::db::{fetch_all_rows_from_graph, queries, RedisOps};
-use nexus_common::models::tag::user::TagUser;
+use nexus_common::db::{fetch_all_rows_from_graph, queries};
+use nexus_common::models::tag::{TagStore, Tagged};
 use nexus_common::models::user::{UserSearch, UsersByTagSearch};
 use nexus_watcher::events::inputs::UserInput;
 use pubky::Keypair;
@@ -247,12 +247,16 @@ async fn test_users_by_tags_restores_recreated_users() -> Result<()> {
 async fn test_sync_index_score_derives_from_taggers_set() -> Result<()> {
     // Setup only initializes the shared stack connectors
     let _test = WatcherTest::setup(None).await?;
+    let tags = TagStore::process_wide()?;
 
     let user_id = "syncscorefixtureuser";
     let label = "synccheck";
     let taggers = ["syncscoretaggerone", "syncscoretaggertwo"];
 
-    TagUser::put_index_set(&[user_id, label], &taggers, None, None).await?;
+    let tagged = Tagged::User(user_id);
+    for tagger in taggers {
+        tags.add_tagger(tagged, label, tagger).await?;
+    }
     UsersByTagSearch::sync_index_score(user_id, label).await?;
     let score = check_member_user_tag_taggers(user_id, label)
         .await
@@ -263,9 +267,9 @@ async fn test_sync_index_score_derives_from_taggers_set() -> Result<()> {
         "Score must equal the taggers set cardinality"
     );
 
-    TagUser(taggers.iter().map(|t| t.to_string()).collect())
-        .remove_from_index_set(&[user_id, label])
-        .await?;
+    for tagger in taggers {
+        tags.remove_tagger(tagged, label, tagger).await?;
+    }
     UsersByTagSearch::sync_index_score(user_id, label).await?;
     let score = check_member_user_tag_taggers(user_id, label)
         .await
@@ -285,6 +289,7 @@ async fn test_sync_index_score_derives_from_taggers_set() -> Result<()> {
 async fn test_sync_index_score_removal_guard() -> Result<()> {
     // Setup only initializes the shared stack connectors
     let _test = WatcherTest::setup(None).await?;
+    let tags = TagStore::process_wide()?;
 
     // A real key so the details fixture can carry a valid PubkyId
     let user_id = Keypair::random().public_key().to_z32();
@@ -293,7 +298,10 @@ async fn test_sync_index_score_removal_guard() -> Result<()> {
     let label = "guardcheck";
     let taggers = ["guardchecktaggerone", "guardchecktaggertwo"];
 
-    TagUser::put_index_set(&[&user_id, label], &taggers, None, None).await?;
+    let tagged = Tagged::User(&user_id);
+    for tagger in taggers {
+        tags.add_tagger(tagged, label, tagger).await?;
+    }
 
     // Guard set: the tombstone wins over a non-empty taggers set
     UserSearch::mark_tombstoned(&user_id).await?;
@@ -330,9 +338,9 @@ async fn test_sync_index_score_removal_guard() -> Result<()> {
     );
 
     // Cleanup the fixture keys
-    TagUser(taggers.iter().map(|t| t.to_string()).collect())
-        .remove_from_index_set(&[&user_id, label])
-        .await?;
+    for tagger in taggers {
+        tags.remove_tagger(tagged, label, tagger).await?;
+    }
     UsersByTagSearch::sync_index_score(&user_id, label).await?;
     UserSearch::delete(&user_id).await?;
 

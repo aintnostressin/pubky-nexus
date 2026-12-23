@@ -1,7 +1,7 @@
 use crate::db::{fetch_row_from_graph, queries, GraphResult, OperationOutcome};
 use crate::models::error::ModelResult;
-use crate::models::tag::traits::collection::taggers_page;
-use crate::models::tag::traits::taggers::TaggersTuple;
+use crate::models::tag::store::taggers_page;
+use crate::models::tag::TaggersTuple;
 use crate::types::Pagination;
 
 /// The longest target URI a resource tag may name, in code points: the social/v1 spec's cap on

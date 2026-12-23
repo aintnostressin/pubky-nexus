@@ -10,9 +10,8 @@ use chrono::Utc;
 use nexus_common::models::event::EventLine;
 use nexus_common::models::notification::Notification;
 use nexus_common::models::post::PostDetails;
-use nexus_common::models::tag::post::TagPost;
-use nexus_common::models::tag::search::TagSearch;
-use nexus_common::models::tag::traits::TagCollection;
+use nexus_common::models::tag::search::PrefixFold;
+use nexus_common::models::tag::{TagPage, TagStore, Tagged};
 use nexus_common::types::Pagination;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::post_uri_builder;
@@ -21,6 +20,7 @@ use pubky_social_specs::legacy_v0::{PubkyAppPost, PubkyAppTag, PubkyAppUser};
 #[tokio_shared_rt::test(shared)]
 async fn test_homeserver_put_tag_post() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let tags = TagStore::process_wide()?;
 
     // Step 1: Create a user
     let user_kp = Keypair::random();
@@ -75,17 +75,10 @@ async fn test_homeserver_put_tag_post() -> Result<()> {
     // CACHE_OP: Check if the tag is correctly cached
     let (_, events_in_redis_after) = EventLine::get_from_index(None, usize::MAX).await.unwrap();
     assert!(events_in_redis_after > events_in_redis_before);
-    let cache_post_tag = TagPost::get_from_index(
-        &tagger_user_id,
-        Some(&post_id),
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let cache_post_tag = tags
+        .cached_tags(Tagged::post(&tagger_user_id, &post_id), TagPage::default())
+        .await
+        .unwrap();
 
     assert!(cache_post_tag.is_some());
     let cache_tag_details = cache_post_tag.unwrap();
@@ -164,6 +157,7 @@ async fn test_homeserver_put_tag_post() -> Result<()> {
 #[tokio_shared_rt::test(shared)]
 async fn test_homeserver_put_tag_post_unique_count() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let tags = TagStore::process_wide()?;
 
     // Create a user
     let tagger_kp = Keypair::random();
@@ -209,7 +203,9 @@ async fn test_homeserver_put_tag_post_unique_count() -> Result<()> {
     assert_eq!(post_counts_after_step_2.tags, 0);
     assert_eq!(post_counts_after_step_2.unique_tags, 0);
 
-    let tag_suggestions = TagSearch::get_by_label(label, &Pagination::default()).await?;
+    let tag_suggestions = tags
+        .search_labels(label, PrefixFold::Lowercase, &Pagination::default())
+        .await?;
     let tag_suggestions_found = tag_suggestions.is_some_and(|x| !x.is_empty());
     assert!(!tag_suggestions_found);
 

@@ -1,11 +1,12 @@
 use super::{
+    store::TagStore,
     stream::{HOT_TAGS_CACHE_PREFIX, POST_HOT_TAGS},
     Taggers as TaggersType,
 };
-use crate::db::{fetch_key_from_graph, kv::RedisResult, queries, GraphResult, RedisOps};
+use crate::db::kv::{json, RedisResult};
+use crate::db::{queries, GraphResult};
 use crate::models::error::ModelResult;
 use crate::types::{StreamReach, Timeframe};
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, ops::Deref};
 use utoipa::ToSchema;
@@ -26,9 +27,6 @@ impl Deref for Taggers {
     }
 }
 
-#[async_trait]
-impl RedisOps for Taggers {}
-
 impl AsRef<[String]> for Taggers {
     fn as_ref(&self) -> &[String] {
         &self.0
@@ -47,8 +45,6 @@ pub struct CachedTaggers {
 #[derive(Serialize, Deserialize, Debug, Default)]
 pub struct HotTagsTaggers(pub HashMap<String, CachedTaggers>);
 
-impl RedisOps for HotTagsTaggers {}
-
 impl Deref for HotTagsTaggers {
     type Target = HashMap<String, CachedTaggers>;
 
@@ -58,90 +54,85 @@ impl Deref for HotTagsTaggers {
 }
 
 impl Taggers {
+    /// Slice a cached tagger list. Used by both the taggers route and hot-tag reconstruction.
+    pub fn page(&self, skip: usize, limit: usize) -> TaggersType {
+        self.iter().skip(skip).take(limit).cloned().collect()
+    }
+}
+
+impl TagStore {
     /// Cached taggers map for one timeframe
-    pub async fn get_from_index(
+    pub(super) async fn cached_hot_taggers(
+        &self,
         timeframe: &Timeframe,
         prefix: &str,
     ) -> RedisResult<Option<HotTagsTaggers>> {
-        let timeframe_str = timeframe.to_string();
-        HotTagsTaggers::try_from_index_json(
-            &Self::build_key_parts(&timeframe_str),
-            Some(prefix.into()),
+        json::get(&*self.cache, prefix, &taggers_key(timeframe), None).await
+    }
+
+    /// Overwrites the timeframe's taggers JSON and arms its TTL.
+    pub(super) async fn cache_hot_taggers(
+        &self,
+        taggers: &HotTagsTaggers,
+        timeframe: &Timeframe,
+        prefix: &str,
+    ) -> RedisResult<()> {
+        json::put(
+            &*self.cache,
+            prefix,
+            &taggers_key(timeframe),
+            taggers,
+            None,
+            Some(timeframe.to_cache_period()),
         )
         .await
     }
 
-    /// Overwrites the timeframe's taggers JSON and arms its TTL.
-    pub async fn put_to_index(
-        taggers: HotTagsTaggers,
-        timeframe: &Timeframe,
-        prefix: &str,
-    ) -> RedisResult<()> {
-        let timeframe_str = timeframe.to_string();
-        taggers
-            .put_index_json(
-                &Self::build_key_parts(&timeframe_str),
-                Some(prefix.to_string()),
-                Some(timeframe.to_cache_period()),
-            )
-            .await
-    }
-
-    /// Global taggers come from the hot-tags cache; reach-scoped taggers hit the graph.
+    /// Who used the label on any post. Global taggers come from the hot-tags cache; reach-scoped
+    /// taggers hit the graph.
     /// This does not warm the cache: a miss returns `None` until hot tags write it.
-    pub async fn get_global_taggers(
-        label: String,
-        user_id: Option<String>,
+    pub async fn global_taggers(
+        &self,
+        label: &str,
+        user_id: Option<&str>,
         reach: Option<StreamReach>,
         skip: usize,
         limit: usize,
         timeframe: Timeframe,
     ) -> ModelResult<Option<TaggersType>> {
         Ok(match user_id {
-            None => Self::get_from_global_timeline(&label, skip, limit, &timeframe).await?,
-            Some(id) => {
-                Self::get_tag_taggers_by_reach(
-                    &label,
-                    &id,
-                    reach.unwrap_or(StreamReach::Following),
-                    skip,
-                    limit,
-                )
-                .await?
+            None => {
+                self.global_taggers_from_cache(label, skip, limit, &timeframe)
+                    .await?
+            }
+            Some(user_id) => {
+                let reach = reach.unwrap_or(StreamReach::Following);
+                self.global_taggers_by_reach(label, user_id, reach, skip, limit)
+                    .await?
             }
         })
     }
 
     /// Page of taggers for `label` from the cached map, if that timeframe key exists.
-    async fn get_from_global_timeline(
+    async fn global_taggers_from_cache(
+        &self,
         label: &str,
         skip: usize,
         limit: usize,
         timeframe: &Timeframe,
     ) -> RedisResult<Option<TaggersType>> {
-        let Some(by_label) = Self::get_from_index(timeframe, HOT_TAGS_CACHE_PREFIX).await? else {
-            return Ok(None);
-        };
-        Ok(by_label
-            .get(label)
-            .map(|cached| Self::get_taggers_by_pagination(&cached.taggers, skip, limit)))
+        let by_label = self
+            .cached_hot_taggers(timeframe, HOT_TAGS_CACHE_PREFIX)
+            .await?;
+        Ok(by_label.and_then(|by_label| {
+            by_label
+                .get(label)
+                .map(|cached| cached.taggers.page(skip, limit))
+        }))
     }
 
-    /// Slice a cached tagger list. Used by both the taggers route and hot-tag reconstruction.
-    pub fn get_taggers_by_pagination(
-        taggers_list: &Taggers,
-        skip: usize,
-        limit: usize,
-    ) -> TaggersType {
-        taggers_list
-            .iter()
-            .skip(skip)
-            .take(limit)
-            .cloned()
-            .collect()
-    }
-
-    async fn get_tag_taggers_by_reach(
+    async fn global_taggers_by_reach(
+        &self,
         label: &str,
         user_id: &str,
         reach: StreamReach,
@@ -149,10 +140,10 @@ impl Taggers {
         limit: usize,
     ) -> GraphResult<Option<TaggersType>> {
         let query = queries::get::get_tag_taggers_by_reach(label, user_id, reach, skip, limit);
-        fetch_key_from_graph::<TaggersType>(query, "tagger_ids").await
+        self.graph.fetch_key(query, "tagger_ids").await
     }
+}
 
-    fn build_key_parts(timeframe: &str) -> Vec<&str> {
-        [&POST_HOT_TAGS[..], &[TAGGERS_INDEX], &[timeframe]].concat()
-    }
+fn taggers_key(timeframe: &Timeframe) -> String {
+    format!("{}:{TAGGERS_INDEX}:{timeframe}", POST_HOT_TAGS.join(":"))
 }

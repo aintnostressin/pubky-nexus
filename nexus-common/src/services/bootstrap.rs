@@ -6,8 +6,7 @@ use crate::models::error::ModelResult;
 use crate::models::file::{FileDetails, FileStore};
 use crate::models::notification::Notification;
 use crate::models::post::{PostStream, StreamSource};
-use crate::models::tag::stream::HotTags;
-use crate::models::tag::TaggedType;
+use crate::models::tag::{TagStore, TaggedType};
 use crate::models::user::{users_exist, Influencers, UserStream};
 use crate::types::routes::HotTagsInputDTO;
 use crate::types::{Pagination, StreamSorting, Timeframe};
@@ -23,11 +22,15 @@ pub const BOOTSTRAP_HOT_TAGS_LIMIT: usize = 5;
 #[derive(Clone)]
 pub struct BootstrapService {
     file_store: FileStore,
+    tag_store: TagStore,
 }
 
 impl BootstrapService {
-    pub fn new(file_store: FileStore) -> Self {
-        Self { file_store }
+    pub fn new(file_store: FileStore, tag_store: TagStore) -> Self {
+        Self {
+            file_store,
+            tag_store,
+        }
     }
 
     /// Builds a pubky.app bootstrap summary for the specified `user_id`, fetching posts, replies,
@@ -79,7 +82,8 @@ impl BootstrapService {
             Self::add_recommended_users(&mut bootstrap, &mut user_ids, user_id).await?;
         }
 
-        Self::add_global_hot_tags(&mut bootstrap, &mut user_ids).await?;
+        self.add_global_hot_tags(&mut bootstrap, &mut user_ids)
+            .await?;
 
         // Start fetching the replies of the posts
         if is_full_view_type {
@@ -276,6 +280,7 @@ impl BootstrapService {
     /// # Parameters
     /// - `user_ids: &mut HashSet<String>` A mutable reference to a set of user IDs
     async fn add_global_hot_tags(
+        &self,
         bootstrap: &mut Bootstrap,
         user_ids: &mut HashSet<String>,
     ) -> ModelResult<()> {
@@ -286,7 +291,7 @@ impl BootstrapService {
             5,
             Some(TaggedType::Post),
         );
-        if let Some(today_hot_tags) = HotTags::get_hot_tags(None, None, &hot_tag_filter).await? {
+        if let Some(today_hot_tags) = self.tag_store.hot_tags(None, None, &hot_tag_filter).await? {
             today_hot_tags.iter().for_each(|tag| {
                 bootstrap.ids.hot_tags.push(tag.clone());
                 tag.taggers_id.iter().for_each(|tagger| {

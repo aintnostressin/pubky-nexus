@@ -8,9 +8,9 @@ use crate::routes::v0::TagsQuery;
 use crate::routes::Path;
 use crate::routes::Query;
 use crate::{Error, Result};
+use axum::extract::State;
 use axum::Json;
-use nexus_common::models::tag::post::TagPost;
-use nexus_common::models::tag::traits::{TagCollection, TaggersCollection};
+use nexus_common::models::tag::{TagPage, TagStore, Tagged};
 use serde::Deserialize;
 use tracing::debug;
 use utoipa::OpenApi;
@@ -28,6 +28,7 @@ pub struct PostTaggersPath<V: ApiVersion> {
 /// The one body behind `post_tags_handler_v0` and `post_tags_handler_v1`: the tags in the
 /// version's shape.
 pub async fn post_tags<V: ApiVersion>(
+    State(tag_store): State<TagStore>,
     Path(PostPath { author_id, post_id }): Path<PostPath>,
     Query(query): Query<TagsQuery>,
 ) -> Result<Json<Vec<V::TagDetails>>> {
@@ -36,31 +37,22 @@ pub async fn post_tags<V: ApiVersion>(
         author_id, post_id, query.skip_tags, query.limit_tags, query.limit_taggers, query.depth
     );
     let wot_depth = resolve_tag_wot_depth(query.viewer_id.as_deref(), query.depth)?;
+    let page = TagPage {
+        skip_tags: query.skip_tags_as_usize(),
+        limit_tags: query.limit_tags_as_usize(),
+        limit_taggers: query.limit_taggers_as_usize(),
+    };
     let tags = match (query.viewer_id.as_deref(), wot_depth) {
         // WoT-filtered post tags (graph-only): tags from taggers in the viewer's Web of Trust.
         (Some(viewer_id), Some(depth)) => {
-            TagPost::get_wot_tags_by_post(
-                &author_id,
-                &post_id,
-                viewer_id,
-                depth,
-                query.skip_tags_as_usize(),
-                query.limit_tags_as_usize(),
-                query.limit_taggers_as_usize(),
-            )
-            .await?
+            tag_store
+                .trusted_post_tags(&author_id, &post_id, viewer_id, depth, page)
+                .await?
         }
-        _ => {
-            TagPost::get_by_id(
-                &author_id,
-                Some(&post_id),
-                query.skip_tags_as_usize(),
-                query.limit_tags_as_usize(),
-                query.limit_taggers_as_usize(),
-                query.viewer_id.as_deref(),
-                None,
-            )
-            .await?
+        (viewer_id, _) => {
+            tag_store
+                .tags(Tagged::post(&author_id, &post_id), viewer_id, page)
+                .await?
         }
     };
     match tags {
@@ -70,7 +62,7 @@ pub async fn post_tags<V: ApiVersion>(
 }
 
 versioned_handlers! {
-    post_tags_handler_v0 / post_tags_handler_v1 => post_tags(path: Path<PostPath>, query: Query<TagsQuery>) -> Vec<shapes::TagDetails>;
+    post_tags_handler_v0 / post_tags_handler_v1 => post_tags(tag_store: State<TagStore>, path: Path<PostPath>, query: Query<TagsQuery>) -> Vec<shapes::TagDetails>;
     #[utoipa::path(
         get,
         path = POST_TAGS_ROUTE,
@@ -99,6 +91,7 @@ versioned_handlers! {
 /// The one body behind `post_taggers_handler_v0` and `post_taggers_handler_v1`: the taggers in
 /// the version's shape, of the label as the version folds it.
 pub async fn post_taggers<V: ApiVersion>(
+    State(tag_store): State<TagStore>,
     Path(PostTaggersPath {
         author_id,
         post_id,
@@ -114,20 +107,16 @@ pub async fn post_taggers<V: ApiVersion>(
 
     let pagination = taggers_query.pagination.to_pagination(None, None);
 
-    let taggers = TagPost::get_tagger_by_id(
-        &author_id,
-        Some(&post_id),
-        &label,
-        pagination,
-        taggers_query.tags_query.viewer_id.as_deref(),
-        None,
-    )
-    .await?;
+    let viewer_id = taggers_query.tags_query.viewer_id.as_deref();
+    let post = Tagged::post(&author_id, &post_id);
+    let taggers = tag_store
+        .taggers(post, &label, viewer_id, pagination)
+        .await?;
     Ok(Json(V::TaggersInfoResponse::from(taggers)))
 }
 
 versioned_handlers! {
-    post_taggers_handler_v0 / post_taggers_handler_v1 => post_taggers(path: Path<shapes::PostTaggersPath>, query: Query<TaggersQuery>) -> shapes::TaggersInfoResponse;
+    post_taggers_handler_v0 / post_taggers_handler_v1 => post_taggers(tag_store: State<TagStore>, path: Path<shapes::PostTaggersPath>, query: Query<TaggersQuery>) -> shapes::TaggersInfoResponse;
     #[utoipa::path(
         get,
         path = POST_TAGGERS_ROUTE,

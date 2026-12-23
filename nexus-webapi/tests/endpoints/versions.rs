@@ -14,7 +14,7 @@ use axum::http::StatusCode;
 use nexus_common::db::RedisOps;
 use nexus_common::models::notification::{Notification, NotificationBody};
 use nexus_common::models::post::PostKind;
-use nexus_common::models::tag::search::TagSearch;
+use nexus_common::models::tag::TagStore;
 use nexus_webapi::routes::v0::endpoints::{V0_PREFIX, V1_PREFIX};
 use serde_json::{json, Value};
 
@@ -1360,7 +1360,9 @@ async fn test_v1_tags_list_rejects_an_invalid_label() -> Result<()> {
 async fn test_v1_prefix_search_finds_a_label_with_a_non_ascii_capital() -> Result<()> {
     const LABEL: &str = "Ärger";
     crate::utils::server::TestServiceServer::get_test_server().await;
-    TagSearch::put_to_index(&[LABEL.to_string()])
+    TagStore::process_wide()
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .add_labels(&[LABEL.to_string()])
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 

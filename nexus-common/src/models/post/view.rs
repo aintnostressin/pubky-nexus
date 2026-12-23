@@ -3,9 +3,7 @@ use utoipa::ToSchema;
 
 use super::{Bookmark, PostCounts, PostDetails, PostRelationships};
 use crate::models::error::ModelResult;
-use crate::models::tag::post::TagPost;
-use crate::models::tag::traits::TagCollection;
-use crate::models::tag::TagDetails;
+use crate::models::tag::{TagDetails, TagPage, TagStore, Tagged};
 
 /// Represents a Pubky user with relational data including tags, counts, and relationship with a viewer.
 #[derive(Serialize, Deserialize, ToSchema, Default, Debug)]
@@ -54,17 +52,16 @@ impl PostView {
         let tags = match counts.tags {
             0 => Vec::new(),
             _ => {
-                TagPost::get_by_id(
-                    author_id,
-                    Some(post_id),
-                    None,
+                let page = TagPage {
+                    skip_tags: None,
                     limit_tags,
                     limit_taggers,
-                    viewer_id,
-                    None, // Avoid by default WoT tags in a Post
-                )
-                .await?
-                .unwrap_or_default()
+                };
+                // Everyone's tags: avoid by default WoT tags in a Post
+                TagStore::process_wide()?
+                    .tags(Tagged::post(author_id, post_id), viewer_id, page)
+                    .await?
+                    .unwrap_or_default()
             }
         };
 

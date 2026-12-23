@@ -22,10 +22,7 @@ use chrono::Utc;
 use nexus_common::db::graph::Query;
 use nexus_common::db::{exec_single_row, fetch_all_rows_from_graph};
 use nexus_common::models::resource::view::ResourceView;
-use nexus_common::models::tag::post::TagPost;
-use nexus_common::models::tag::traits::TagCollection;
-use nexus_common::models::tag::user::TagUser;
-use nexus_common::models::tag::TagDetails;
+use nexus_common::models::tag::{TagDetails, TagPage, TagStore, Tagged};
 use nexus_watcher::events::v0_to_v1;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::traits::HashId as V0HashId;
@@ -78,16 +75,13 @@ async fn served_post_tag_uri(
     viewer_id: &str,
     label: &str,
 ) -> Result<Option<String>> {
-    let tags = TagPost::get_by_id(
-        author_id,
-        Some(post_id),
-        None,
-        None,
-        None,
-        Some(viewer_id),
-        None,
-    )
-    .await?;
+    let tags = TagStore::process_wide()?
+        .tags(
+            Tagged::post(author_id, post_id),
+            Some(viewer_id),
+            TagPage::default(),
+        )
+        .await?;
     Ok(uri_on(tags, label))
 }
 
@@ -97,7 +91,9 @@ async fn served_user_tag_uri(
     viewer_id: &str,
     label: &str,
 ) -> Result<Option<String>> {
-    let tags = TagUser::get_by_id(user_id, None, None, None, None, Some(viewer_id), None).await?;
+    let tags = TagStore::process_wide()?
+        .user_tags(user_id, Some(viewer_id), None, TagPage::default())
+        .await?;
     Ok(uri_on(tags, label))
 }
 

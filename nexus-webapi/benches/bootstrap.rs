@@ -1,6 +1,7 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use nexus_common::models::bootstrap::{AttachmentFiles, ViewType};
 use nexus_common::models::file::FileStore;
+use nexus_common::models::tag::TagStore;
 use nexus_common::services::BootstrapService;
 use nexus_common::utils::test_utils::default_graph_tests;
 use setup::run_setup;
@@ -18,7 +19,10 @@ fn bench_bootstrap_user(c: &mut Criterion) {
 
     let user_id = "zdbg13k5gh4tfz9qz11quohrxetgqxs7awandu8h57147xddcuhy";
     let rt = Runtime::new().unwrap();
-    let bootstrap = BootstrapService::new(FileStore::new(rt.block_on(default_graph_tests())));
+    let bootstrap = BootstrapService::new(
+        FileStore::new(rt.block_on(default_graph_tests())),
+        TagStore::process_wide().unwrap(),
+    );
 
     c.bench_with_input(
         BenchmarkId::new("user_bootstrap_handler", user_id),

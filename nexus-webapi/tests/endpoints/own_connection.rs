@@ -105,3 +105,38 @@ async fn reach_set_needs_no_process_wide_connection() -> Result<()> {
     assert!(authors.contains(&json!(FRIEND)), "{body}");
     Ok(())
 }
+
+// From docker/test-graph/mocks/tags.cypher
+const TAGGED_USER: &str = "c4yotzcb76d31y44jsymtdcowqg7oyqej46jty3yy7ybtzt9x41o";
+const TRUSTING_VIEWER: &str = "bbkdkhm97pytrb785rdpornkjpcxi331hpq446ckn6rhb4abiguy";
+const TAGGED_POST: &str = "4snwyct86m383rsduhw5xgcxpw7c63j3pq8x4ycqikxgik8y64ro/2Z1NJPW2QHGG0";
+const TAG: &str = "78guxwtzgtgpskij51om7t66awmqxznr6p7ogonfohoags6ahc5y/2Z1N8QBQK9EG0";
+
+#[tokio::test]
+async fn tags_need_no_process_wide_connection() -> Result<()> {
+    let files_dir = TempDir::new()?;
+    let app = app(&files_dir).await?;
+    let trusted = format!("viewer_id={TRUSTING_VIEWER}&depth=2");
+    for path in [
+        format!("/user/{TAGGED_USER}/tags"),
+        format!("/user/{TAGGED_USER}/tags?{trusted}"),
+        format!("/user/{TAGGED_USER}/taggers/athens?viewer_id={TRUSTING_VIEWER}"),
+        format!("/user/{TAGGED_USER}/taggers/athens?{trusted}"),
+        format!("/post/{TAGGED_POST}/tags"),
+        format!("/post/{TAGGED_POST}/tags?{trusted}"),
+        format!("/post/{TAGGED_POST}/taggers/free"),
+        "/tags/hot".to_string(),
+        format!("/tags/hot?user_id={OBSERVER}&reach=following"),
+        "/tags/taggers/pubky".to_string(),
+        format!("/tags/taggers/pubky?user_id={OBSERVER}&reach=following"),
+        format!("/tags/{TAG}"),
+        "/search/tags/by_prefix/he".to_string(),
+    ] {
+        let request = Request::get(format!("/v0{path}")).body(Body::empty())?;
+
+        let (status, body) = json_response(app.clone(), request).await?;
+
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    }
+    Ok(())
+}

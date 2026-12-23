@@ -6,7 +6,7 @@ use crate::db::{
     RedisOps,
 };
 use crate::models::error::ModelResult;
-use crate::models::tag::user::{TagUser, USER_TAGS_KEY_PARTS};
+use crate::models::tag::store::{USER_TAGGERS_PREFIX, USER_TAGS_KEY_PARTS};
 use crate::types::{Pagination, StreamReach};
 use futures::TryStreamExt;
 use redis::Script;
@@ -281,7 +281,7 @@ impl UsersByTagSearch {
     pub async fn sync_index_score(user_id: &str, label: &str) -> RedisResult<()> {
         let deleted_key = UserSearch::deleted_set_key().await;
         Self::put_cardinality_index_sorted_set(
-            &TagUser::prefix().await,
+            USER_TAGGERS_PREFIX,
             &[user_id, label],
             &[&TAG_GLOBAL_USER_TAGGERS[..], &[label]].concat(),
             user_id,
@@ -548,7 +548,7 @@ mod tests {
     use super::*;
     use crate::db::exec_single_row;
     use crate::db::kv::ScoreAction;
-    use crate::models::tag::traits::{TagCollection, TaggersCollection};
+    use crate::models::tag::{TagStore, Tagged};
     use crate::utils::test_utils::random_pubky_id;
     use crate::{types::DynError, StackConfig, StackManager};
 
@@ -718,8 +718,11 @@ mod tests {
         let label_key = [&TAG_GLOBAL_USER_TAGGERS[..], &[label]].concat();
 
         UserDetails::tombstone(&tombstone_id).put_to_graph().await?;
-        TagUser::add_tagger_to_index(&tombstone, None, &tagger, label).await?;
-        TagUser::update_index_score(&tombstone, None, label, ScoreAction::Increment(1.0)).await?;
+        let tags = TagStore::process_wide()?;
+        let tagged = Tagged::User(&tombstone);
+        tags.add_tagger(tagged, label, &tagger).await?;
+        tags.update_label_score(tagged, label, ScoreAction::Increment(1.0))
+            .await?;
         UsersByTagSearch::sync_index_score(&tombstone, label).await?;
 
         let outcome = async {
@@ -735,10 +738,8 @@ mod tests {
         .await;
 
         delete_user(&tombstone).await?;
-        TagUser(vec![tagger.clone()])
-            .del_from_index(&tombstone, None, label)
-            .await?;
-        TagUser::remove_from_index_sorted_set(
+        tags.remove_tagger(tagged, label, &tagger).await?;
+        UsersByTagSearch::remove_from_index_sorted_set(
             None,
             &[&USER_TAGS_KEY_PARTS[..], &[tombstone.as_str()]].concat(),
             &[label],

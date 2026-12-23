@@ -7,8 +7,7 @@ use crate::event_processor::users::utils::find_user_counts;
 use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::models::tag::post::TagPost;
-use nexus_common::models::tag::traits::{TagCollection, TaggersCollection};
+use nexus_common::models::tag::{TagPage, TagStore, Tagged};
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::post_uri_builder;
 use pubky_social_specs::legacy_v0::{PubkyAppPost, PubkyAppTag, PubkyAppUser};
@@ -16,6 +15,7 @@ use pubky_social_specs::legacy_v0::{PubkyAppPost, PubkyAppTag, PubkyAppUser};
 #[tokio_shared_rt::test(shared)]
 async fn test_homeserver_del_tag_post() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let tags = TagStore::process_wide()?;
 
     // Step 1: Create a user
     let tagger_kp = Keypair::random();
@@ -77,17 +77,10 @@ async fn test_homeserver_del_tag_post() -> Result<()> {
     // Assert post tag indexes are updated
     // - Post:Taggers:author_id:post_id:label
     // - Sorted:Posts:Tag:author_id:post_id
-    let cache_post_tag = <TagPost as TagCollection>::get_from_index(
-        &author_user_id,
-        Some(&post_id),
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .expect("Failed to get tag from cache");
+    let cache_post_tag = tags
+        .cached_tags(Tagged::post(&author_user_id, &post_id), TagPage::default())
+        .await
+        .expect("Failed to get tag from cache");
 
     assert!(
         cache_post_tag.unwrap().is_empty(),
@@ -95,12 +88,11 @@ async fn test_homeserver_del_tag_post() -> Result<()> {
     );
 
     // Post:Taggers:author_id:post_id:label
-    let post_key = vec![author_user_id.as_str(), post_id.as_str(), label];
-    let (taggers, _) =
-        <TagPost as TaggersCollection>::get_from_index(post_key, None, None, None, None)
-            .await
-            .unwrap();
-    assert!(taggers.is_empty());
+    let taggers = tags
+        .has_taggers(Tagged::post(&author_user_id, &post_id), label)
+        .await
+        .unwrap();
+    assert!(!taggers);
 
     // Check if post counts updated: Post:Counts:user_id:post_id
     let post_counts = find_post_counts(&author_user_id, &post_id).await;

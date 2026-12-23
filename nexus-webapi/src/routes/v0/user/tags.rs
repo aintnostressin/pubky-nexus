@@ -6,9 +6,9 @@ use crate::routes::v0::TagsQuery;
 use crate::routes::Path;
 use crate::routes::Query;
 use crate::{Error, Result};
+use axum::extract::State;
 use axum::Json;
-use nexus_common::models::tag::traits::{TagCollection, TaggersCollection};
-use nexus_common::models::tag::user::TagUser;
+use nexus_common::models::tag::{TagPage, TagStore, Tagged};
 use serde::Deserialize;
 use tracing::debug;
 use utoipa::OpenApi;
@@ -16,6 +16,7 @@ use utoipa::OpenApi;
 /// The one body behind `user_tags_handler_v0` and `user_tags_handler_v1`: the tags in the
 /// version's shape.
 pub async fn user_tags<V: ApiVersion>(
+    State(tag_store): State<TagStore>,
     Path(user_id): Path<PubkyId>,
     Query(query): Query<TagsQuery>,
 ) -> Result<Json<Vec<V::TagDetails>>> {
@@ -25,16 +26,14 @@ pub async fn user_tags<V: ApiVersion>(
     );
 
     let depth = resolve_tag_wot_depth(query.viewer_id.as_deref(), query.depth)?;
-    match TagUser::get_by_id(
-        &user_id,
-        None,
-        query.skip_tags_as_usize(),
-        query.limit_tags_as_usize(),
-        query.limit_taggers_as_usize(),
-        query.viewer_id.as_deref(),
-        depth,
-    )
-    .await?
+    let page = TagPage {
+        skip_tags: query.skip_tags_as_usize(),
+        limit_tags: query.limit_tags_as_usize(),
+        limit_taggers: query.limit_taggers_as_usize(),
+    };
+    match tag_store
+        .user_tags(&user_id, query.viewer_id.as_deref(), depth, page)
+        .await?
     {
         Some(tags) => Ok(Json(tags.into_iter().map(V::TagDetails::from).collect())),
         None => Err(Error::user_not_found(user_id)),
@@ -42,7 +41,7 @@ pub async fn user_tags<V: ApiVersion>(
 }
 
 versioned_handlers! {
-    user_tags_handler_v0 / user_tags_handler_v1 => user_tags(path: Path<PubkyId>, query: Query<TagsQuery>) -> Vec<shapes::TagDetails>;
+    user_tags_handler_v0 / user_tags_handler_v1 => user_tags(tag_store: State<TagStore>, path: Path<PubkyId>, query: Query<TagsQuery>) -> Vec<shapes::TagDetails>;
     #[utoipa::path(
         get,
         path = USER_TAGS_ROUTE,
@@ -87,6 +86,7 @@ pub struct TaggersQuery {
 /// The one body behind `user_taggers_handler_v0` and `user_taggers_handler_v1`: the taggers in
 /// the version's shape, of the label as the version folds it.
 pub async fn user_taggers<V: ApiVersion>(
+    State(tag_store): State<TagStore>,
     Path(UserTaggersPath { user_id, label }): Path<UserTaggersPath<V>>,
     Query(taggers_query): Query<TaggersQuery>,
 ) -> Result<Json<V::TaggersInfoResponse>> {
@@ -106,20 +106,24 @@ pub async fn user_taggers<V: ApiVersion>(
         taggers_query.tags_query.viewer_id.as_deref(),
         taggers_query.tags_query.depth,
     )?;
-    let taggers = TagUser::get_tagger_by_id(
-        &user_id,
-        None,
-        &label,
-        pagination,
-        taggers_query.tags_query.viewer_id.as_deref(),
-        depth,
-    )
-    .await?;
+    let viewer_id = taggers_query.tags_query.viewer_id.as_deref();
+    let taggers = match (viewer_id, depth) {
+        (Some(viewer_id), Some(_)) => {
+            tag_store
+                .trusted_taggers(&user_id, &label, viewer_id, pagination)
+                .await?
+        }
+        _ => {
+            tag_store
+                .taggers(Tagged::User(&user_id), &label, viewer_id, pagination)
+                .await?
+        }
+    };
     Ok(Json(V::TaggersInfoResponse::from(taggers)))
 }
 
 versioned_handlers! {
-    user_taggers_handler_v0 / user_taggers_handler_v1 => user_taggers(path: Path<shapes::UserTaggersPath>, query: Query<TaggersQuery>) -> shapes::TaggersInfoResponse;
+    user_taggers_handler_v0 / user_taggers_handler_v1 => user_taggers(tag_store: State<TagStore>, path: Path<shapes::UserTaggersPath>, query: Query<TaggersQuery>) -> shapes::TaggersInfoResponse;
     #[utoipa::path(
         get,
         path = USER_TAGGERS_ROUTE,

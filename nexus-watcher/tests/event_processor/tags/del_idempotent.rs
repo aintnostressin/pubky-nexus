@@ -3,8 +3,7 @@ use crate::event_processor::posts::utils::resource_key;
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
 use nexus_common::db::OperationOutcome;
-use nexus_common::models::tag::post::TagPost;
-use nexus_common::models::tag::traits::{TagCollection, TaggersCollection};
+use nexus_common::models::tag::{TagStore, Tagged};
 use nexus_watcher::events::handlers;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{tag_uri_builder, PubkyAppPost, PubkyAppUser};
@@ -18,6 +17,7 @@ const OLD_INDEXED_AT: i64 = 1_000_000;
 #[tokio_shared_rt::test(shared)]
 async fn test_tag_post_del_retry_completes_graph_delete() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let tags = TagStore::process_wide()?;
 
     // Create users + post through the watcher (no TAGGED edges)
     let tagger_kp = Keypair::random();
@@ -53,26 +53,25 @@ async fn test_tag_post_del_retry_completes_graph_delete() -> Result<()> {
     // Set up tag state directly via model methods (old timestamp avoids hot-tags interference)
     let label = "retry_idem_test";
     let tag_id = "TEST_TAG_RETRY_01";
-    let outcome = TagPost::put_to_graph(
-        &tagger_id,
-        &author_id,
-        Some(&post_id),
-        tag_id,
-        &tag_uri_builder(tagger_id.clone(), tag_id.to_string()),
-        label,
-        OLD_INDEXED_AT,
-    )
-    .await?;
+    let outcome = tags
+        .put_to_graph(
+            &tagger_id,
+            Tagged::post(&author_id, &post_id),
+            tag_id,
+            &tag_uri_builder(tagger_id.clone(), tag_id.to_string()),
+            label,
+            OLD_INDEXED_AT,
+        )
+        .await?;
     assert!(matches!(outcome, OperationOutcome::CreatedOrDeleted));
 
     // Populate Redis state: tagger set
-    TagPost::add_tagger_to_index(&author_id, Some(&post_id), &tagger_id, label).await?;
+    tags.add_tagger(Tagged::post(&author_id, &post_id), label, &tagger_id)
+        .await?;
 
     // Simulate partial completion of a previous del attempt:
     // Remove tagger from Redis set (as if Redis ops completed but graph delete failed)
-    let tag_post = TagPost(vec![tagger_id.clone()]);
-    tag_post
-        .del_from_index(&author_id, Some(&post_id), label)
+    tags.remove_tagger(Tagged::post(&author_id, &post_id), label, &tagger_id)
         .await?;
 
     // Verify simulated state: graph still has TAGGED edge
@@ -102,6 +101,7 @@ async fn test_tag_post_del_retry_completes_graph_delete() -> Result<()> {
 #[tokio_shared_rt::test(shared)]
 async fn test_tag_post_del_replay_after_success_skips() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let tags = TagStore::process_wide()?;
 
     let tagger_kp = Keypair::random();
     let tagger = PubkyAppUser {
@@ -136,17 +136,17 @@ async fn test_tag_post_del_replay_after_success_skips() -> Result<()> {
     // Set up tag directly via model, then delete via handler
     let label = "replay_skip_test";
     let tag_id = "TEST_TAG_REPLAY_01";
-    TagPost::put_to_graph(
+    tags.put_to_graph(
         &tagger_id,
-        &author_id,
-        Some(&post_id),
+        Tagged::post(&author_id, &post_id),
         tag_id,
         &tag_uri_builder(tagger_id.clone(), tag_id.to_string()),
         label,
         OLD_INDEXED_AT,
     )
     .await?;
-    TagPost::add_tagger_to_index(&author_id, Some(&post_id), &tagger_id, label).await?;
+    tags.add_tagger(Tagged::post(&author_id, &post_id), label, &tagger_id)
+        .await?;
 
     // First delete via handler (should succeed)
     handlers::tag::del_at(

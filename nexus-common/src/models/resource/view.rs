@@ -5,9 +5,8 @@ use utoipa::ToSchema;
 use super::ResourceDetails;
 use crate::db::{fetch_row_from_graph, queries};
 use crate::models::error::ModelResult;
-use crate::models::tag::traits::collection::tag_page;
-use crate::models::tag::traits::tag_details_from_row;
-use crate::models::tag::TagDetails;
+use crate::models::tag::store::tag_details_from_row;
+use crate::models::tag::{TagDetails, TagPage};
 
 #[derive(Debug, Serialize, Deserialize, Default, ToSchema)]
 pub struct ResourceView {
@@ -39,7 +38,7 @@ pub enum ReferenceCounts {
 
 impl ResourceView {
     /// A resource's details, a page of its tags and the reference counts, in one graph read.
-    /// The tags are paged by `tag_page`, as for user and post tags. Returns `None` only when
+    /// The tags are paged by [`TagPage`], as for user and post tags. Returns `None` only when
     /// the resource does not exist.
     pub async fn get_by_id(
         resource_id: &str,
@@ -68,7 +67,12 @@ impl ResourceView {
         viewer_id: Option<&str>,
         counts: ReferenceCounts,
     ) -> ModelResult<Option<Self>> {
-        let (skip_tags, limit_tags, limit_taggers) = tag_page(skip_tags, limit_tags, limit_taggers);
+        let (skip_tags, limit_tags, limit_taggers) = TagPage {
+            skip_tags,
+            limit_tags,
+            limit_taggers,
+        }
+        .bounds();
         let query = queries::get::resource_view(
             resource_id,
             viewer_id,

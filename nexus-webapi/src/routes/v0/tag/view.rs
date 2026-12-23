@@ -2,8 +2,10 @@ use crate::models::PubkyId;
 use crate::routes::v0::endpoints::TAG_ROUTE;
 use crate::routes::Path;
 use crate::{Error, Result};
+use axum::extract::State;
 use axum::Json;
 use nexus_common::models::tag::view::TagView;
+use nexus_common::models::tag::TagStore;
 use serde::Deserialize;
 use tracing::debug;
 use utoipa::OpenApi;
@@ -32,11 +34,12 @@ pub struct TagPath {
     )
 )]
 pub async fn tag_view_handler(
+    State(tag_store): State<TagStore>,
     Path(TagPath { tagger_id, tag_id }): Path<TagPath>,
 ) -> Result<Json<TagView>> {
     debug!("GET {TAG_ROUTE} tagger_id:{}, tag_id:{}", tagger_id, tag_id);
 
-    match TagView::get_by_tagger_and_id(&tagger_id, &tag_id).await? {
+    match tag_store.view(&tagger_id, &tag_id).await? {
         Some(tag) => Ok(Json(tag)),
         None => Err(Error::tag_not_found(tag_id, tagger_id)),
     }

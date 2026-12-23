@@ -3,7 +3,7 @@ use crate::event_processor::posts::utils::{short_post, test_user};
 use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::models::tag::view::TagView;
+use nexus_common::models::tag::TagStore;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::traits::HashId;
 use pubky_social_specs::legacy_v0::{user_uri_builder, PubkyAppTag};
@@ -70,6 +70,7 @@ async fn test_user_tombstone_keeps_uri() -> Result<()> {
 #[tokio_shared_rt::test(shared)]
 async fn test_tag_view_reads_stored_user_uri() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let tags = TagStore::process_wide()?;
 
     let tagged_kp = Keypair::random();
     let tagged_id = test
@@ -89,9 +90,7 @@ async fn test_tag_view_reads_stored_user_uri() -> Result<()> {
     let stored = format!("pubky://{tagged_id}/pub/social/v1/profile.json");
     set_user_uri(&tagged_id, Some(&stored)).await?;
 
-    let view = TagView::get_by_tagger_and_id(&tagger_id, &tag_id)
-        .await?
-        .expect("tag view");
+    let view = tags.view(&tagger_id, &tag_id).await?.expect("tag view");
     assert_eq!(view.uri, stored);
 
     test.del(&tagger_kp, &tag_path).await?;
@@ -131,6 +130,7 @@ async fn test_stub_user_stores_no_uri() -> Result<()> {
 #[tokio_shared_rt::test(shared)]
 async fn test_tag_view_on_user_without_uri_is_empty() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
+    let tags = TagStore::process_wide()?;
 
     let tagged_kp = Keypair::random();
     let tagged_id = test
@@ -155,9 +155,7 @@ async fn test_tag_view_on_user_without_uri_is_empty() -> Result<()> {
     // As a stub, or a profile the backfill found no event line for
     set_user_uri(&tagged_id, None).await?;
 
-    let view = TagView::get_by_tagger_and_id(&tagger_id, &tag_id)
-        .await?
-        .expect("tag view");
+    let view = tags.view(&tagger_id, &tag_id).await?.expect("tag view");
     assert_eq!(view.uri, "");
 
     test.del(&tagger_kp, &tag_path).await?;

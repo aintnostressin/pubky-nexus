@@ -1,16 +1,13 @@
 use crate::events::EventProcessorError;
 use chrono::Utc;
 use nexus_common::db::kv::ScoreAction;
-use nexus_common::db::{fetch_row_from_graph, queries, OperationOutcome, RedisOps};
+use nexus_common::db::OperationOutcome;
 use nexus_common::models::event::resource_changes::{ResourceChange, ResourceChangeOp};
 use nexus_common::models::notification::Notification;
 use nexus_common::models::post::search::PostsByTagSearch;
 use nexus_common::models::post::{PostCounts, PostStream};
 use nexus_common::models::resource::tag::{TagResource, RESOURCE_TAG_TARGET_MAX_LENGTH};
-use nexus_common::models::tag::post::TagPost;
-use nexus_common::models::tag::search::TagSearch;
-use nexus_common::models::tag::traits::{TagCollection, TaggersCollection};
-use nexus_common::models::tag::user::TagUser;
+use nexus_common::models::tag::{TagStore, Tagged};
 use nexus_common::models::user::{UserIngestor, UsersByTagSearch};
 use nexus_common::types::Pagination;
 use nexus_common::universal_tag::normalize::{normalize_uri, resource_id};
@@ -185,7 +182,8 @@ async fn put_sync_resource(
         // Updated is a retry finding the edge already written: the index write is
         // idempotent, so it runs again to recover from a partial failure
         OperationOutcome::CreatedOrDeleted | OperationOutcome::Updated => {
-            TagSearch::put_to_index(&[tag_label.to_string()])
+            TagStore::process_wide()?
+                .add_labels(&[tag_label.to_string()])
                 .instrument(tracing::info_span!("index.write", phase = "tag_resource"))
                 .await?;
             Ok(())
@@ -205,16 +203,18 @@ async fn put_sync_post(
     indexed_at: i64,
     ingestor: &UserIngestor,
 ) -> Result<(), EventProcessorError> {
-    match TagPost::put_to_graph(
-        &tagger_user_id,
-        &author_id,
-        Some(post_id),
-        tag_id,
-        tag_uri,
-        tag_label,
-        indexed_at,
-    )
-    .await?
+    let tags = TagStore::process_wide()?;
+    let tagged = Tagged::post(&author_id, post_id);
+    match tags
+        .put_to_graph(
+            &tagger_user_id,
+            tagged,
+            tag_id,
+            tag_uri,
+            tag_label,
+            indexed_at,
+        )
+        .await?
     {
         OperationOutcome::Updated => {
             // Re-run idempotent ops to recover from partial failure (graph wrote, Redis didn't)
@@ -222,9 +222,9 @@ async fn put_sync_post(
             let post_key_slice: &[&str] = &[&author_id, post_id];
             let idempotent_results = nexus_common::traced_join!(
                 tracing::info_span!("index.write", phase = "tag_post_retry");
-                TagPost::add_tagger_to_index(&author_id, Some(post_id), &tagger_user_id, tag_label),
+                tags.add_tagger(tagged, tag_label, &tagger_user_id),
                 PostsByTagSearch::put_to_index(&author_id, post_id, tag_label),
-                TagSearch::put_to_index(tag_label_slice),
+                tags.add_labels(tag_label_slice),
                 // TAGGED edge already durable; invalidate-only so the next read
                 // recomputes tags/unique_tags from graph. Safe on missing key.
                 PostCounts::invalidate(post_key_slice)
@@ -252,13 +252,8 @@ async fn put_sync_post(
                 // Invalidate the cached post counts.
                 PostCounts::invalidate(post_key_slice),
                 // Increment the label count to post
-                TagPost::update_index_score(
-                    &author_id,
-                    Some(post_id),
-                    tag_label,
-                    ScoreAction::Increment(1.0),
-                ),
-                TagPost::add_tagger_to_index(&author_id, Some(post_id), &tagger_user_id, tag_label),
+                tags.update_label_score(tagged, tag_label, ScoreAction::Increment(1.0)),
+                tags.add_tagger(tagged, tag_label, &tagger_user_id),
                 PostsByTagSearch::update_index_score(
                     &author_id,
                     post_id,
@@ -291,7 +286,7 @@ async fn put_sync_post(
                     Ok::<(), EventProcessorError>(())
                 },
                 // Add tag to search index
-                TagSearch::put_to_index(tag_label_slice)
+                tags.add_labels(tag_label_slice)
             );
 
             indexing_results.0?;
@@ -325,24 +320,26 @@ async fn put_sync_user(
     indexed_at: i64,
     ingestor: &UserIngestor,
 ) -> Result<(), EventProcessorError> {
-    match TagUser::put_to_graph(
-        &tagger_user_id,
-        &tagged_user_id,
-        None,
-        tag_id,
-        tag_uri,
-        tag_label,
-        indexed_at,
-    )
-    .await?
+    let tags = TagStore::process_wide()?;
+    let tagged = Tagged::User(&tagged_user_id);
+    match tags
+        .put_to_graph(
+            &tagger_user_id,
+            tagged,
+            tag_id,
+            tag_uri,
+            tag_label,
+            indexed_at,
+        )
+        .await?
     {
         OperationOutcome::Updated => {
             // Re-run idempotent ops to recover from partial failure (graph wrote, Redis didn't)
             let tag_label_slice = &[tag_label.to_string()];
             let idempotent_results = nexus_common::traced_join!(
                 tracing::info_span!("index.write", phase = "tag_user_retry");
-                TagUser::add_tagger_to_index(&tagged_user_id, None, &tagger_user_id, tag_label),
-                TagSearch::put_to_index(tag_label_slice)
+                tags.add_tagger(tagged, tag_label, &tagger_user_id),
+                tags.add_labels(tag_label_slice)
             );
             idempotent_results.0?;
             idempotent_results.1?;
@@ -364,13 +361,13 @@ async fn put_sync_user(
             let indexing_results = nexus_common::traced_join!(
                 tracing::info_span!("index.write", phase = "tag_user");
                 // Add label count to the user profile tag
-                TagUser::update_index_score(&tagged_user_id, None, tag_label, ScoreAction::Increment(1.0)),
+                tags.update_label_score(tagged, tag_label, ScoreAction::Increment(1.0)),
                 // Add tagger to the user taggers list
-                TagUser::add_tagger_to_index(&tagged_user_id, None, &tagger_user_id, tag_label),
+                tags.add_tagger(tagged, tag_label, &tagger_user_id),
                 // Save new notification
                 Notification::new_user_tag(&tagger_user_id, &tagged_user_id, tag_label),
                 // Add tag to search index
-                TagSearch::put_to_index(tag_label_slice)
+                tags.add_labels(tag_label_slice)
             );
 
             indexing_results.0?;
@@ -413,8 +410,8 @@ pub async fn del_at(key: ResourceKey, tag_uri: &str) -> Result<(), EventProcesso
     // 1. Read target from graph WITHOUT deleting the edge
     let tagger_id: &str = arg_user_id.as_ref();
     let _tagger_lock = lock_tagger(tagger_id).await;
-    let row = fetch_row_from_graph(queries::get::get_tag_target(tagger_id, &arg_tag_id)).await?;
-    let Some(row) = row else {
+    let tags = TagStore::process_wide()?;
+    let Some(row) = tags.target(tagger_id, &arg_tag_id).await? else {
         // Edge already gone (fully completed on a prior attempt) - idempotent no-op
         return Ok(());
     };
@@ -434,23 +431,27 @@ pub async fn del_at(key: ResourceKey, tag_uri: &str) -> Result<(), EventProcesso
     let mut post_counts_to_invalidate: Option<[String; 2]> = None;
     match (tagged_user_id, post_id, author_id, resource_id) {
         (Some(tagged_id), None, None, None) => {
-            let tagger_in_index =
-                TagUser::check_set_member(&[&tagged_id, &label], arg_user_id.as_ref())
-                    .await?
-                    .1;
-            del_sync_user(arg_user_id.clone(), &tagged_id, &label, tagger_in_index).await?;
+            let tagged = Tagged::User(&tagged_id);
+            let tagger_in_index = tags.is_tagger(tagged, &label, tagger_id).await?;
+            del_sync_user(
+                &tags,
+                arg_user_id.clone(),
+                &tagged_id,
+                &label,
+                tagger_in_index,
+            )
+            .await?;
         }
         (None, Some(post_id), Some(author_id), None) => {
-            let tagger_in_index =
-                TagPost::check_set_member(&[&author_id, &post_id, &label], arg_user_id.as_ref())
-                    .await?
-                    .1;
+            let tagged = Tagged::post(&author_id, &post_id);
+            let tagger_in_index = tags.is_tagger(tagged, &label, tagger_id).await?;
             let post_uri = post_uri.ok_or_else(|| {
                 EventProcessorError::generic(format!(
                     "Post {author_id}:{post_id} has no stored uri"
                 ))
             })?;
             del_sync_post(
+                &tags,
                 arg_user_id.clone(),
                 &post_id,
                 &author_id,
@@ -498,7 +499,7 @@ pub async fn del_at(key: ResourceKey, tag_uri: &str) -> Result<(), EventProcesso
     }
 
     // 3. Graph deletion LAST — ensures data survives for retry if Redis ops fail
-    fetch_row_from_graph(queries::del::delete_tag(&arg_user_id, &arg_tag_id)).await?;
+    tags.del_from_graph(tagger_id, &arg_tag_id).await?;
 
     // Now that the TAGGED edge is gone, invalidate the cached post counts so the
     // next read recomputes the lower count instead of recaching the pre-delete one.
@@ -510,25 +511,25 @@ pub async fn del_at(key: ResourceKey, tag_uri: &str) -> Result<(), EventProcesso
 }
 
 async fn del_sync_user(
+    tags: &TagStore,
     tagger_id: PubkyId,
     tagged_id: &str,
     tag_label: &str,
     tagger_in_index: bool,
 ) -> Result<(), EventProcessorError> {
+    let tagged = Tagged::User(tagged_id);
     let indexing_results = nexus_common::traced_join!(
         tracing::info_span!("index.delete", phase = "tag_user");
         // Guarded: Decrement label count to the user profile tag
         async {
             if tagger_in_index {
-                TagUser::update_index_score(tagged_id, None, tag_label, ScoreAction::Decrement(1.0)).await?;
+                tags.update_label_score(tagged, tag_label, ScoreAction::Decrement(1.0)).await?;
             }
             Ok::<(), EventProcessorError>(())
         },
         async {
             // Idempotent: Remove tagger from the user taggers list (SREM)
-            TagUser(vec![tagger_id.to_string()])
-                .del_from_index(tagged_id, None, tag_label)
-                .await?;
+            tags.remove_tagger(tagged, tag_label, &tagger_id).await?;
             Ok::<(), EventProcessorError>(())
         },
         // Guarded: notification
@@ -552,6 +553,7 @@ async fn del_sync_user(
 }
 
 async fn del_sync_post(
+    tags: &TagStore,
     tagger_id: PubkyId,
     post_id: &str,
     author_id: &str,
@@ -559,19 +561,14 @@ async fn del_sync_post(
     tag_label: &str,
     tagger_in_index: bool,
 ) -> Result<(), EventProcessorError> {
-    let tag_post = TagPost(vec![tagger_id.to_string()]);
+    let tagged = Tagged::post(author_id, post_id);
 
     let indexing_results = nexus_common::traced_join!(
         tracing::info_span!("index.delete", phase = "tag_post");
         async {
             if tagger_in_index {
                 // Decrement label score in the post
-                TagPost::update_index_score(
-                    author_id,
-                    Some(post_id),
-                    tag_label,
-                    ScoreAction::Decrement(1.0),
-                )
+                tags.update_label_score(tagged, tag_label, ScoreAction::Decrement(1.0))
                 .await?;
             }
             Ok::<(), EventProcessorError>(())
@@ -615,9 +612,7 @@ async fn del_sync_post(
         // the join so it always clears the `tagger_in_index` gate even when another
         // arm errors, so a retry cannot double-apply the guarded decrements above.
         async {
-            tag_post
-                .del_from_index(author_id, Some(post_id), tag_label)
-                .await?;
+            tags.remove_tagger(tagged, tag_label, &tagger_id).await?;
             Ok::<(), EventProcessorError>(())
         }
     );
@@ -638,7 +633,7 @@ async fn del_sync_post(
     let posts_by_tag_found = posts_by_tag.is_some_and(|x| !x.is_empty());
     if !posts_by_tag_found {
         // Removed the last post using this tag: drop it from autocomplete suggestions.
-        TagSearch::del_from_index(tag_label).await?;
+        tags.remove_label(tag_label).await?;
     }
 
     Ok(())

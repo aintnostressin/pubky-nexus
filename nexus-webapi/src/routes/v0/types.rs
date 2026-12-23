@@ -1,7 +1,7 @@
 use crate::models::{BoundedLimit, BoundedSkip, PubkyId};
 use crate::{Error, Result as AppResult};
-use nexus_common::models::tag::traits::taggers::TaggersTuple;
 use nexus_common::models::tag::Taggers;
+use nexus_common::models::tag::TaggersTuple;
 use nexus_common::types::WotDepth;
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};

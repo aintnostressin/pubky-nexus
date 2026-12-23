@@ -4,8 +4,10 @@ use crate::routes::v0::version::{versioned_handlers, ApiVersion};
 use crate::routes::Path;
 use crate::routes::Query;
 use crate::Result;
+use axum::extract::State;
 use axum::Json;
 use nexus_common::models::tag::search::TagSearch;
+use nexus_common::models::tag::TagStore;
 use serde::Deserialize;
 use tracing::debug;
 
@@ -19,6 +21,7 @@ pub struct SearchTagsQuery {
 /// `search_tags_by_prefix_handler_v1`: the search, with the prefix folded as the version folds
 /// a label and matched as the version says ([`ApiVersion::TAG_PREFIX_FOLD`]).
 pub async fn search_tags_by_prefix<V: ApiVersion>(
+    State(tag_store): State<TagStore>,
     Path(prefix): Path<V::TagLabel>,
     Query(query): Query<SearchTagsQuery>,
 ) -> Result<Json<Vec<TagSearch>>> {
@@ -29,14 +32,17 @@ pub async fn search_tags_by_prefix<V: ApiVersion>(
         prefix, pagination.skip, pagination.limit
     );
 
-    match TagSearch::get_by_prefix(&prefix, V::TAG_PREFIX_FOLD, &pagination).await? {
+    match tag_store
+        .search_labels(&prefix, V::TAG_PREFIX_FOLD, &pagination)
+        .await?
+    {
         Some(tags_list) => Ok(Json(tags_list)),
         None => Ok(Json(vec![])),
     }
 }
 
 versioned_handlers! {
-    search_tags_by_prefix_handler_v0 / search_tags_by_prefix_handler_v1 => search_tags_by_prefix(path: Path<shapes::TagLabel>, query: Query<SearchTagsQuery>) -> Vec<String>;
+    search_tags_by_prefix_handler_v0 / search_tags_by_prefix_handler_v1 => search_tags_by_prefix(tag_store: State<TagStore>, path: Path<shapes::TagLabel>, query: Query<SearchTagsQuery>) -> Vec<String>;
     #[utoipa::path(
         get,
         path = SEARCH_TAGS_BY_PREFIX_ROUTE,

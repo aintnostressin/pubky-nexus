@@ -3,9 +3,7 @@ use utoipa::ToSchema;
 
 use super::{users_exist, Relationship, SocialGraphStatus, UserCounts, UserDetails};
 use crate::models::error::{ModelError, ModelResult};
-use crate::models::tag::traits::TagCollection;
-use crate::models::tag::user::TagUser;
-use crate::models::tag::TagDetails;
+use crate::models::tag::{TagDetails, TagPage, TagStore};
 use crate::types::WotDepth;
 use futures::stream::{self, StreamExt};
 use futures::TryStreamExt;
@@ -53,17 +51,13 @@ impl UserView {
         // doesn't exist, leading us to query the graph unnecessarily, assuming the data wasn't indexed
         let tags = match counts.tags {
             0 => Vec::new(),
-            _ => TagUser::get_by_id(
-                user_id,
-                None,
-                None,
-                None,
-                None,
-                viewer_id,
-                depth.and_then(|d| WotDepth::new(d).ok()),
-            )
-            .await?
-            .unwrap_or_default(),
+            _ => {
+                let depth = depth.and_then(|d| WotDepth::new(d).ok());
+                TagStore::process_wide()?
+                    .user_tags(user_id, viewer_id, depth, TagPage::default())
+                    .await?
+                    .unwrap_or_default()
+            }
         };
 
         Ok(Some(Self {
@@ -107,6 +101,8 @@ impl UserView {
         // Bounded to protect the pool; `buffered` preserves order so results stay
         // aligned with `user_ids`; inputs owned so the future stays `Send`.
         let viewer_id = viewer_id.map(str::to_string);
+        let depth = depth.and_then(|d| WotDepth::new(d).ok());
+        let tag_store = TagStore::process_wide()?;
         let user_views: Vec<Option<Self>> = stream::iter(
             user_ids
                 .iter()
@@ -116,6 +112,7 @@ impl UserView {
                 .zip(social_graph_list)
                 .map(|(((user_id, details), counts), social_graph_status)| {
                     let viewer_id = viewer_id.clone();
+                    let tag_store = tag_store.clone();
                     async move {
                         let Some(details) = details else {
                             return Ok::<_, ModelError>(None);
@@ -133,17 +130,15 @@ impl UserView {
                         // Before fetching post tags, check if the post has any tags
                         let tags = match counts.tags {
                             0 => Vec::new(),
-                            _ => TagUser::get_by_id(
-                                &user_id,
-                                None,
-                                None,
-                                None,
-                                None,
-                                viewer_id.as_deref(),
-                                depth.and_then(|d| WotDepth::new(d).ok()),
-                            )
-                            .await?
-                            .unwrap_or_default(),
+                            _ => tag_store
+                                .user_tags(
+                                    &user_id,
+                                    viewer_id.as_deref(),
+                                    depth,
+                                    TagPage::default(),
+                                )
+                                .await?
+                                .unwrap_or_default(),
                         };
 
                         Ok(Some(Self {

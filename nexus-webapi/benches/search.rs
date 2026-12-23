@@ -2,7 +2,7 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use nexus_common::{
     models::{
         post::search::{PostsByContentSearch, PostsByTagSearch},
-        tag::search::TagSearch,
+        tag::{search::PrefixFold, TagStore},
         user::UserSearch,
     },
     types::Pagination,
@@ -46,6 +46,7 @@ fn bench_tag_search(c: &mut Criterion) {
 
     let tag_prefix = "he"; // Matches 3 tags
     let rt = Runtime::new().unwrap();
+    let tags = TagStore::process_wide().unwrap();
 
     let pagination = Pagination::default();
     c.bench_with_input(
@@ -53,7 +54,10 @@ fn bench_tag_search(c: &mut Criterion) {
         &tag_prefix,
         |b, &prefix| {
             b.to_async(&rt).iter(|| async {
-                let result = TagSearch::get_by_label(prefix, &pagination).await.unwrap();
+                let result = tags
+                    .search_labels(prefix, PrefixFold::Lowercase, &pagination)
+                    .await
+                    .unwrap();
                 std::hint::black_box(result);
             });
         },

@@ -4,11 +4,7 @@ use crate::models::follow::FollowStore;
 use crate::models::post::search::PostsByTagSearch;
 use crate::models::post::Bookmark;
 use crate::models::post::{PostCounts, PostDetails, PostRelationships};
-use crate::models::tag::post::TagPost;
-use crate::models::tag::search::TagSearch;
-use crate::models::tag::stream::HotTags;
-use crate::models::tag::traits::TagCollection;
-use crate::models::tag::user::TagUser;
+use crate::models::tag::{TagStore, Tagged};
 use crate::models::user::{
     Influencers, SocialGraphStatus, UserSearch, UserStream, UsersByTagSearch,
 };
@@ -20,6 +16,7 @@ pub const REINDEX_BATCH_SIZE: usize = 500;
 
 #[tracing::instrument(name = "reindex.sync", skip_all)]
 pub async fn sync() {
+    let tags = TagStore::process_wide().expect("The connections are set up");
     UserSearch::reindex()
         .await
         .expect("Failed indexing User Search");
@@ -30,7 +27,7 @@ pub async fn sync() {
         .await
         .expect("Failed to reindex posts by batch");
 
-    HotTags::reindex()
+    tags.reindex_hot_tags()
         .await
         .expect("Failed to store the global hot tags");
 
@@ -54,7 +51,7 @@ pub async fn sync() {
         .await
         .expect("Failed to store the global user tags");
 
-    TagSearch::reindex()
+    tags.reindex_labels()
         .await
         .expect("Failed to store the global tags");
 
@@ -63,20 +60,22 @@ pub async fn sync() {
 
 pub async fn reindex_user(user_id: &str) -> Result<(), DynError> {
     let follows = FollowStore::process_wide()?;
+    let tags = TagStore::process_wide()?;
     tokio::try_join!(
         Bookmark::reindex(user_id),
         follows.reindex(user_id),
-        TagUser::reindex(user_id, None)
+        tags.reindex(Tagged::User(user_id))
     )?;
     Ok(())
 }
 
 pub async fn reindex_post(author_id: &str, post_id: &str) -> Result<(), DynError> {
+    let tags = TagStore::process_wide()?;
     tokio::try_join!(
         PostDetails::reindex(author_id, post_id),
         PostCounts::reindex(author_id, post_id),
         PostRelationships::reindex(author_id, post_id),
-        TagPost::reindex(author_id, Some(post_id))
+        tags.reindex(Tagged::post(author_id, post_id))
     )?;
     Ok(())
 }

@@ -2,7 +2,7 @@ use neo4rs::Row;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::db::fetch_row_from_graph;
+use super::TagStore;
 use crate::db::queries;
 use crate::models::error::ModelError;
 use crate::models::error::ModelResult;
@@ -15,15 +15,16 @@ pub struct TagView {
     pub indexed_at: i64,
 }
 
-impl TagView {
-    /// Retrieves a user by ID, checking the cache first and then the graph database.
-    pub async fn get_by_tagger_and_id(tagger_id: &str, tag_id: &str) -> ModelResult<Option<Self>> {
+impl TagStore {
+    /// The tagger's tag `tag_id`, read from the graph.
+    pub async fn view(&self, tagger_id: &str, tag_id: &str) -> ModelResult<Option<TagView>> {
         let query = queries::get::get_tag_by_tagger_and_id(tagger_id, tag_id);
-        let result = fetch_row_from_graph(query).await?;
-
-        result.as_ref().map(Self::from_row).transpose()
+        let row = self.graph.fetch_row(query).await?;
+        row.as_ref().map(TagView::from_row).transpose()
     }
+}
 
+impl TagView {
     /// Builds the view from a row of `get_tag_by_tagger_and_id`. The `uri` is the tagged
     /// object's: a post's or a resource's is required, a user's may be missing.
     fn from_row(row: &Row) -> ModelResult<Self> {

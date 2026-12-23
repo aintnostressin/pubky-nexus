@@ -5,8 +5,7 @@ use crate::db::{fetch_all_rows_from_graph, get_redis_cache, RedisOps};
 use crate::models::error::ModelResult;
 use crate::models::post::trust_filter::{self, AuthorPost};
 use crate::models::post::{PostDetails, PostStream, StreamSource};
-use crate::models::tag::post::TagPost;
-use crate::models::tag::traits::TaggersCollection;
+use crate::models::tag::{TagStore, Tagged};
 use crate::types::{Pagination, StreamReach, StreamSorting};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -193,11 +192,13 @@ impl PostsByTagSearch {
         author_id: &str,
         post_id: &str,
         tag_label: &str,
-    ) -> RedisResult<()> {
-        let post_label_key = vec![author_id, post_id, tag_label];
-        let (taggers, _) = TagPost::get_from_index(post_label_key, None, None, None, None).await?;
+    ) -> ModelResult<()> {
+        let post = Tagged::post(author_id, post_id);
         // Make sure that post does not have more taggers with that tag. Post:Taggers:user_id:post_id:label
-        if taggers.is_empty() {
+        if !TagStore::process_wide()?
+            .has_taggers(post, tag_label)
+            .await?
+        {
             let key_parts = [&TAG_GLOBAL_POST_TIMELINE[..], &[tag_label]].concat();
             let post_key = format!("{author_id}:{post_id}");
             Self::remove_from_index_sorted_set(None, &key_parts, &[&post_key]).await?;
