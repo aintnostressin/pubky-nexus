@@ -7,7 +7,7 @@ use nexus_webapi::routes::v0::endpoints::{self, V0_PREFIX};
 use serde_json::Value;
 
 use crate::{
-    stream::post::TAG_LABEL_2,
+    stream::post::{AMSTERDAM, BOGOTA, TAG_LABEL_2},
     utils::{
         get_request, invalid_get_request,
         search_reach::{
@@ -617,6 +617,15 @@ async fn test_post_search_by_tag_reach_engagement_pagination() -> Result<()> {
 
     let body = get_request(&tag_reach_url(&format!("{base}&skip=1&limit=1"))).await?;
     assert_eq!(post_keys(&body), vec![post_key(FRIEND, POST_FRIEND)]);
+    Ok(())
+}
+
+/// The reach holds many posts and only one of them has the tag.
+#[tokio_shared_rt::test(shared)]
+async fn test_post_search_by_tag_reach_leaves_out_posts_without_the_tag() -> Result<()> {
+    let url = format_search_posts_by_tag("4k");
+    let body = get_request(&format!("{url}?user_id={AMSTERDAM}&reach=following")).await?;
+    assert_eq!(post_keys(&body), vec![post_key(BOGOTA, "MLOW1TGL5BKH1")]);
     Ok(())
 }
 
