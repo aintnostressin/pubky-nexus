@@ -1,7 +1,7 @@
 use super::utils::{find_post_details, find_post_uri, set_post_uri, short_post, test_user};
 use crate::event_processor::utils::watcher::{retrieve_and_handle_event_line, WatcherTest};
 use anyhow::Result;
-use nexus_common::models::post::PostDetails;
+use nexus_common::models::post::PostStore;
 use nexus_watcher::events::retry::{IndexKey, RetryEvent};
 use pubky::{Keypair, ResourcePath};
 use pubky_social_specs::legacy_v0::traits::HasIdPath;
@@ -26,7 +26,9 @@ async fn test_post_put_stores_event_path_as_uri() -> Result<()> {
         Some(expected.clone())
     );
 
-    let cached = PostDetails::get_from_index(&user_id, &post_id)
+    let posts = PostStore::process_wide()?;
+    let cached = posts
+        .cached_details(&user_id, &post_id)
         .await?
         .expect("post details in Redis");
     assert_eq!(cached.uri, expected);
@@ -89,7 +91,9 @@ async fn test_post_graph_read_returns_stored_uri() -> Result<()> {
 
     let stored = format!("pubky://{user_id}/pub/social/v1/posts/{post_id}");
     set_post_uri(&user_id, &post_id, Some(&stored)).await?;
-    let (details, _) = PostDetails::get_from_graph(&user_id, &post_id)
+    let posts = PostStore::process_wide()?;
+    let (details, _) = posts
+        .stored_details(&user_id, &post_id)
         .await?
         .expect("post in graph");
     assert_eq!(details.uri, stored);

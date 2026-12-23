@@ -4,14 +4,16 @@ use crate::routes::v0::post::view::PostPath;
 use crate::routes::v0::version::{versioned_handlers, ApiVersion};
 use crate::routes::Path;
 use crate::{Error, Result};
+use axum::extract::State;
 use axum::Json;
-use nexus_common::models::post::PostDetails;
+use nexus_common::models::post::PostStore;
 use tracing::debug;
 use utoipa::OpenApi;
 
 /// The one body behind `post_details_handler_v0` and `post_details_handler_v1`: the details
 /// in the version's shape.
 pub async fn post_details<V: ApiVersion>(
+    State(post_store): State<PostStore>,
     Path(PostPath { author_id, post_id }): Path<PostPath>,
 ) -> Result<Json<V::PostDetails>> {
     debug!(
@@ -19,14 +21,14 @@ pub async fn post_details<V: ApiVersion>(
         author_id, post_id
     );
 
-    match PostDetails::get_by_id(&author_id, &post_id).await? {
+    match post_store.details(&author_id, &post_id).await? {
         Some(post) => Ok(Json(V::PostDetails::from(post))),
         None => Err(Error::post_not_found(author_id, post_id)),
     }
 }
 
 versioned_handlers! {
-    post_details_handler_v0 / post_details_handler_v1 => post_details(path: Path<PostPath>) -> shapes::PostDetails;
+    post_details_handler_v0 / post_details_handler_v1 => post_details(post_store: State<PostStore>, path: Path<PostPath>) -> shapes::PostDetails;
     #[utoipa::path(
         get,
         path = POST_DETAILS_ROUTE,

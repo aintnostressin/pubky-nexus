@@ -1,13 +1,12 @@
+use super::PostStore;
 use crate::db::graph::keyset_scan_composite;
-use crate::db::kv::RedisResult;
-use crate::db::{fetch_all_rows_from_graph, fetch_key_from_graph, queries, GraphResult, RedisOps};
+use crate::db::queries;
 use crate::models::error::{ModelError, ModelResult};
 use neo4rs::Relation;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use super::PostStream;
-
+const BOOKMARK_PREFIX: &str = "Bookmark";
 const BOOKMARK_PAGE_SIZE: usize = 500;
 
 #[derive(Serialize, Deserialize, ToSchema, Default, Debug)]
@@ -16,19 +15,18 @@ pub struct Bookmark {
     pub indexed_at: i64,
 }
 
-impl RedisOps for Bookmark {}
-
-impl Bookmark {
+impl PostStore {
     /// Writes the bookmark to the graph and returns it as the graph holds it: with
     /// `indexed_at` when this write created it, and with the time of the first write when it
     /// was there already. `None` when the user or the post is missing.
-    pub async fn put_to_graph(
+    pub async fn put_bookmark_to_graph(
+        &self,
         author_id: &str,
         post_id: &str,
         user_id: &str,
         bookmark_id: &str,
         indexed_at: i64,
-    ) -> GraphResult<Option<Bookmark>> {
+    ) -> ModelResult<Option<Bookmark>> {
         let query = queries::put::create_post_bookmark(
             user_id,
             author_id,
@@ -37,11 +35,13 @@ impl Bookmark {
             indexed_at,
         );
 
-        fetch_key_from_graph(query, "b").await
+        Ok(self.graph.fetch_key(query, "b").await?)
     }
 
-    /// Retrieves counts by user ID, first trying to get from Redis, then from Neo4j if not found.
-    pub async fn get_by_id(
+    /// The viewer's bookmark of the post, from Redis or, on a miss, from Neo4j. `None` without a
+    /// viewer.
+    pub async fn bookmark(
+        &self,
         author_id: &str,
         post_id: &str,
         viewer_id: Option<&str>,
@@ -51,12 +51,13 @@ impl Bookmark {
             Some(viewer_id) => viewer_id,
             None => return Ok(None),
         };
-        match Self::get_from_index(author_id, post_id, viewer_id).await? {
+        match self.cached_bookmark(author_id, post_id, viewer_id).await? {
             Some(counts) => Ok(Some(counts)),
             None => {
-                let graph_response = Self::get_from_graph(author_id, post_id, viewer_id).await?;
+                let graph_response = self.stored_bookmark(author_id, post_id, viewer_id).await?;
                 if let Some(bookmark) = graph_response {
-                    bookmark.put_to_index(author_id, post_id, viewer_id).await?;
+                    self.index_bookmark(&bookmark, author_id, post_id, viewer_id)
+                        .await?;
                     return Ok(Some(bookmark));
                 }
                 Ok(None)
@@ -64,48 +65,60 @@ impl Bookmark {
         }
     }
 
-    pub async fn get_from_index(
-        author_id: &str,
-        post_id: &str,
-        viewer_id: &str,
-    ) -> RedisResult<Option<Bookmark>> {
-        Self::try_from_index_json(&[author_id, post_id, viewer_id], None).await
-    }
-
-    /// Retrieves a bookmark from Neo4j.
-    pub async fn get_from_graph(
-        author_id: &str,
-        post_id: &str,
-        viewer_id: &str,
-    ) -> GraphResult<Option<Bookmark>> {
-        let query = queries::get::post_bookmark(author_id, post_id, viewer_id);
-        fetch_key_from_graph(query, "b").await
-    }
-
-    pub async fn put_to_index(
+    pub async fn cached_bookmark(
         &self,
         author_id: &str,
         post_id: &str,
         viewer_id: &str,
-    ) -> RedisResult<()> {
-        self.put_index_json(&[author_id, post_id, viewer_id], None, None)
-            .await?;
-        PostStream::add_to_bookmarks_sorted_set(self, viewer_id, post_id, author_id).await
+    ) -> ModelResult<Option<Bookmark>> {
+        self.cached(BOOKMARK_PREFIX, &[author_id, post_id, viewer_id])
+            .await
+    }
+
+    /// Retrieves a bookmark from Neo4j.
+    pub async fn stored_bookmark(
+        &self,
+        author_id: &str,
+        post_id: &str,
+        viewer_id: &str,
+    ) -> ModelResult<Option<Bookmark>> {
+        let query = queries::get::post_bookmark(author_id, post_id, viewer_id);
+        Ok(self.graph.fetch_key(query, "b").await?)
+    }
+
+    pub async fn index_bookmark(
+        &self,
+        bookmark: &Bookmark,
+        author_id: &str,
+        post_id: &str,
+        viewer_id: &str,
+    ) -> ModelResult<()> {
+        self.cache_json(
+            BOOKMARK_PREFIX,
+            &[author_id, post_id, viewer_id],
+            bookmark,
+            None,
+        )
+        .await?;
+        self.add_to_bookmarks(bookmark, viewer_id, post_id, author_id)
+            .await
     }
 
     /// Retrieves all post_keys a user bookmarked from Neo4j
     /// Paginates in batches to limit memory usage for users with many bookmarks.
-    pub async fn reindex(user_id: &str) -> ModelResult<()> {
+    pub async fn reindex_bookmarks(&self, user_id: &str) -> ModelResult<()> {
         let user_id = user_id.to_string();
         keyset_scan_composite(BOOKMARK_PAGE_SIZE, "bookmark_reindex", |cursor| {
             let user_id = user_id.clone();
             async move {
-                let rows = fetch_all_rows_from_graph(queries::get::user_bookmarks(
-                    &user_id,
-                    &cursor,
-                    BOOKMARK_PAGE_SIZE as i64,
-                ))
-                .await?;
+                let rows = self
+                    .graph
+                    .fetch_all_rows(queries::get::user_bookmarks(
+                        &user_id,
+                        &cursor,
+                        BOOKMARK_PAGE_SIZE as i64,
+                    ))
+                    .await?;
                 let count = rows.len();
                 let mut last_cursor = None;
                 for row in rows {
@@ -117,8 +130,7 @@ impl Bookmark {
                             indexed_at: relation.get("indexed_at").unwrap_or_default(),
                         };
                         let author_id: String = row.get("author_id")?;
-                        bookmark
-                            .put_to_index(&author_id, &post_id, &user_id)
+                        self.index_bookmark(&bookmark, &author_id, &post_id, &user_id)
                             .await?;
                     }
                 }
@@ -129,12 +141,13 @@ impl Bookmark {
     }
 
     /// Reads (post_id, author_id) for a bookmark from the graph without deleting the edge.
-    pub async fn get_target_from_graph(
+    pub async fn bookmark_target(
+        &self,
         user_id: &str,
         bookmark_id: &str,
-    ) -> GraphResult<Option<(String, String)>> {
+    ) -> ModelResult<Option<(String, String)>> {
         let query = queries::get::get_bookmark_target(user_id, bookmark_id);
-        let rows = fetch_all_rows_from_graph(query).await?;
+        let rows = self.graph.fetch_all_rows(query).await?;
 
         for row in rows {
             let post_id: Option<String> = row.get("post_id").unwrap_or(None);
@@ -146,12 +159,13 @@ impl Bookmark {
         Ok(None)
     }
 
-    pub async fn del_from_graph(
+    pub async fn del_bookmark_from_graph(
+        &self,
         user_id: &str,
         bookmark_id: &str,
-    ) -> GraphResult<Option<(String, String)>> {
+    ) -> ModelResult<Option<(String, String)>> {
         let query = queries::del::delete_bookmark(user_id, bookmark_id);
-        let rows = fetch_all_rows_from_graph(query).await?;
+        let rows = self.graph.fetch_all_rows(query).await?;
 
         for row in rows {
             let post_id: Option<String> = row.get("post_id").unwrap_or(None);
@@ -163,12 +177,15 @@ impl Bookmark {
         Ok(None)
     }
 
-    pub async fn del_from_index(
+    pub async fn del_bookmark_from_index(
+        &self,
         bookmarker_id: &str,
         post_id: &str,
         author_id: &str,
-    ) -> RedisResult<()> {
-        Self::remove_from_index_multiple_json(&[&[author_id, post_id, bookmarker_id]]).await?;
-        PostStream::remove_from_bookmarks_sorted_set(bookmarker_id, post_id, author_id).await
+    ) -> ModelResult<()> {
+        self.drop_cached(BOOKMARK_PREFIX, &[author_id, post_id, bookmarker_id])
+            .await?;
+        self.remove_from_bookmarks(bookmarker_id, post_id, author_id)
+            .await
     }
 }

@@ -1,9 +1,7 @@
-use super::{PostKind, PostStream};
-use crate::db::kv::RedisResult;
-use crate::db::{
-    execute_graph_operation, fetch_all_rows_from_graph, fetch_key_from_graph, fetch_row_from_graph,
-    queries, GraphResult, OperationOutcome, RedisOps,
-};
+use super::store::POST_DETAILS_PREFIX;
+use super::{PostKind, PostStore};
+use crate::db::kv::json;
+use crate::db::{queries, OperationOutcome};
 use crate::models::error::ModelResult;
 use crate::models::ResourceKey;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -36,8 +34,6 @@ pub struct PostDetails {
     pub deleted: bool,
 }
 
-impl RedisOps for PostDetails {}
-
 /// Reads `null` and a missing value as an empty list. `default` alone misses both: an explicit
 /// `null`, and neo4rs' missing property, which only deserializes as an `Option`.
 fn deserialize_attachments<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
@@ -47,15 +43,15 @@ where
     Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-impl PostDetails {
+impl PostStore {
     /// Whether the post replies to anything in the graph: a post, or an external target it
     /// has a Resource reply edge to, which a tombstone keeps.
-    pub async fn is_reply_in_graph(author_id: &str, post_id: &str) -> GraphResult<bool> {
-        Ok(
-            fetch_key_from_graph(queries::get::post_is_reply(author_id, post_id), "is_reply")
-                .await?
-                .unwrap_or(false),
-        )
+    pub async fn is_reply(&self, author_id: &str, post_id: &str) -> ModelResult<bool> {
+        Ok(self
+            .graph
+            .fetch_key(queries::get::post_is_reply(author_id, post_id), "is_reply")
+            .await?
+            .unwrap_or(false))
     }
 
     /// Retrieves post details from Redis, or from the graph on a miss.
@@ -63,11 +59,16 @@ impl PostDetails {
     /// A miss is not written back to Redis: the watcher owns the index. A read
     /// during a post delete would otherwise cache the post again after its
     /// cleanup (#1213), and a cached copy hides an unfinished PUT from its retry.
-    pub async fn get_by_id(author_id: &str, post_id: &str) -> ModelResult<Option<PostDetails>> {
-        if let Some(details) = Self::get_from_index(author_id, post_id).await? {
+    pub async fn details(
+        &self,
+        author_id: &str,
+        post_id: &str,
+    ) -> ModelResult<Option<PostDetails>> {
+        if let Some(details) = self.cached_details(author_id, post_id).await? {
             return Ok(Some(details));
         }
-        let details = Self::get_from_graph(author_id, post_id)
+        let details = self
+            .stored_details(author_id, post_id)
             .await?
             .map(|(details, _)| details);
         if details.is_some() {
@@ -78,20 +79,23 @@ impl PostDetails {
         Ok(details)
     }
 
-    pub async fn get_from_index(
+    pub async fn cached_details(
+        &self,
         author_id: &str,
         post_id: &str,
-    ) -> RedisResult<Option<PostDetails>> {
-        Self::try_from_index_json(&[author_id, post_id], None).await
+    ) -> ModelResult<Option<PostDetails>> {
+        self.cached(POST_DETAILS_PREFIX, &[author_id, post_id])
+            .await
     }
 
     /// Retrieves the post fields from Neo4j.
-    pub async fn get_from_graph(
+    pub async fn stored_details(
+        &self,
         author_id: &str,
         post_id: &str,
-    ) -> GraphResult<Option<(PostDetails, Option<(String, String)>)>> {
+    ) -> ModelResult<Option<(PostDetails, Option<(String, String)>)>> {
         let query = queries::get::get_post_by_id(author_id, post_id);
-        let maybe_row = fetch_row_from_graph(query).await?;
+        let maybe_row = self.graph.fetch_row(query).await?;
 
         let Some(row) = maybe_row else {
             return Ok(None);
@@ -107,13 +111,14 @@ impl PostDetails {
     }
 
     /// The details of `author_id`'s posts `post_ids`, in that order, without the ones the graph
-    /// doesn't hold. No reply key: [`Self::get_from_graph`] reads one post's.
-    pub async fn get_many_from_graph(
+    /// doesn't hold. No reply key: [`Self::stored_details`] reads one post's.
+    pub async fn stored_details_by_ids(
+        &self,
         author_id: &str,
         post_ids: &[String],
-    ) -> GraphResult<Vec<PostDetails>> {
+    ) -> ModelResult<Vec<PostDetails>> {
         let query = queries::get::get_posts_details_by_ids(author_id, post_ids);
-        let rows = fetch_all_rows_from_graph(query).await?;
+        let rows = self.graph.fetch_all_rows(query).await?;
         rows.iter()
             .map(|row| row.get::<PostDetails>("details").map_err(Into::into))
             .collect()
@@ -121,14 +126,21 @@ impl PostDetails {
 
     /// Caches the details of `author_id`'s `posts`, JSON only: no sorted set is touched. For a
     /// rewrite of posts the sets already hold, such as the internal migration's.
-    pub async fn put_many_to_index(author_id: &str, posts: Vec<PostDetails>) -> RedisResult<()> {
-        let post_ids: Vec<String> = posts.iter().map(|post| post.id.clone()).collect();
-        let key_parts: Vec<[&str; 2]> = post_ids
-            .iter()
-            .map(|post_id| [author_id, post_id.as_str()])
+    pub async fn cache_details_of_many(
+        &self,
+        author_id: &str,
+        posts: Vec<PostDetails>,
+    ) -> ModelResult<()> {
+        let entries: Vec<(String, PostDetails)> = posts
+            .into_iter()
+            .map(|post| ([author_id, post.id.as_str()].join(":"), post))
             .collect();
-        let key_parts: Vec<&[&str]> = key_parts.iter().map(|parts| parts.as_slice()).collect();
-        Self::put_multiple_json_indexes(&key_parts, posts.into_iter().map(Some).collect()).await
+        Ok(json::put_multiple(&*self.cache, POST_DETAILS_PREFIX, &entries).await?)
+    }
+
+    /// Drops the cached details of many posts in one round trip, JSON only: no list is touched.
+    pub async fn drop_cached_details_of_many(&self, index_keys: &[&[&str]]) -> ModelResult<()> {
+        self.drop_cached_many(POST_DETAILS_PREFIX, index_keys).await
     }
 
     /// Caches the details and, unless `is_edit`, puts the post in the lists it belongs in: a
@@ -136,15 +148,21 @@ impl PostDetails {
     /// an external target has no `parent_key_wrapper`: `is_reply` says whether the post is a
     /// reply, when the caller knows (the handler of a new post, before its Resource reply edge
     /// is written); `None` reads it from the graph.
-    pub async fn put_to_index(
+    pub async fn index_details(
         &self,
+        details: &PostDetails,
         author_id: &str,
         parent_key_wrapper: Option<(String, String)>,
         is_edit: bool,
         is_reply: Option<bool>,
     ) -> ModelResult<()> {
-        self.put_index_json(&[author_id, &self.id], None, None)
-            .await?;
+        self.cache_json(
+            POST_DETAILS_PREFIX,
+            &[author_id, details.id.as_str()],
+            details,
+            None,
+        )
+        .await?;
         // When we delete a post that has ancestor, ignore other index updates
         if is_edit {
             return Ok(());
@@ -154,21 +172,22 @@ impl PostDetails {
         let external_reply = match (&parent_key_wrapper, is_reply) {
             (Some(_), _) => false,
             (None, Some(known)) => known,
-            (None, None) => Self::is_reply_in_graph(author_id, &self.id).await?,
+            (None, None) => self.is_reply(author_id, &details.id).await?,
         };
         if external_reply {
-            PostStream::remove_from_timeline_sorted_set(author_id, &self.id).await?;
-            PostStream::remove_from_per_user_sorted_set(author_id, &self.id).await?;
-            PostStream::delete_from_engagement_sorted_set(author_id, &self.id).await?;
-            PostStream::add_to_replies_per_user_sorted_set(self).await?;
+            self.remove_from_timeline(author_id, &details.id).await?;
+            self.remove_from_author_posts(author_id, &details.id)
+                .await?;
+            self.remove_from_engagement(author_id, &details.id).await?;
+            self.add_to_author_replies(details).await?;
             return Ok(());
         }
         // Replies are not indexed in the global feeds — they live in the
         // per-parent reply set instead.
         match parent_key_wrapper {
             None => {
-                PostStream::add_to_timeline_sorted_set(self).await?;
-                PostStream::add_to_per_user_sorted_set(self).await?;
+                self.add_to_timeline(details).await?;
+                self.add_to_author_posts(details).await?;
                 // Last: until it is gone, a write that stopped in between leaves a root post in
                 // its author's replies, which a retry reads as lists to put back.
                 #[cfg(any(test, feature = "test-utils"))]
@@ -176,25 +195,29 @@ impl PostDetails {
                     crate::utils::test_utils::ReferenceFault::BeforeRepliesRemoval,
                     author_id,
                 )?;
-                PostStream::remove_from_replies_per_user_sorted_set(author_id, &self.id).await?;
+                self.remove_from_author_replies(author_id, &details.id)
+                    .await?;
             }
             Some((parent_author_id, parent_post_id)) => {
-                PostStream::add_to_post_reply_sorted_set(
+                self.add_to_post_replies(
                     &[&parent_author_id, &parent_post_id],
                     author_id,
-                    &self.id,
-                    self.indexed_at,
+                    &details.id,
+                    details.indexed_at,
                 )
                 .await?;
-                PostStream::add_to_replies_per_user_sorted_set(self).await?;
+                self.add_to_author_replies(details).await?;
             }
         }
         Ok(())
     }
 
-    pub async fn reindex(author_id: &str, post_id: &str) -> ModelResult<()> {
-        match Self::get_from_graph(author_id, post_id).await? {
-            Some((details, reply)) => details.put_to_index(author_id, reply, false, None).await?,
+    pub async fn reindex_details(&self, author_id: &str, post_id: &str) -> ModelResult<()> {
+        match self.stored_details(author_id, post_id).await? {
+            Some((details, reply)) => {
+                self.index_details(&details, author_id, reply, false, None)
+                    .await?
+            }
             None => {
                 tracing::error!("{author_id}:{post_id} Could not find post counts in the graph")
             }
@@ -205,22 +228,24 @@ impl PostDetails {
     /// Saves the post node with its `REPLIED` and `REPOSTED` edges to the posts these keys name.
     pub async fn put_to_graph(
         &self,
+        details: &PostDetails,
         replied: Option<&ResourceKey>,
         reposted: Option<&ResourceKey>,
-    ) -> GraphResult<OperationOutcome> {
-        let query = queries::put::create_post(self, replied, reposted)?;
-        execute_graph_operation(query).await
+    ) -> ModelResult<OperationOutcome> {
+        let query = queries::put::create_post(details, replied, reposted)?;
+        Ok(self.graph.run_operation(query).await?)
     }
 
     /// Removes the post details JSON entry and its sorted-set memberships from Redis.
     /// Idempotent: every operation is a JSON.DEL or ZREM, safe to retry.
     /// Does NOT touch the graph — callers must run `delete_post` separately to
     /// preserve the graph-last invariant.
-    pub async fn delete_from_index(
+    pub async fn del_details_from_index(
+        &self,
         author_id: &str,
         post_id: &str,
         parent_post_key_wrapper: Option<(String, String)>,
-    ) -> RedisResult<()> {
+    ) -> ModelResult<()> {
         #[cfg(any(test, feature = "test-utils"))]
         crate::utils::test_utils::reference_fault(
             crate::utils::test_utils::ReferenceFault::BeforeDetailsDelete,
@@ -228,15 +253,16 @@ impl PostDetails {
         )
         .map_err(|e| crate::db::kv::RedisError::IoError(Box::new(e)))?;
         // Delete post details on Redis
-        Self::remove_from_index_multiple_json(&[&[author_id, post_id]]).await?;
+        self.drop_cached(POST_DETAILS_PREFIX, &[author_id, post_id])
+            .await?;
         // The replies are not indexed in the global feeds
         match parent_post_key_wrapper {
             None => {
-                PostStream::remove_from_timeline_sorted_set(author_id, post_id).await?;
-                PostStream::remove_from_per_user_sorted_set(author_id, post_id).await?;
+                self.remove_from_timeline(author_id, post_id).await?;
+                self.remove_from_author_posts(author_id, post_id).await?;
             }
             Some((parent_author_id, parent_post_id)) => {
-                PostStream::remove_from_post_reply_sorted_set(
+                self.remove_from_post_replies(
                     &[&parent_author_id, &parent_post_id],
                     author_id,
                     post_id,
@@ -246,10 +272,12 @@ impl PostDetails {
         }
         // Always: a reply to an external target has no parent key but is in its author's
         // replies, and so can be a root post whose PUT stopped half-way.
-        PostStream::remove_from_replies_per_user_sorted_set(author_id, post_id).await?;
+        self.remove_from_author_replies(author_id, post_id).await?;
         Ok(())
     }
+}
 
+impl PostDetails {
     /// True when the post's visible content (content or attachments) changed.
     /// Deliberately excludes `lock` so a lock toggle is not treated as a content edit.
     pub fn content_differs_from(&self, other: &PostDetails) -> bool {

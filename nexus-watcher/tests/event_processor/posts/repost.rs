@@ -6,10 +6,7 @@ use super::utils::{
 use crate::event_processor::users::utils::find_user_counts;
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
-use nexus_common::{
-    db::RedisOps,
-    models::post::{PostDetails, PostRelationships},
-};
+use nexus_common::models::post::{PostDetails, PostStore};
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{
     post_uri_builder, PubkyAppPost, PubkyAppPostEmbed, PubkyAppPostKind, PubkyAppUser,
@@ -98,9 +95,11 @@ async fn test_homeserver_post_repost() -> Result<()> {
     );
     assert_eq!(parent_total_engagement.unwrap(), 1);
 
+    let post_store = PostStore::process_wide()?;
     // ########### REPOST RELATED INDEXES ################
     //User:Details:user_id:post_id
-    let post_detail_cache: PostDetails = PostDetails::get_from_index(&user_id, &repost_id)
+    let post_detail_cache: PostDetails = post_store
+        .cached_details(&user_id, &repost_id)
         .await
         .unwrap()
         .expect("The new post detail was not served from Nexus cache");
@@ -111,7 +110,8 @@ async fn test_homeserver_post_repost() -> Result<()> {
     assert_eq!(repost_post_details.indexed_at, post_detail_cache.indexed_at);
 
     // Post:Relationships:user_id:post_id
-    let post_relationships = PostRelationships::try_from_index_json(&[&user_id, &repost_id], None)
+    let post_relationships = post_store
+        .cached_relationships(&user_id, &repost_id)
         .await
         .unwrap();
     assert!(
@@ -174,7 +174,7 @@ async fn test_homeserver_post_repost() -> Result<()> {
 
     // // TODO: Impl DEL post. Assert the repost does not exist in Nexus
     test.cleanup_post(&user_kp, &repost_path).await?;
-    // let result_post = PostView::get_by_id(&user_id, &post_id, None, None, None)
+    // let result_post = post_store.view(&user_id, &post_id, None, None, None)
     //     .await
     //     .unwrap();
 

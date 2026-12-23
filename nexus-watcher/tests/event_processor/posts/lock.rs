@@ -3,7 +3,7 @@ use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
 use nexus_common::models::notification::Notification;
-use nexus_common::models::post::PostDetails;
+use nexus_common::models::post::PostStore;
 use nexus_common::types::Pagination;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{
@@ -40,7 +40,9 @@ async fn test_homeserver_post_lock_roundtrip() -> Result<()> {
 
     let from_graph = find_post_details(&user_id, &locked_id).await.unwrap();
     assert_eq!(from_graph.lock.as_deref(), Some(lock_url.as_str()));
-    let from_cache = PostDetails::get_from_index(&user_id, &locked_id)
+    let posts = PostStore::process_wide()?;
+    let from_cache = posts
+        .cached_details(&user_id, &locked_id)
         .await
         .unwrap()
         .expect("locked post detail not served from cache");
@@ -59,7 +61,8 @@ async fn test_homeserver_post_lock_roundtrip() -> Result<()> {
 
     let unlocked_graph = find_post_details(&user_id, &unlocked_id).await.unwrap();
     assert_eq!(unlocked_graph.lock, None);
-    let unlocked_cache = PostDetails::get_from_index(&user_id, &unlocked_id)
+    let unlocked_cache = posts
+        .cached_details(&user_id, &unlocked_id)
         .await
         .unwrap()
         .expect("unlocked post detail not served from cache");

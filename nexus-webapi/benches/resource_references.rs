@@ -6,7 +6,7 @@
 use criterion::{BenchmarkId, Criterion};
 use nexus_common::db::OperationOutcome;
 use nexus_common::models::event::resource_changes::ResourceChangeKind;
-use nexus_common::models::post::{PostCounts, PostDetails, PostKind, PostRelationships};
+use nexus_common::models::post::{PostCounts, PostDetails, PostKind, PostRelationships, PostStore};
 use nexus_common::models::resource::references;
 use nexus_webapi::models::v1;
 use nexus_webapi::routes::v0::resource;
@@ -43,6 +43,7 @@ async fn seed(seed: &seeded::Seed) -> String {
     );
     let at = chrono::Utc::now().timestamp_millis();
     let mut resource = None;
+    let post_store = PostStore::process_wide().unwrap();
     for n in 0..2 * POSTS {
         let (author, id) = (&seed.users[n % AUTHORS], seed.post_id());
         let (kind, is_reply) = match n % 2 {
@@ -61,22 +62,25 @@ async fn seed(seed: &seeded::Seed) -> String {
             lock: None,
             deleted: false,
         };
-        let outcome = post.put_to_graph(None, None).await.unwrap();
+        let outcome = post_store.put_to_graph(&post, None, None).await.unwrap();
         assert!(matches!(outcome, OperationOutcome::CreatedOrDeleted));
-        PostCounts::default()
-            .put_to_index(author, &id, is_reply)
+        post_store
+            .index_counts(&PostCounts::default(), author, &id, is_reply)
             .await
             .unwrap();
-        PostRelationships::default()
-            .put_to_index(author, &id)
+        post_store
+            .cache_relationships(&PostRelationships::default(), author, &id)
             .await
             .unwrap();
-        post.put_to_index(author, None, false, None).await.unwrap();
+        post_store
+            .index_details(&post, author, None, false, None)
+            .await
+            .unwrap();
         let line = references::reference(author, &uri, &target, kind).unwrap();
         resource.get_or_insert_with(|| line.resource_id.clone());
         references::sync(&post, vec![line]).await.unwrap();
-        PostRelationships::reindex(author, &id).await.unwrap();
-        PostDetails::reindex(author, &id).await.unwrap();
+        post_store.reindex_relationships(author, &id).await.unwrap();
+        post_store.reindex_details(author, &id).await.unwrap();
     }
     resource.unwrap()
 }
@@ -90,7 +94,7 @@ fn data() -> &'static str {
 async fn read(id: &str, kind: ResourceChangeKind, skip: usize, limit: usize) -> Vec<v1::PostView> {
     assert!(references::exists(id).await.unwrap());
     let keys = references::posts(id, kind, skip, limit).await.unwrap();
-    resource::references::post_views(keys, None, None, None)
+    resource::references::post_views(&PostStore::process_wide().unwrap(), keys, None, None, None)
         .await
         .unwrap()
 }

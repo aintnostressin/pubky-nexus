@@ -15,7 +15,7 @@ pub(crate) use reconcile::{reconcile, AuthorPost};
 use redis::AsyncCommands;
 
 use crate::db::get_redis_conn;
-use crate::db::kv::{sorted_key, RedisResult, ScoreAction};
+use crate::db::kv::{sorted_key, Cache, RedisResult, ScoreAction};
 use scripts::{add_call, gate_call, INCR};
 
 /// A copy of the ranking the shared sets were last reconciled with. Absent
@@ -69,9 +69,13 @@ pub(crate) async fn is_ranking_applied() -> RedisResult<bool> {
 
 /// Adds `entries` (`(score, "author:post")`) to the shared sorted set at
 /// `key_parts`, leaving out those whose author the filter hides.
-pub(crate) async fn add(key_parts: &[&str], entries: &[(f64, &str)]) -> RedisResult<()> {
+pub(crate) async fn add(
+    cache: &dyn Cache,
+    key_parts: &[&str],
+    entries: &[(f64, &str)],
+) -> RedisResult<()> {
     let key = sorted_key(key_parts);
-    let mut conn = get_redis_conn().await?;
+    let mut conn = cache.connection().await?;
     for batch in entries.chunks(BATCH) {
         let call = add_call(&key, batch.iter().copied());
         let _: usize = call.invoke_async(&mut conn).await?;
@@ -83,6 +87,7 @@ pub(crate) async fn add(key_parts: &[&str], entries: &[(f64, &str)]) -> RedisRes
 /// `key_parts` by `action`. A member that isn't there yet is created only by
 /// an increment, and only when the filter lets its author in.
 pub(crate) async fn incr(
+    cache: &dyn Cache,
     key_parts: &[&str],
     member: &[&str],
     action: ScoreAction,
@@ -91,7 +96,7 @@ pub(crate) async fn incr(
         ScoreAction::Increment(value) => value,
         ScoreAction::Decrement(value) => -value,
     };
-    let mut conn = get_redis_conn().await?;
+    let mut conn = cache.connection().await?;
     let _: u8 = gate_call(&INCR, &sorted_key(key_parts))
         .arg(delta)
         .arg(member.join(":"))

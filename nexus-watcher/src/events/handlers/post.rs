@@ -9,8 +9,8 @@ use nexus_common::db::{
 use nexus_common::models::event::resource_changes::ResourceChange;
 use nexus_common::models::notification::{Notification, PostChangedSource, PostChangedType};
 use nexus_common::models::post::{
-    collection_item_keys, sync_collected_edges, PostCounts, PostDetails, PostParent, PostParents,
-    PostRelationships, PostStream,
+    collection_item_keys, PostCounts, PostDetails, PostParent, PostParents, PostRelationships,
+    PostStore,
 };
 use nexus_common::models::resource::references;
 use nexus_common::models::user::UserIngestor;
@@ -109,21 +109,29 @@ async fn sync_put_locked(
     )
     .await?;
     let touched = references::sync(&post_details, lines).await?;
+    let post_store = PostStore::process_wide()?;
     // What follows reads only facts a retry after a failure past this point finds the same.
-    let lists_disagree = PostStream::is_in_author_replies(&author_id, &post_id).await? != is_reply;
+    let lists_disagree = post_store
+        .is_in_author_replies(&author_id, &post_id)
+        .await?
+        != is_reply;
     // A post that became a root post is ranked again from its counts, before its lists are read
     // back: a failure in between leaves the disagreement for the retry to see.
     if lists_disagree && !is_reply {
-        if let Some((counts, false)) = PostCounts::get_from_graph(&author_id, &post_id).await? {
-            counts.put_to_index(&author_id, &post_id, false).await?;
+        if let Some((counts, false)) = post_store.stored_counts(&author_id, &post_id).await? {
+            post_store
+                .index_counts(&counts, &author_id, &post_id, false)
+                .await?;
         }
     }
     // The cached relationships and lists are read back from the graph when the post has or had
     // a Resource edge, when its lists disagree with what it is, or when its cached relationships
     // still name an external target (an edit that dropped the last one, retried).
     if touched || lists_disagree || cached_names_external(&author_id, &post_id).await? {
-        PostRelationships::reindex(&author_id, &post_id).await?;
-        PostDetails::reindex(&author_id, &post_id).await?;
+        post_store
+            .reindex_relationships(&author_id, &post_id)
+            .await?;
+        post_store.reindex_details(&author_id, &post_id).await?;
     }
     Ok(())
 }
@@ -133,7 +141,9 @@ async fn cached_names_external(
     author_id: &str,
     post_id: &str,
 ) -> Result<bool, EventProcessorError> {
-    Ok(PostRelationships::get_from_index(author_id, post_id)
+    let post_store = PostStore::process_wide()?;
+    Ok(post_store
+        .cached_relationships(author_id, post_id)
         .await?
         .is_some_and(|cached| cached.embedded.is_some() || cached.replied_external))
 }
@@ -258,14 +268,18 @@ async fn sync_put_details(
     // the author wrote them: only their keys reach the graph, and the addresses only the
     // missing-dependency diagnostics.
     let named = post.parents();
+    let post_store = PostStore::process_wide()?;
     // `None` for a new post. An existing one keeps the parents it was created with.
-    let stored = PostParents::get_from_graph(&author_id, &post_id).await?;
+    let stored = post_store.parents(&author_id, &post_id).await?;
     if let Some(stored) = &stored {
         reject_parent_change(&named, stored, post_details.deleted)?;
     }
 
     let (replied_key, reposted_key) = parent_keys(&named);
-    let existed = match post_details.put_to_graph(replied_key, reposted_key).await? {
+    let existed = match post_store
+        .put_to_graph(post_details, replied_key, reposted_key)
+        .await?
+    {
         OperationOutcome::CreatedOrDeleted => {
             *written = true;
             false
@@ -300,7 +314,7 @@ async fn sync_put_details(
 
     if existed {
         // If the post existed, let's confirm this is an edit. Is the content different?
-        match PostDetails::get_from_index(&author_id, &post_id).await? {
+        match post_store.cached_details(&author_id, &post_id).await? {
             Some(existing_details) => {
                 let change = put_change(&existing_details, post_details);
                 *written = change.is_some();
@@ -310,7 +324,9 @@ async fn sync_put_details(
                 // this, and leave the old edges in the graph for good.
                 if was_collection || is_collection {
                     let items = post.collected_posts();
-                    sync_collected_edges(&author_id, &post_id, &items, Some(post_details)).await?;
+                    post_store
+                        .sync_collected_edges(&author_id, &post_id, &items, Some(post_details))
+                        .await?;
                 }
                 if let Some(notify) = change {
                     sync_edit(
@@ -350,7 +366,8 @@ async fn sync_put_details(
     // repost notifications carry each parent's stored address, the one a graph rebuild returns.
     let PostParents {
         replied, reposted, ..
-    } = PostParents::get_from_graph(&author_id, &post_id)
+    } = post_store
+        .parents(&author_id, &post_id)
         .await?
         .unwrap_or_default();
     let mut post_relationships = PostRelationships {
@@ -385,18 +402,21 @@ async fn sync_put_details(
 
     if is_collection {
         let items = post.collected_posts();
-        sync_collected_edges(&author_id, &post_id, &items, Some(post_details)).await?;
+        post_store
+            .sync_collected_edges(&author_id, &post_id, &items, Some(post_details))
+            .await?;
     }
 
     // SAVE TO INDEX - PHASE 1, create the post counts
     // TODO: Use SCARD on a set for unique tag count to avoid race conditions in parallel processing
     async {
-        if PostCounts::get_from_index(&author_id, &post_id)
+        if post_store
+            .cached_counts(&author_id, &post_id)
             .await?
             .is_none()
         {
-            PostCounts::default()
-                .put_to_index(&author_id, &post_id, is_reply)
+            post_store
+                .index_counts(&PostCounts::default(), &author_id, &post_id, is_reply)
                 .await?
         }
         Ok::<(), EventProcessorError>(())
@@ -425,12 +445,12 @@ async fn sync_put_details(
 
         let indexing_results = nexus_common::traced_join!(
             tracing::info_span!("index.write", phase = "reply_parent");
-            PostCounts::invalidate(parent_post_key_parts),
+            post_store.invalidate_counts(parent_post_key_parts),
             async {
                 // Replies must not enter POST_TOTAL_ENGAGEMENT — ZINCRBY
                 // would create the member if absent.
                 if !post_relationships_is_reply(&parent_author_id, &parent_post_id).await? {
-                    PostStream::update_index_score(
+                    post_store.update_engagement_score(
                         &parent_author_id,
                         &parent_post_id,
                         ScoreAction::Increment(1.0),
@@ -439,7 +459,7 @@ async fn sync_put_details(
                 }
                 Ok::<(), EventProcessorError>(())
             },
-            PostStream::add_to_post_reply_sorted_set(
+            post_store.add_to_post_replies(
                 parent_post_key_parts,
                 &author_id,
                 &post_id,
@@ -479,12 +499,12 @@ async fn sync_put_details(
 
         let indexing_results = nexus_common::traced_join!(
             tracing::info_span!("index.write", phase = "repost_parent");
-            PostCounts::invalidate(parent_post_key_parts),
+            post_store.invalidate_counts(parent_post_key_parts),
             async {
                 // Replies must not enter POST_TOTAL_ENGAGEMENT — ZINCRBY
                 // would create the member if absent.
                 if !post_relationships_is_reply(&parent_author_id, &parent_post_id).await? {
-                    PostStream::update_index_score(
+                    post_store.update_engagement_score(
                         &parent_author_id,
                         &parent_post_id,
                         ScoreAction::Increment(1.0),
@@ -515,10 +535,10 @@ async fn sync_put_details(
     // PHASE 4: Add post related content
     let indexing_results = nexus_common::traced_join!(
         tracing::info_span!("index.write", phase = "post_details");
-        post_relationships.put_to_index(&author_id, &post_id),
+        post_store.cache_relationships(&post_relationships, &author_id, &post_id),
         // The handler knows whether the post replies to an external target before its
         // Resource reply edge is written: such a reply never enters the root timelines.
-        post_details.put_to_index(
+        post_store.index_details(post_details,
             &author_id,
             reply_parent_post_key_wrapper,
             false,
@@ -557,10 +577,12 @@ async fn recover_post_index_state(
 ) -> Result<(), EventProcessorError> {
     debug!("Recovering post index state from graph");
 
+    let post_store = PostStore::process_wide()?;
     // Fetch post details from the graph once — used both to drive mention
     // edge recovery (needs the content) and to re-populate the PostDetails
     // index below (avoids a second round-trip through `PostDetails::reindex`).
-    let (post_details, reply) = PostDetails::get_from_graph(author_id, post_id)
+    let (post_details, reply) = post_store
+        .stored_details(author_id, post_id)
         .await?
         .ok_or_else(|| {
             EventProcessorError::generic(
@@ -575,7 +597,7 @@ async fn recover_post_index_state(
     // Then re-send the parent author's reply or repost notification, unless deleted.
     if let Some(PostParents {
         replied, reposted, ..
-    }) = PostParents::get_from_graph(author_id, post_id).await?
+    }) = post_store.parents(author_id, post_id).await?
     {
         for (parent, is_reply) in [(replied, true), (reposted, false)] {
             let Some(PostParent {
@@ -585,7 +607,9 @@ async fn recover_post_index_state(
             else {
                 continue;
             };
-            PostCounts::invalidate(&[&key.owner_id, &key.resource_id]).await?;
+            post_store
+                .invalidate_counts(&[&key.owner_id, &key.resource_id])
+                .await?;
             if post_details.deleted {
                 continue; // a tombstone keeps its parent edge but notifies nobody
             }
@@ -627,14 +651,16 @@ async fn recover_post_index_state(
 
     // Same for COLLECTED edges; a non-collection also clears edges left by a kind flip.
     let items = stored_curated_items(author_id, post_id, &post_details);
-    sync_collected_edges(author_id, post_id, &items, Some(&post_details)).await?;
+    post_store
+        .sync_collected_edges(author_id, post_id, &items, Some(&post_details))
+        .await?;
 
     // Reindex all Redis state from graph truth.
     let (details_result, relationships_result, counts_result) = nexus_common::traced_join!(
         tracing::info_span!("index.write", phase = "post_recovery");
-        post_details.put_to_index(author_id, reply, false, is_reply),
-        PostRelationships::reindex(author_id, post_id),
-        PostCounts::reindex(author_id, post_id)
+        post_store.index_details(&post_details, author_id, reply, false, is_reply),
+        post_store.reindex_relationships(author_id, post_id),
+        post_store.reindex_counts(author_id, post_id)
     );
 
     details_result?;
@@ -653,9 +679,10 @@ async fn sync_edit(
     notify: bool,
     was_kind: PostKind,
 ) -> Result<(), EventProcessorError> {
+    let post_store = PostStore::process_wide()?;
     // Refresh the cached details (always, even for a lock-only toggle).
-    post_details
-        .put_to_index(&author_id, None, true, None)
+    post_store
+        .index_details(post_details, &author_id, None, true, None)
         .await?;
 
     // A lock-only toggle refreshes the cache, but is not a content edit, so it must not
@@ -825,10 +852,12 @@ pub async fn del(key: ResourceKey, ingestor: &UserIngestor) -> Result<(), EventP
     references::retract(&key.owner_id, &key.resource_id).await?;
     debug!("Deleting post");
 
+    let post_store = PostStore::process_wide()?;
     // The post's stored address: a tombstone keeps it, and a hard delete reports it.
     // A post missing from the graph has nothing to delete.
-    let Some((PostDetails { uri, .. }, _)) =
-        PostDetails::get_from_graph(&key.owner_id, &key.resource_id).await?
+    let Some((PostDetails { uri, .. }, _)) = post_store
+        .stored_details(&key.owner_id, &key.resource_id)
+        .await?
     else {
         return Err(EventProcessorError::SkipIndexing);
     };
@@ -844,7 +873,8 @@ pub async fn del(key: ResourceKey, ingestor: &UserIngestor) -> Result<(), EventP
         OperationOutcome::Updated => {
             let PostParents {
                 replied, reposted, ..
-            } = PostParents::get_from_graph(&key.owner_id, &key.resource_id)
+            } = post_store
+                .parents(&key.owner_id, &key.resource_id)
                 .await?
                 .unwrap_or_default();
             let reference = |PostParent { uri, key }| Reference {
@@ -896,11 +926,13 @@ pub async fn sync_del(
     post_id: String,
     deleted_uri: String,
 ) -> Result<(), EventProcessorError> {
+    let post_store = PostStore::process_wide()?;
     // 1. The steps that run once (scores, notifications) run only for a post its PUT finished
     //    indexing: its cached relationships, written last, are there.
     //    NOTE: deliberately NOT using `get_by_id`, which reads the graph on a miss and would
     //    take a post its PUT never finished for an indexed one.
-    let post_in_index = PostRelationships::get_from_index(&author_id, &post_id)
+    let post_in_index = post_store
+        .cached_relationships(&author_id, &post_id)
         .await?
         .is_some();
 
@@ -918,7 +950,8 @@ pub async fn sync_del(
     // reason as the kind above.
     let PostParents {
         replied, reposted, ..
-    } = PostParents::get_from_graph(&author_id, &post_id)
+    } = post_store
+        .parents(&author_id, &post_id)
         .await?
         .unwrap_or_default();
 
@@ -933,14 +966,17 @@ pub async fn sync_del(
         .await?
         .unwrap_or(false);
     if post_in_index {
-        PostRelationships::delete(&author_id, &post_id).await?;
+        post_store
+            .del_cached_relationships(&author_id, &post_id)
+            .await?;
     }
 
     // DELETE TO INDEX - PHASE 1, remove the post counts
     // Idempotent: JSON DEL + ZREM from engagement sorted set. Always, whatever the graph says
     // the post is: a PUT that stopped after its reference write can leave a post the graph calls
     // a reply still ranked, or a root post still in its author's replies.
-    PostCounts::delete(&author_id, &post_id, true)
+    post_store
+        .del_counts_from_index(&author_id, &post_id, true)
         .instrument(tracing::info_span!("index.delete", phase = "post_counts"))
         .await?;
 
@@ -971,7 +1007,7 @@ pub async fn sync_del(
                 // A decrement never creates a member, so a reply parent,
                 // which has none in POST_TOTAL_ENGAGEMENT, is left alone.
                 if run_once {
-                    PostStream::update_index_score(
+                    post_store.update_engagement_score(
                         &parent_user_id,
                         &parent_post_id,
                         ScoreAction::Decrement(1.0),
@@ -1022,7 +1058,7 @@ pub async fn sync_del(
                 // A decrement never creates a member, so a reply parent,
                 // which has none in POST_TOTAL_ENGAGEMENT, is left alone.
                 if run_once {
-                    PostStream::update_index_score(
+                    post_store.update_engagement_score(
                         &parent_user_id,
                         &parent_post_id,
                         ScoreAction::Decrement(1.0),
@@ -1055,7 +1091,8 @@ pub async fn sync_del(
 
     // PHASE 4: Final Redis cleanup of PostDetails and its lists, the author's replies included
     // (idempotent JSON DEL + ZREM).
-    PostDetails::delete_from_index(&author_id, &post_id, reply_parent_post_key_wrapper)
+    post_store
+        .del_details_from_index(&author_id, &post_id, reply_parent_post_key_wrapper)
         .instrument(tracing::info_span!("index.delete", phase = "post_details"))
         .await?;
 
@@ -1065,7 +1102,9 @@ pub async fn sync_del(
     // The COLLECTED edges go first, unconditionally: DETACH DELETE would drop
     // them silently and the items' cached counts would keep this post, and on a
     // retry the kind is no longer recoverable from the index.
-    sync_collected_edges(&author_id, &post_id, &[], None).await?;
+    post_store
+        .sync_collected_edges(&author_id, &post_id, &[], None)
+        .await?;
     exec_single_row(queries::del::delete_post(&author_id, &post_id))
         .instrument(tracing::info_span!("graph.delete", phase = "post_graph"))
         .await?;
@@ -1073,7 +1112,9 @@ pub async fn sync_del(
     // Now that the graph reflects the deletion, invalidate the parent post-count
     // caches so the next read recomputes the new count instead of the old one.
     for parent in &parents_to_invalidate {
-        PostCounts::invalidate(&[&parent[0], &parent[1]]).await?;
+        post_store
+            .invalidate_counts(&[&parent[0], &parent[1]])
+            .await?;
     }
 
     Ok(())

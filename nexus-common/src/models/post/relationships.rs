@@ -1,10 +1,12 @@
-use crate::db::kv::RedisResult;
-use crate::db::{fetch_row_from_graph, queries, GraphResult, RedisOps};
+use super::PostStore;
+use crate::db::{queries, GraphResult};
 use crate::models::error::ModelResult;
 use crate::models::ResourceKey;
 use pubky_social_specs::PubkyId;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+
+const POST_RELATIONSHIPS_PREFIX: &str = "Post:Relationships";
 
 #[derive(Serialize, Deserialize, ToSchema, Default, Debug)]
 pub struct PostRelationships {
@@ -30,35 +32,37 @@ pub struct PostRelationships {
     pub mentioned: Vec<PubkyId>,
 }
 
-impl RedisOps for PostRelationships {}
-
-impl PostRelationships {
+impl PostStore {
     /// Retrieves post relationships from Redis, or from the graph on a miss.
-    /// A miss is not written back, as in [`super::PostDetails::get_by_id`].
-    pub async fn get_by_id(
+    /// A miss is not written back, as in [`Self::details`].
+    pub async fn relationships(
+        &self,
         author_id: &str,
         post_id: &str,
     ) -> ModelResult<Option<PostRelationships>> {
-        match Self::get_from_index(author_id, post_id).await? {
+        match self.cached_relationships(author_id, post_id).await? {
             Some(relationships) => Ok(Some(relationships)),
-            None => Ok(Self::get_from_graph(author_id, post_id).await?),
+            None => self.stored_relationships(author_id, post_id).await,
         }
     }
 
-    pub async fn get_from_index(
+    pub async fn cached_relationships(
+        &self,
         author_id: &str,
         post_id: &str,
-    ) -> RedisResult<Option<PostRelationships>> {
-        Self::try_from_index_json(&[author_id, post_id], None).await
+    ) -> ModelResult<Option<PostRelationships>> {
+        self.cached(POST_RELATIONSHIPS_PREFIX, &[author_id, post_id])
+            .await
     }
 
     /// Retrieves the counts from Neo4j.
-    pub async fn get_from_graph(
+    pub async fn stored_relationships(
+        &self,
         author_id: &str,
         post_id: &str,
-    ) -> GraphResult<Option<PostRelationships>> {
+    ) -> ModelResult<Option<PostRelationships>> {
         let query = queries::get::post_relationships(author_id, post_id);
-        let maybe_row = fetch_row_from_graph(query).await?;
+        let maybe_row = self.graph.fetch_row(query).await?;
 
         let Some(row) = maybe_row else {
             return Ok(None);
@@ -69,7 +73,7 @@ impl PostRelationships {
         let reposted = row.get::<Option<String>>("reposted_uri").unwrap_or(None);
         let mentioned: Vec<PubkyId> = row.get("mentioned_user_ids").unwrap_or(Vec::new());
 
-        Ok(Some(Self {
+        Ok(Some(PostRelationships {
             replied,
             replied_external,
             reposted,
@@ -78,17 +82,36 @@ impl PostRelationships {
         }))
     }
 
-    pub async fn put_to_index(&self, author_id: &str, post_id: &str) -> RedisResult<()> {
-        self.put_index_json(&[author_id, post_id], None, None).await
+    pub async fn cache_relationships(
+        &self,
+        relationships: &PostRelationships,
+        author_id: &str,
+        post_id: &str,
+    ) -> ModelResult<()> {
+        self.cache_json(
+            POST_RELATIONSHIPS_PREFIX,
+            &[author_id, post_id],
+            relationships,
+            None,
+        )
+        .await
     }
 
-    pub async fn delete(author_id: &str, post_id: &str) -> RedisResult<()> {
-        Self::remove_from_index_multiple_json(&[&[author_id, post_id]]).await
+    pub async fn del_cached_relationships(
+        &self,
+        author_id: &str,
+        post_id: &str,
+    ) -> ModelResult<()> {
+        self.drop_cached(POST_RELATIONSHIPS_PREFIX, &[author_id, post_id])
+            .await
     }
 
-    pub async fn reindex(author_id: &str, post_id: &str) -> ModelResult<()> {
-        match Self::get_from_graph(author_id, post_id).await? {
-            Some(relationships) => relationships.put_to_index(author_id, post_id).await?,
+    pub async fn reindex_relationships(&self, author_id: &str, post_id: &str) -> ModelResult<()> {
+        match self.stored_relationships(author_id, post_id).await? {
+            Some(relationships) => {
+                self.cache_relationships(&relationships, author_id, post_id)
+                    .await?
+            }
             None => tracing::error!(
                 "{}:{} Could not found post relationships in the graph",
                 author_id,
@@ -128,11 +151,15 @@ pub struct PostParents {
     pub references_reconciled: bool,
 }
 
-impl PostParents {
-    /// `None` when the graph has no such post.
-    pub async fn get_from_graph(author_id: &str, post_id: &str) -> GraphResult<Option<Self>> {
+impl PostStore {
+    /// The posts the post replies to and reposts. `None` when the graph has no such post.
+    pub async fn parents(
+        &self,
+        author_id: &str,
+        post_id: &str,
+    ) -> ModelResult<Option<PostParents>> {
         let query = queries::get::post_parents(author_id, post_id);
-        let Some(row) = fetch_row_from_graph(query).await? else {
+        let Some(row) = self.graph.fetch_row(query).await? else {
             return Ok(None);
         };
 
@@ -152,7 +179,7 @@ impl PostParents {
             })
         };
 
-        Ok(Some(Self {
+        Ok(Some(PostParents {
             replied: parent("replied")?,
             reposted: parent("reposted")?,
             replied_resource: row.get("replied_resource_id")?,

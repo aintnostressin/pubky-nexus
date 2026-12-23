@@ -13,7 +13,7 @@ use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
 use nexus_common::models::notification::Notification;
-use nexus_common::models::post::PostDetails;
+use nexus_common::models::post::PostStore;
 use nexus_common::types::Pagination;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{
@@ -134,7 +134,8 @@ async fn test_a_post_del_read_once_the_post_is_back_tells_its_replier_nothing() 
     let (_, reply_path) = test
         .create_post(&replier_kp, &post("reply", Some(parent_uri)))
         .await?;
-    let details_before = PostDetails::get_by_id(&author_id, &post_id).await?;
+    let posts = PostStore::process_wide()?;
+    let details_before = posts.details(&author_id, &post_id).await?;
     let told_before = told(&replier_id).await?;
 
     test.ensure_event_processing = false;
@@ -143,7 +144,7 @@ async fn test_a_post_del_read_once_the_post_is_back_tells_its_replier_nothing() 
     test.ensure_event_processing = true;
     test.ensure_event_processing_complete().await?;
 
-    let details = PostDetails::get_by_id(&author_id, &post_id).await?;
+    let details = posts.details(&author_id, &post_id).await?;
     assert_eq!(json!(details), json!(details_before));
     assert_eq!(told(&replier_id).await?, told_before);
 
@@ -168,7 +169,8 @@ async fn test_a_post_del_read_once_another_post_is_at_its_id_is_applied() -> Res
         .await?;
     let (parent_id, parent_path) = test.create_post(&parent_kp, &post("parent", None)).await?;
     let (post_id, post_path) = test.create_post(&author_kp, &post("a root", None)).await?;
-    assert!(!PostDetails::is_reply_in_graph(&author_id, &post_id).await?);
+    let posts = PostStore::process_wide()?;
+    assert!(!posts.is_reply(&author_id, &post_id).await?);
 
     let parent_uri = post_uri_builder(parent_author_id, parent_id);
     test.ensure_event_processing = false;
@@ -178,11 +180,12 @@ async fn test_a_post_del_read_once_another_post_is_at_its_id_is_applied() -> Res
     test.ensure_event_processing = true;
     test.ensure_event_processing_complete().await?;
 
-    let content = PostDetails::get_by_id(&author_id, &post_id)
+    let content = posts
+        .details(&author_id, &post_id)
         .await?
         .map(|details| details.content);
     assert_eq!(content.as_deref(), Some("a reply"));
-    assert!(PostDetails::is_reply_in_graph(&author_id, &post_id).await?);
+    assert!(posts.is_reply(&author_id, &post_id).await?);
 
     test.cleanup_post(&author_kp, &post_path).await?;
     test.cleanup_post(&parent_kp, &parent_path).await?;

@@ -6,9 +6,8 @@ use crate::event_processor::posts::utils::{
 use crate::event_processor::users::utils::find_user_counts;
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
-use nexus_common::db::RedisOps;
 use nexus_common::models::notification::Notification;
-use nexus_common::models::post::{PostCounts, PostDetails, PostRelationships};
+use nexus_common::models::post::PostStore;
 use nexus_common::types::Pagination;
 use nexus_common::utils::test_utils::default_ingestor_tests;
 use nexus_watcher::events::handlers;
@@ -67,7 +66,9 @@ async fn test_post_put_recovers_after_partial_redis_write() -> Result<()> {
     // sorted-set memberships must all be back.
     assert_root_post_fully_indexed(&user_id, &post_id).await?;
 
-    let recovered_details = PostDetails::get_from_index(&user_id, &post_id)
+    let post_store = PostStore::process_wide()?;
+    let recovered_details = post_store
+        .cached_details(&user_id, &post_id)
         .await?
         .expect("PostDetails should be re-indexed during recovery");
     assert_eq!(recovered_details.content, post.content);
@@ -101,11 +102,14 @@ async fn test_post_put_replay_after_full_success_is_noop() -> Result<()> {
     let post = short_post("Watcher:Post:PutReplay:Post");
     let (post_id, _post_path) = test.create_post(&user_kp, &post).await?;
 
+    let post_store = PostStore::process_wide()?;
     // Snapshot the state after the first (full-success) sync_put.
-    let details_before = PostDetails::get_from_index(&user_id, &post_id)
+    let details_before = post_store
+        .cached_details(&user_id, &post_id)
         .await?
         .expect("details after first put");
-    let counts_before = PostCounts::get_from_index(&user_id, &post_id)
+    let counts_before = post_store
+        .cached_counts(&user_id, &post_id)
         .await?
         .expect("counts after first put");
     assert_eq!(find_user_counts(&user_id).await.posts, 1);
@@ -131,7 +135,8 @@ async fn test_post_put_replay_after_full_success_is_noop() -> Result<()> {
 
     // PostDetails must be unchanged (same indexed_at in particular — no
     // re-stamp that would drift sorted-set scores).
-    let details_after = PostDetails::get_from_index(&user_id, &post_id)
+    let details_after = post_store
+        .cached_details(&user_id, &post_id)
         .await?
         .expect("details after replay");
     assert_eq!(details_before.content, details_after.content);
@@ -141,7 +146,8 @@ async fn test_post_put_replay_after_full_success_is_noop() -> Result<()> {
     );
 
     // PostCounts must be unchanged.
-    let counts_after = PostCounts::get_from_index(&user_id, &post_id)
+    let counts_after = post_store
+        .cached_counts(&user_id, &post_id)
         .await?
         .expect("counts after replay");
     assert_eq!(counts_before.replies, counts_after.replies);
@@ -202,7 +208,8 @@ async fn test_post_put_recovers_mention_edge() -> Result<()> {
     //   - Wipe PostDetails from Redis (forces recovery branch on retry).
     delete_mention_edge(&alice_id, &post_id, &bob_id).await?;
     let post_key: &[&str] = &[alice_id.as_str(), post_id.as_str()];
-    PostDetails::remove_from_index_multiple_json(&[post_key]).await?;
+    let post_store = PostStore::process_wide()?;
+    post_store.drop_cached_details_of_many(&[post_key]).await?;
 
     // Retry: graph reports Updated, handler enters recovery path, which
     // calls put_mentioned_relationships and then reindexes Redis state.
@@ -224,7 +231,8 @@ async fn test_post_put_recovers_mention_edge() -> Result<()> {
     );
 
     // PostDetails must be re-indexed.
-    assert!(PostDetails::get_from_index(&alice_id, &post_id)
+    assert!(post_store
+        .cached_details(&alice_id, &post_id)
         .await?
         .is_some());
 
@@ -292,7 +300,9 @@ async fn test_post_put_recovers_reply_preserves_parent_sorted_sets() -> Result<(
             .is_some(),
         "reply in parent's post-reply sorted set after creation"
     );
-    assert!(PostDetails::get_from_index(&bob_id, &reply_id)
+    let post_store = PostStore::process_wide()?;
+    assert!(post_store
+        .cached_details(&bob_id, &reply_id)
         .await?
         .is_some());
     assert_notification_count(&alice_id, 1, "1 notif after reply creation").await;
@@ -320,13 +330,16 @@ async fn test_post_put_recovers_reply_preserves_parent_sorted_sets() -> Result<(
     .await?;
 
     // Reply's Redis state must be rebuilt.
-    assert!(PostDetails::get_from_index(&bob_id, &reply_id)
+    assert!(post_store
+        .cached_details(&bob_id, &reply_id)
         .await?
         .is_some());
-    assert!(PostRelationships::get_from_index(&bob_id, &reply_id)
+    assert!(post_store
+        .cached_relationships(&bob_id, &reply_id)
         .await?
         .is_some());
-    assert!(PostCounts::get_from_index(&bob_id, &reply_id)
+    assert!(post_store
+        .cached_counts(&bob_id, &reply_id)
         .await?
         .is_some());
 
@@ -452,8 +465,10 @@ async fn test_post_put_recovers_repost_preserves_parent_state() -> Result<()> {
     // Bob's repost must be fully indexed again as a root post.
     assert_root_post_fully_indexed(&bob_id, &repost_id).await?;
 
+    let post_store = PostStore::process_wide()?;
     // PostRelationships.reposted must be recovered from graph.
-    let recovered_rel = PostRelationships::get_from_index(&bob_id, &repost_id)
+    let recovered_rel = post_store
+        .cached_relationships(&bob_id, &repost_id)
         .await?
         .expect("PostRelationships must be re-indexed during recovery");
     assert!(
@@ -852,7 +867,9 @@ async fn test_post_del_recovery_of_a_reply_sends_no_reply_notification() -> Resu
     // The delete writes the tombstone, finds no PostDetails in Redis and recovers.
     handlers::post::del(resource_key(&bob_id, &reply_id)?, &default_ingestor_tests()).await?;
 
-    let details = PostDetails::get_from_index(&bob_id, &reply_id)
+    let post_store = PostStore::process_wide()?;
+    let details = post_store
+        .cached_details(&bob_id, &reply_id)
         .await?
         .expect("recovery indexes the tombstone");
     assert!(details.deleted, "the reply is a tombstone");

@@ -2,10 +2,7 @@ use super::utils::check_member_post_replies;
 use crate::event_processor::users::utils::find_user_counts;
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
-use nexus_common::{
-    db::RedisOps,
-    models::post::{PostCounts, PostDetails, PostRelationships, PostView},
-};
+use nexus_common::models::post::PostStore;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{
     post_uri_builder, PubkyAppPost, PubkyAppPostEmbed, PubkyAppPostKind, PubkyAppUser,
@@ -45,23 +42,25 @@ async fn test_delete_post_without_relationships() -> Result<()> {
     // Delete the post using the event handler
     test.cleanup_post(&user_kp, &post_path).await?;
 
+    let post_store = PostStore::process_wide()?;
     // Attempt to find post details; should not exist in INDEX + GRAPH
     // Post:Details:user_id:post_id
-    let post_details_result = PostDetails::get_by_id(&user_id, &post_id).await.unwrap();
+    let post_details_result = post_store.details(&user_id, &post_id).await.unwrap();
     assert!(
         post_details_result.is_none(),
         "Post details should not be found after deletion"
     );
 
     // Attempt to find post counts; should not exist in INDEX + GRAPH
-    let post_counts_result = PostCounts::get_by_id(&user_id, &post_id).await.unwrap();
+    let post_counts_result = post_store.counts(&user_id, &post_id).await.unwrap();
     assert!(
         post_counts_result.is_none(),
         "Post counts should not be found after deletion"
     );
 
     // Attempt to get post view; should not exist
-    let post_view = PostView::get_by_id(&user_id, &post_id, None, None, None)
+    let post_view = post_store
+        .view(&user_id, &post_id, None, None, None)
         .await
         .unwrap();
     assert!(
@@ -78,7 +77,8 @@ async fn test_delete_post_without_relationships() -> Result<()> {
     let post_key = [user_id.as_str(), post_id.as_str()];
 
     // Post:Relationships:user_id:post_id
-    let post_relationships = PostRelationships::try_from_index_json(&post_key, None)
+    let post_relationships = post_store
+        .cached_relationships(post_key[0], post_key[1])
         .await
         .unwrap();
     assert!(
@@ -164,8 +164,10 @@ async fn test_delete_post_that_reposted() -> Result<()> {
 
     // GRAPH_OP + CACHE_OP: Assert relationship does not exist in the data layer
 
+    let post_store = PostStore::process_wide()?;
     // PARENT post counts should have reposts counts 0 once again
-    let post_counts_result = PostCounts::get_by_id(&user_id, &post_id)
+    let post_counts_result = post_store
+        .counts(&user_id, &post_id)
         .await
         .unwrap()
         .unwrap();
@@ -175,21 +177,22 @@ async fn test_delete_post_that_reposted() -> Result<()> {
     );
 
     // Attempt to find REPOST details; should not exist
-    let post_details_result = PostDetails::get_by_id(&user_id, &repost_id).await.unwrap();
+    let post_details_result = post_store.details(&user_id, &repost_id).await.unwrap();
     assert!(
         post_details_result.is_none(),
         "Repost details should not be found after deletion"
     );
 
     // Attempt to find REPOST counts; should not exist
-    let post_counts_result = PostCounts::get_by_id(&user_id, &repost_id).await.unwrap();
+    let post_counts_result = post_store.counts(&user_id, &repost_id).await.unwrap();
     assert!(
         post_counts_result.is_none(),
         "Repost counts should not be found after deletion"
     );
 
     // Attempt to get REPOST view; should not exist
-    let post_view = PostView::get_by_id(&user_id, &repost_id, None, None, None)
+    let post_view = post_store
+        .view(&user_id, &repost_id, None, None, None)
         .await
         .unwrap();
     assert!(
@@ -221,7 +224,8 @@ async fn test_delete_post_that_reposted() -> Result<()> {
 
     // ########### REPLY RELATED INDEXES ################
     // Post:Relationships:user_id:post_id
-    let post_relationships = PostRelationships::try_from_index_json(&[&user_id, &repost_id], None)
+    let post_relationships = post_store
+        .cached_relationships(&user_id, &repost_id)
         .await
         .unwrap();
     assert!(
@@ -291,9 +295,11 @@ async fn test_delete_post_that_replied() -> Result<()> {
     // Delete the post using the event handler
     test.cleanup_post(&user_kp, &reply_path).await?;
 
+    let post_store = PostStore::process_wide()?;
     // GRAPH_OP + CACHE_OP: Assert relationship does not exist in the data layer
     // PARENT post counts should have reposts counts 0 once again
-    let post_counts_result = PostCounts::get_by_id(&user_id, &post_id)
+    let post_counts_result = post_store
+        .counts(&user_id, &post_id)
         .await
         .unwrap()
         .unwrap();
@@ -303,21 +309,22 @@ async fn test_delete_post_that_replied() -> Result<()> {
     );
 
     // Attempt to find post REPLY details; should not exist
-    let post_details_result = PostDetails::get_by_id(&user_id, &reply_id).await.unwrap();
+    let post_details_result = post_store.details(&user_id, &reply_id).await.unwrap();
     assert!(
         post_details_result.is_none(),
         "Repost details should not be found after deletion"
     );
 
     // Attempt to find post REPLY counts; should not exist
-    let post_counts_result = PostCounts::get_by_id(&user_id, &reply_id).await.unwrap();
+    let post_counts_result = post_store.counts(&user_id, &reply_id).await.unwrap();
     assert!(
         post_counts_result.is_none(),
         "Repost counts should not be found after deletion"
     );
 
     // Attempt to get post REPLY view; should not exist
-    let post_view = PostView::get_by_id(&user_id, &reply_id, None, None, None)
+    let post_view = post_store
+        .view(&user_id, &reply_id, None, None, None)
         .await
         .unwrap();
     assert!(
@@ -355,7 +362,8 @@ async fn test_delete_post_that_replied() -> Result<()> {
 
     // ########### REPLY RELATED INDEXES ################
     // Post:Relationships:user_id:post_id
-    let post_relationships = PostRelationships::try_from_index_json(&[&user_id, &reply_id], None)
+    let post_relationships = post_store
+        .cached_relationships(&user_id, &reply_id)
         .await
         .unwrap();
     assert!(

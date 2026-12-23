@@ -1,11 +1,11 @@
 use crate::db::graph::Query;
 use crate::db::kv::{search, AuthorFilter, RedisResult, ScoreAction, SortOrder};
 use crate::db::queries::get::{global_tags_by_post, global_tags_by_post_engagement};
-use crate::db::{fetch_all_rows_from_graph, get_redis_cache, RedisOps};
+use crate::db::{get_redis_cache, RedisOps};
 use crate::models::error::ModelResult;
 use crate::models::post::trust_filter::{self, AuthorPost};
-use crate::models::post::{PostDetails, PostStream, StreamSource};
-use crate::models::tag::{TagStore, Tagged};
+use crate::models::post::{PostStore, PostStream, StreamSource, POST_DETAILS_PREFIX};
+use crate::models::tag::Tagged;
 use crate::types::{Pagination, StreamReach, StreamSorting};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -43,29 +43,6 @@ impl From<(String, f64)> for PostsByTagSearch {
 impl RedisOps for PostsByTagSearch {}
 
 impl PostsByTagSearch {
-    /// Indexes post tags into global sorted sets for timeline and engagement metrics.
-    pub async fn reindex() -> ModelResult<()> {
-        Self::add_to_global_sorted_set(global_tags_by_post(), TAG_GLOBAL_POST_TIMELINE).await?;
-        Self::add_to_global_sorted_set(global_tags_by_post_engagement(), TAG_GLOBAL_POST_ENGAGEMENT)
-            .await
-    }
-
-    /// Retrieves post tags from a Neo4j graph and updates global sorted sets
-    /// for both timeline and engagement-based metrics.
-    async fn add_to_global_sorted_set(query: Query, index_key: [&str; 4]) -> ModelResult<()> {
-        let rows = fetch_all_rows_from_graph(query).await?;
-
-        for row in rows {
-            let label: &str = row.get("label").unwrap_or("");
-            let sorted_set: Vec<(f64, &str)> = row.get("sorted_set").unwrap_or(Vec::new());
-            if !label.is_empty() && !sorted_set.is_empty() {
-                let key_parts = [&index_key[..], &[label]].concat();
-                trust_filter::add(&key_parts, &sorted_set).await?;
-            }
-        }
-        Ok(())
-    }
-
     pub async fn get_by_label(
         label: &str,
         sort_by: Option<StreamSorting>,
@@ -141,24 +118,8 @@ impl PostsByTagSearch {
         Ok(entries.into_iter().map(Into::into).collect())
     }
 
-    pub async fn update_index_score(
-        author_id: &str,
-        post_id: &str,
-        label: &str,
-        score_action: ScoreAction,
-    ) -> RedisResult<()> {
-        let tag_global_engagement_key_parts = [&TAG_GLOBAL_POST_ENGAGEMENT[..], &[label]].concat();
-        let post_key_slice: &[&str] = &[author_id, post_id];
-        trust_filter::incr(
-            &tag_global_engagement_key_parts,
-            post_key_slice,
-            score_action,
-        )
-        .await
-    }
-
     /// The label sets `post` belongs in, as joined key parts and score, as
-    /// [`Self::reindex`] places it.
+    /// [`PostStore::reindex_posts_by_label`] places it.
     pub(crate) fn shared_set_entries(post: &AuthorPost) -> Vec<(String, f64)> {
         let engagement = (post.engagement + post.mentions) as f64;
         let key = |family: [&str; 4], label: &str| format!("{}:{label}", family.join(":"));
@@ -172,36 +133,90 @@ impl PostsByTagSearch {
             })
             .collect()
     }
+}
 
-    pub async fn put_to_index(author_id: &str, post_id: &str, tag_label: &str) -> RedisResult<()> {
-        let post_key_slice: &[&str] = &[author_id, post_id];
-        let key_parts = [&TAG_GLOBAL_POST_TIMELINE[..], &[tag_label]].concat();
-        let tag_search = Self::check_sorted_set_member(None, &key_parts, post_key_slice).await?;
-        if tag_search.is_none() {
-            let option = PostDetails::try_from_index_json(post_key_slice, None).await?;
-            if let Some(post_details) = option {
-                let member_key = post_key_slice.join(":");
-                trust_filter::add(&key_parts, &[(post_details.indexed_at as f64, &member_key)])
-                    .await?;
+/// The posts of each label, for the search and the stream by tag.
+impl PostStore {
+    /// Indexes post tags into global sorted sets for timeline and engagement metrics.
+    pub async fn reindex_posts_by_label(&self) -> ModelResult<()> {
+        self.reindex_label_sets(global_tags_by_post(), TAG_GLOBAL_POST_TIMELINE)
+            .await?;
+        self.reindex_label_sets(global_tags_by_post_engagement(), TAG_GLOBAL_POST_ENGAGEMENT)
+            .await
+    }
+
+    /// Retrieves post tags from a Neo4j graph and updates global sorted sets
+    /// for both timeline and engagement-based metrics.
+    async fn reindex_label_sets(&self, query: Query, index_key: [&str; 4]) -> ModelResult<()> {
+        let rows = self.graph.fetch_all_rows(query).await?;
+
+        for row in rows {
+            let label: &str = row.get("label").unwrap_or("");
+            let sorted_set: Vec<(f64, &str)> = row.get("sorted_set").unwrap_or(Vec::new());
+            if !label.is_empty() && !sorted_set.is_empty() {
+                let key_parts = [&index_key[..], &[label]].concat();
+                trust_filter::add(&*self.cache, &key_parts, &sorted_set).await?;
             }
         }
         Ok(())
     }
 
-    pub async fn del_from_index(
+    pub async fn update_label_engagement_score(
+        &self,
+        author_id: &str,
+        post_id: &str,
+        label: &str,
+        score_action: ScoreAction,
+    ) -> ModelResult<()> {
+        let tag_global_engagement_key_parts = [&TAG_GLOBAL_POST_ENGAGEMENT[..], &[label]].concat();
+        let post_key_slice: &[&str] = &[author_id, post_id];
+        Ok(trust_filter::incr(
+            &*self.cache,
+            &tag_global_engagement_key_parts,
+            post_key_slice,
+            score_action,
+        )
+        .await?)
+    }
+
+    pub async fn add_to_label(
+        &self,
+        author_id: &str,
+        post_id: &str,
+        tag_label: &str,
+    ) -> ModelResult<()> {
+        let post_key_slice: &[&str] = &[author_id, post_id];
+        let key_parts = [&TAG_GLOBAL_POST_TIMELINE[..], &[tag_label]].concat();
+        if !self
+            .is_in_list(&key_parts, &post_key_slice.join(":"))
+            .await?
+        {
+            let option = self.cached_details(author_id, post_id).await?;
+            if let Some(post_details) = option {
+                let member_key = post_key_slice.join(":");
+                trust_filter::add(
+                    &*self.cache,
+                    &key_parts,
+                    &[(post_details.indexed_at as f64, &member_key)],
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn remove_from_label(
+        &self,
         author_id: &str,
         post_id: &str,
         tag_label: &str,
     ) -> ModelResult<()> {
         let post = Tagged::post(author_id, post_id);
         // Make sure that post does not have more taggers with that tag. Post:Taggers:user_id:post_id:label
-        if !TagStore::process_wide()?
-            .has_taggers(post, tag_label)
-            .await?
-        {
+        if !self.tag_store.has_taggers(post, tag_label).await? {
             let key_parts = [&TAG_GLOBAL_POST_TIMELINE[..], &[tag_label]].concat();
             let post_key = format!("{author_id}:{post_id}");
-            Self::remove_from_index_sorted_set(None, &key_parts, &[&post_key]).await?;
+            self.remove_from_list(&key_parts, &post_key).await?;
         }
         Ok(())
     }
@@ -222,7 +237,7 @@ impl PostsByContentSearch {
         skip: usize,
         limit: usize,
     ) -> RedisResult<Vec<PostsByContentSearch>> {
-        let prefix = format!("{}:", PostDetails::prefix().await);
+        let prefix = format!("{POST_DETAILS_PREFIX}:");
         let pairs =
             search::ft_search_scored(&*get_redis_cache()?, query, author, kind, skip, limit)
                 .await?;

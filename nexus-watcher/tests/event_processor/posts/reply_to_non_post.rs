@@ -2,7 +2,7 @@ use super::utils::find_post_details;
 use crate::event_processor::users::utils::find_user_counts;
 use crate::event_processor::utils::watcher::{retrieve_and_handle_event_line, WatcherTest};
 use anyhow::Result;
-use nexus_common::models::post::PostParents;
+use nexus_common::models::post::PostStore;
 use nexus_watcher::events::retry::RetryScheduler;
 use nexus_watcher::EventProcessorError;
 use pubky::Keypair;
@@ -120,6 +120,7 @@ async fn test_reply_to_another_apps_object_is_indexed_with_a_resource_reply_edge
         ("URL", format!("https://example.com/{user_id}/article")),
     ];
     let mut replies = Vec::new();
+    let post_store = PostStore::process_wide()?;
     for (kind, parent) in parents {
         let reply = PubkyAppPost {
             content: format!("Watcher:ReplyToNonPost:Other:Reply:{kind}"),
@@ -149,13 +150,15 @@ async fn test_reply_to_another_apps_object_is_indexed_with_a_resource_reply_edge
             find_post_details(&user_id, &reply_id).await.is_ok(),
             "a reply to a {kind} must be indexed"
         );
-        let parents = PostParents::get_from_graph(&user_id, &reply_id)
+        let parents = post_store
+            .parents(&user_id, &reply_id)
             .await?
             .expect("the reply is in the graph");
         assert_eq!(parents.replied, None, "{kind}");
         assert_eq!(parents.reposted, None, "{kind}");
         assert!(
-            nexus_common::models::post::PostRelationships::get_from_graph(&user_id, &reply_id)
+            post_store
+                .stored_relationships(&user_id, &reply_id)
                 .await?
                 .unwrap()
                 .replied
@@ -191,10 +194,10 @@ async fn test_reply_to_another_apps_object_is_indexed_with_a_resource_reply_edge
     .await
     .unwrap_or_else(|e| panic!("a reply to a follow must be indexed: {e}"));
     assert!(find_post_details(&user_id, &reply_id).await.is_ok());
-    let relationships =
-        nexus_common::models::post::PostRelationships::get_from_graph(&user_id, &reply_id)
-            .await?
-            .unwrap();
+    let relationships = post_store
+        .stored_relationships(&user_id, &reply_id)
+        .await?
+        .unwrap();
     assert_eq!(relationships.replied, None);
     assert_eq!(relationships.reposted, None);
     assert_eq!(relationships.embedded, None);

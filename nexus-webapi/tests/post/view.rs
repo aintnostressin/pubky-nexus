@@ -13,7 +13,7 @@ use crate::{
 use anyhow::Result;
 use axum::http::StatusCode;
 use nexus_common::db::{exec_single_row, get_neo4j_graph, graph::Query, queries};
-use nexus_common::models::post::{PostCounts, PostDetails, PostRelationships};
+use nexus_common::models::post::{PostDetails, PostStore};
 use nexus_common::models::tag::TagDetails;
 use nexus_common::models::ResourceKey;
 use nexus_webapi::models::PostKind;
@@ -136,29 +136,34 @@ async fn v0_names_no_parent_or_repost_for_a_tombstoned_reply_or_repost() -> Resu
         deleted,
     };
     let parent = details(0, false);
-    parent.put_to_graph(None, None).await?;
-    parent.put_to_index(&author, None, true, None).await?;
+    let post_store = PostStore::process_wide()?;
+    post_store.put_to_graph(&parent, None, None).await?;
+    post_store
+        .index_details(&parent, &author, None, true, None)
+        .await?;
     let parent_key = ResourceKey {
         owner_id: owner,
         resource_id: parent.id.clone(),
     };
     // The details only, as an edit writes them: no stream of the shared index changes
     let write = |post: PostDetails, field: &'static str| {
-        let parent_key = &parent_key;
+        let (parent_key, post_store) = (&parent_key, &post_store);
         async move {
             let (replied, reposted) = match field {
                 "replied" => (Some(parent_key), None),
                 _ => (None, Some(parent_key)),
             };
-            post.put_to_graph(replied, reposted).await?;
-            post.put_to_index(&post.author, None, true, None).await?;
+            post_store.put_to_graph(&post, replied, reposted).await?;
+            post_store
+                .index_details(&post, &post.author, None, true, None)
+                .await?;
             anyhow::Ok(())
         }
     };
     let cases = [("reply", 1, "replied"), ("repost", 2, "reposted")];
     for (case, n, field) in cases {
         write(details(n, false), field).await?;
-        PostRelationships::reindex(&author, &id(n)).await?;
+        post_store.reindex_relationships(&author, &id(n)).await?;
         for version in ["v0", "v1"] {
             let view = get_request(&format!("/{version}/post/{author}/{}", id(n))).await?;
             assert_eq!(
@@ -176,7 +181,8 @@ async fn v0_names_no_parent_or_repost_for_a_tombstoned_reply_or_repost() -> Resu
     // Deleted, each is a tombstone: its edge and its cached relationships stay
     for (case, n, field) in cases {
         write(details(n, true), field).await?;
-        let cached = PostRelationships::get_from_index(&author, &id(n))
+        let cached = post_store
+            .cached_relationships(&author, &id(n))
             .await?
             .unwrap_or_else(|| panic!("{case}: cached relationships"));
         let kept = match field {
@@ -199,9 +205,11 @@ async fn v0_names_no_parent_or_repost_for_a_tombstoned_reply_or_repost() -> Resu
     }
 
     for n in 0..3 {
-        PostRelationships::delete(&author, &id(n)).await?;
-        PostCounts::invalidate(&[&author, &id(n)]).await?;
-        PostDetails::delete_from_index(&author, &id(n), None).await?;
+        post_store.del_cached_relationships(&author, &id(n)).await?;
+        post_store.invalidate_counts(&[&author, &id(n)]).await?;
+        post_store
+            .del_details_from_index(&author, &id(n), None)
+            .await?;
     }
     graph
         .run(
@@ -447,7 +455,8 @@ async fn test_get_post_view_with_v1_attachment_has_empty_metadata() -> Result<()
         lock: None,
         deleted: false,
     };
-    post.put_to_graph(None, None).await?;
+    let post_store = PostStore::process_wide()?;
+    post_store.put_to_graph(&post, None, None).await?;
 
     let outcome = async {
         let body = get_request(&format!(
@@ -470,9 +479,13 @@ async fn test_get_post_view_with_v1_attachment_has_empty_metadata() -> Result<()
 
     // The read indexed the post on its miss: its details, its counts and its relationships.
     // Take them out of the index, then the post out of the graph.
-    PostDetails::delete_from_index(author, post_id, None).await?;
-    PostCounts::delete(author, post_id, false).await?;
-    PostRelationships::delete(author, post_id).await?;
+    post_store
+        .del_details_from_index(author, post_id, None)
+        .await?;
+    post_store
+        .del_counts_from_index(author, post_id, false)
+        .await?;
+    post_store.del_cached_relationships(author, post_id).await?;
     exec_single_row(queries::del::delete_post(author, post_id)).await?;
     outcome
 }

@@ -3,13 +3,11 @@ use super::utils::watcher::{generate_post_id, retrieve_and_handle_event_line, Wa
 use anyhow::Result;
 use futures::TryStreamExt;
 use nexus_common::db::kv::SortOrder;
-use nexus_common::db::{fetch_row_from_graph, get_neo4j_graph, queries, RedisOps};
+use nexus_common::db::{fetch_row_from_graph, get_neo4j_graph, queries};
 use nexus_common::models::event::resource_changes::{
     ResourceChange, ResourceChangeKind, ResourceChangeOp,
 };
-use nexus_common::models::post::{
-    KindFilter, PostCounts, PostDetails, PostKind, PostRelationships, StreamSource,
-};
+use nexus_common::models::post::{KindFilter, PostKind, PostStore, StreamSource};
 use nexus_common::models::resource::{references, view::ResourceView};
 use nexus_common::models::user::UserStore;
 use nexus_common::types::{Pagination, StreamSorting};
@@ -78,8 +76,10 @@ async fn replies_embeds_and_collections_share_resources_and_replay_keys() -> Res
         references::posts(&rid, ResourceChangeKind::Embed, 0, 10).await?,
         [(author.clone(), id.clone())]
     );
+    let post_store = PostStore::process_wide()?;
     assert_eq!(
-        PostRelationships::get_from_graph(&author, &id)
+        post_store
+            .stored_relationships(&author, &id)
             .await?
             .unwrap()
             .replied
@@ -87,7 +87,9 @@ async fn replies_embeds_and_collections_share_resources_and_replay_keys() -> Res
         Some(target.as_str())
     );
     // Graph recovery must not turn a Resource reply into a root timeline post.
-    PostDetails::remove_from_index_multiple_json(&[&[author.as_str(), id.as_str()]]).await?;
+    post_store
+        .drop_cached_details_of_many(&[&[author.as_str(), id.as_str()]])
+        .await?;
     retrieve_and_handle_event_line(
         &format!("PUT pubky://{author}{path}"),
         &test.homeserver_id,
@@ -145,7 +147,8 @@ async fn replies_embeds_and_collections_share_resources_and_replay_keys() -> Res
             "{case}: {err}"
         );
         assert_eq!(
-            PostDetails::get_from_graph(&author, &id)
+            post_store
+                .stored_details(&author, &id)
                 .await?
                 .unwrap()
                 .0
@@ -204,7 +207,8 @@ async fn replies_embeds_and_collections_share_resources_and_replay_keys() -> Res
         &json!({"kind":"note","content":"same parent, another spelling", "parent":target.replace("example.com", "EXAMPLE.com"), "embed":second_target}),
     )
     .await?;
-    let relationships = PostRelationships::get_from_graph(&author, &id)
+    let relationships = post_store
+        .stored_relationships(&author, &id)
         .await?
         .unwrap();
     assert_eq!(relationships.replied.as_deref(), Some(target.as_str()));
@@ -213,7 +217,8 @@ async fn replies_embeds_and_collections_share_resources_and_replay_keys() -> Res
         Some(second_target.as_str())
     );
     assert_eq!(
-        PostDetails::get_from_graph(&author, &id)
+        post_store
+            .stored_details(&author, &id)
             .await?
             .unwrap()
             .0
@@ -314,9 +319,10 @@ async fn as_indexed_before_references(author: &str, id: &str) -> Result<()> {
             .param("id", id),
         )
         .await?;
-    PostDetails::reindex(author, id).await?;
-    PostRelationships::reindex(author, id).await?;
-    PostCounts::reindex(author, id).await?;
+    let post_store = PostStore::process_wide()?;
+    post_store.reindex_details(author, id).await?;
+    post_store.reindex_relationships(author, id).await?;
+    post_store.reindex_counts(author, id).await?;
     Ok(())
 }
 
@@ -384,15 +390,17 @@ async fn an_external_reply_parent_is_fixed_once_reconciled() -> Result<()> {
         matches!(err, EventProcessorError::PostParentChanged(_)),
         "{err}"
     );
+    let post_store = PostStore::process_wide()?;
     assert_eq!(
-        PostDetails::get_from_graph(&author, &root_id)
+        post_store
+            .stored_details(&author, &root_id)
             .await?
             .unwrap()
             .0
             .content,
         "a root post"
     );
-    assert!(!PostDetails::is_reply_in_graph(&author, &root_id).await?);
+    assert!(!post_store.is_reply(&author, &root_id).await?);
     assert!(ResourceView::get_by_id(&rid, None, None, None, None)
         .await?
         .is_none());
@@ -424,7 +432,7 @@ async fn an_external_reply_parent_is_fixed_once_reconciled() -> Result<()> {
     let envelope = json!({"kind":"note","content":"an old reply","parent":target});
     test.put(&key, &path, &envelope).await?;
     as_indexed_before_references(&author, &id).await?;
-    assert!(!PostDetails::is_reply_in_graph(&author, &id).await?);
+    assert!(!post_store.is_reply(&author, &id).await?);
     assert_eq!(root_lists_and_replies(&author, &id).await?, ROOT);
     let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
     retrieve_and_handle_event_line(
@@ -508,11 +516,9 @@ async fn a_new_reply_to_a_url_stays_out_of_the_root_lists_when_its_references_fa
     .await;
     fail_references(ReferenceFault::BeforeStage, &author, false);
     assert!(failed.is_err(), "the injected failure");
-    assert!(PostDetails::get_from_graph(&author, &id).await?.is_some());
-    assert!(
-        !PostDetails::is_reply_in_graph(&author, &id).await?,
-        "no edge yet"
-    );
+    let post_store = PostStore::process_wide()?;
+    assert!(post_store.stored_details(&author, &id).await?.is_some());
+    assert!(!post_store.is_reply(&author, &id).await?, "no edge yet");
     assert_eq!(root_lists_and_replies(&author, &id).await?, REPLY);
 
     retrieve_and_handle_event_line(
@@ -592,11 +598,9 @@ async fn a_put_that_stops_after_its_references_is_finished_by_its_retry_or_its_d
         assert!(handle(format!("PUT pubky://{author}{path}")).await.is_err());
     }
     fail_references(ReferenceFault::AfterSync, &author, false);
+    let post_store = PostStore::process_wide()?;
     for id in [&retried, &deleted] {
-        assert!(
-            PostDetails::is_reply_in_graph(&author, id).await?,
-            "the edge"
-        );
+        assert!(post_store.is_reply(&author, id).await?, "the edge");
         assert_eq!(root_lists_and_replies(&author, id).await?, ROOT, "stale");
     }
     // The retry puts it in the reply lists
@@ -604,7 +608,8 @@ async fn a_put_that_stops_after_its_references_is_finished_by_its_retry_or_its_d
     assert_eq!(root_lists_and_replies(&author, &retried).await?, REPLY);
     // The DEL before any retry leaves nothing behind
     test.del_and_handle(&key, &deleted_path).await??;
-    assert!(PostDetails::get_from_graph(&author, &deleted)
+    assert!(post_store
+        .stored_details(&author, &deleted)
         .await?
         .is_none());
     assert_eq!(
@@ -637,7 +642,7 @@ async fn a_put_that_stops_after_its_references_is_finished_by_its_retry_or_its_d
     fail_references(ReferenceFault::AfterSync, &author, true);
     assert!(handle(format!("PUT pubky://{author}{edit}")).await.is_err());
     fail_references(ReferenceFault::AfterSync, &author, false);
-    assert!(!PostDetails::is_reply_in_graph(&author, &to_root).await?);
+    assert!(!post_store.is_reply(&author, &to_root).await?);
     assert_eq!(
         root_lists_and_replies(&author, &to_root).await?,
         REPLY,
@@ -696,7 +701,8 @@ async fn graph_commit_before_append_replays_put_and_a_delete_retry_replays_del()
     .into_iter()
     .map(|(target, kind)| references::reference(&author, &post_uri, target, kind))
     .collect::<Result<Vec<_>, _>>()?;
-    let post = PostDetails::get_by_id(&author, &id).await?.unwrap();
+    let post_store = PostStore::process_wide()?;
+    let post = post_store.details(&author, &id).await?.unwrap();
     let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
     references::stage(&post, lines).await?; // committed graph and outbox, no append
     assert!(ResourceChange::get_from_index(cursor, 1000)
@@ -735,7 +741,7 @@ async fn graph_commit_before_append_replays_put_and_a_delete_retry_replays_del()
     test.del(&key, &version).await?;
     let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
     references::retract(&author, &id).await?;
-    assert!(PostDetails::get_from_graph(&author, &id).await?.is_some());
+    assert!(post_store.stored_details(&author, &id).await?.is_some());
     // Its retry appends them again and deletes the post; a replay finds nothing to retract
     retrieve_and_handle_event_line(
         &format!("DEL pubky://{author}{version}"),
@@ -824,6 +830,7 @@ async fn version_files_of_one_post_naming_the_same_targets_append_nothing() -> R
     let (collection_id, note_id) = (generate_post_id(), generate_post_id());
     let handler = test.event_processor_runner.event_handler.clone();
     let mut last = Vec::new();
+    let post_store = PostStore::process_wide()?;
     for (id, a_body, b_body, references) in [
         (
             &collection_id,
@@ -861,7 +868,8 @@ async fn version_files_of_one_post_naming_the_same_targets_append_nothing() -> R
             [],
             "{id}: no version file after the first PUT appends a line"
         );
-        let content = PostDetails::get_from_graph(&author, id)
+        let content = post_store
+            .stored_details(&author, id)
             .await?
             .unwrap()
             .0
@@ -935,7 +943,8 @@ async fn a_social_post_del_that_finds_no_post_is_acknowledged_and_not_stored() -
     // Never indexed
     let (_, since) = EventLine::get_from_index(None, usize::MAX).await?;
     retrieve_and_handle_event_line(&del(&path), &test.homeserver_id, handler.clone()).await?;
-    assert!(PostDetails::get_from_graph(&author, &id).await?.is_none());
+    let post_store = PostStore::process_wide()?;
+    assert!(post_store.stored_details(&author, &id).await?.is_none());
     assert!(!stored_since(since).await?.contains(&del(&path)));
 
     // Indexed: the first version DEL deletes the post and is stored, another one finds nothing
@@ -949,7 +958,7 @@ async fn a_social_post_del_that_finds_no_post_is_acknowledged_and_not_stored() -
     .await?;
     let (_, since) = EventLine::get_from_index(None, usize::MAX).await?;
     test.del_and_handle(&key, &path).await??;
-    assert!(PostDetails::get_from_graph(&author, &id).await?.is_none());
+    assert!(post_store.stored_details(&author, &id).await?.is_none());
     retrieve_and_handle_event_line(&del(&edit), &test.homeserver_id, handler.clone()).await?;
     let stored = stored_since(since).await?;
     assert!(stored.contains(&del(&path)), "the deleting DEL is stored");
@@ -1076,7 +1085,8 @@ async fn concurrent_delete_is_not_overtaken_by_an_outbox_append() -> Result<()> 
     .into_iter()
     .map(|(target, kind)| references::reference(&author, &post_uri, target, kind))
     .collect::<Result<Vec<_>, _>>()?;
-    let post = PostDetails::get_by_id(&author, &id).await?.unwrap();
+    let post_store = PostStore::process_wide()?;
+    let post = post_store.details(&author, &id).await?.unwrap();
     references::stage(&post, lines).await?;
     let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
 
@@ -1208,8 +1218,10 @@ async fn older_version_does_not_replace_a_newer_versions_references() -> Result<
         Err(_) => new_put.await??,
     }
 
+    let post_store = PostStore::process_wide()?;
     assert_eq!(
-        PostRelationships::get_from_graph(&author, &id)
+        post_store
+            .stored_relationships(&author, &id)
             .await?
             .unwrap()
             .embedded
@@ -1264,9 +1276,11 @@ async fn newer_version_waits_for_the_post_lock_before_its_post_write() -> Result
         super::posts::utils::check_member_total_engagement_user_posts(&[&author, &id]).await
     };
     assert!(ranked().await?.is_some(), "a root post is ranked");
+    let post_store = PostStore::process_wide()?;
     let content = || async {
         anyhow::Ok(
-            PostDetails::get_from_graph(&author, &id)
+            post_store
+                .stored_details(&author, &id)
                 .await?
                 .expect("the post")
                 .0
@@ -1303,7 +1317,8 @@ async fn newer_version_waits_for_the_post_lock_before_its_post_write() -> Result
 
     assert_eq!(content().await?, "newer words");
     assert_eq!(
-        PostRelationships::get_from_graph(&author, &id)
+        post_store
+            .stored_relationships(&author, &id)
             .await?
             .unwrap()
             .embedded,
@@ -1359,7 +1374,8 @@ async fn tombstones_keep_external_edges_and_retract_them_once() -> Result<()> {
     };
 
     test.del(&key, &path).await?;
-    assert!(PostDetails::get_by_id(&author, &id).await?.unwrap().deleted);
+    let post_store = PostStore::process_wide()?;
+    assert!(post_store.details(&author, &id).await?.unwrap().deleted);
     let lines = ours(ResourceChange::get_from_index(cursor, 1000).await?.0.lines);
     assert_eq!(
         lines.iter().map(|line| line.op).collect::<Vec<_>>(),
@@ -1367,9 +1383,10 @@ async fn tombstones_keep_external_edges_and_retract_them_once() -> Result<()> {
         "the tombstone retracts its reference once"
     );
     // The edge stays, off the Resource's lists and counts
-    assert!(PostDetails::is_reply_in_graph(&author, &id).await?);
+    assert!(post_store.is_reply(&author, &id).await?);
     assert_eq!(
-        PostRelationships::get_by_id(&author, &id)
+        post_store
+            .relationships(&author, &id)
             .await?
             .unwrap()
             .replied,
@@ -1383,8 +1400,10 @@ async fn tombstones_keep_external_edges_and_retract_them_once() -> Result<()> {
         .await?
         .is_empty());
     // Out of the root timelines and in the author's replies, after cache loss too
-    PostDetails::remove_from_index_multiple_json(&[&[author.as_str(), id.as_str()]]).await?;
-    PostDetails::reindex(&author, &id).await?;
+    post_store
+        .drop_cached_details_of_many(&[&[author.as_str(), id.as_str()]])
+        .await?;
+    post_store.reindex_details(&author, &id).await?;
     assert!(
         super::posts::utils::check_member_global_timeline_user_post(&author, &id)
             .await?
@@ -1414,7 +1433,7 @@ async fn tombstones_keep_external_edges_and_retract_them_once() -> Result<()> {
         test.event_processor_runner.event_handler.clone(),
     )
     .await?;
-    assert!(PostDetails::get_from_graph(&author, &id).await?.is_none());
+    assert!(post_store.stored_details(&author, &id).await?.is_none());
     let lines = ours(ResourceChange::get_from_index(cursor, 1000).await?.0.lines);
     assert_eq!(
         lines.iter().map(|line| line.op).collect::<Vec<_>>(),
@@ -1450,7 +1469,8 @@ async fn hard_deleted_external_reply_leaves_author_replies() -> Result<()> {
             .is_some()
     );
     test.del(&key, &path).await?;
-    assert!(PostDetails::get_from_graph(&author, &id).await?.is_none());
+    let post_store = PostStore::process_wide()?;
+    assert!(post_store.stored_details(&author, &id).await?.is_none());
     assert!(
         super::posts::utils::check_member_user_replies_timeline(&author, &id)
             .await?
@@ -1480,7 +1500,8 @@ async fn hard_delete_of_a_tombstoned_external_reply_leaves_author_replies() -> R
     let child: ResourcePath = format!("/pub/social/v1/posts/{child_id}/{child_id}.json").parse()?;
     test.put(&key, &child, &json!({"kind":"note","content":"keep the parent tombstone","parent":format!("pubky://{author}/pub/social/v1/posts/{id}")})).await?;
     test.del(&key, &path).await?;
-    assert!(PostDetails::get_by_id(&author, &id).await?.unwrap().deleted);
+    let post_store = PostStore::process_wide()?;
+    assert!(post_store.details(&author, &id).await?.unwrap().deleted);
     assert!(
         super::posts::utils::check_member_user_replies_timeline(&author, &id)
             .await?
@@ -1495,7 +1516,7 @@ async fn hard_delete_of_a_tombstoned_external_reply_leaves_author_replies() -> R
         test.event_processor_runner.event_handler.clone(),
     )
     .await?;
-    assert!(PostDetails::get_from_graph(&author, &id).await?.is_none());
+    assert!(post_store.stored_details(&author, &id).await?.is_none());
     assert!(
         super::posts::utils::check_member_user_replies_timeline(&author, &id)
             .await?
@@ -1532,7 +1553,8 @@ async fn tombstoned_external_reply_stays_out_of_root_graph_reads() -> Result<()>
     let child: ResourcePath = format!("/pub/social/v1/posts/{child_id}/{child_id}.json").parse()?;
     test.put(&key, &child, &json!({"kind":"note","content":"keep the parent tombstone","parent":format!("pubky://{author}/pub/social/v1/posts/{id}")})).await?;
     test.del(&key, &path).await?;
-    assert!(PostDetails::get_by_id(&author, &id).await?.unwrap().deleted);
+    let post_store = PostStore::process_wide()?;
+    assert!(post_store.details(&author, &id).await?.unwrap().deleted);
 
     let stream = queries::get::post_stream(
         StreamSource::Author {
@@ -1568,7 +1590,7 @@ async fn tombstoned_external_reply_stays_out_of_root_graph_reads() -> Result<()>
         [(root_id, false), (id.clone(), true), (child_id, true)].into(),
         "the ranking refresh keeps the tombstone out of the root sets"
     );
-    assert!(PostCounts::get_from_graph(&author, &id).await?.unwrap().1);
+    assert!(post_store.stored_counts(&author, &id).await?.unwrap().1);
     assert_eq!(
         users.counts(&author).await?.unwrap().replies,
         2,
@@ -1614,9 +1636,11 @@ async fn tombstoned_reply_with_an_external_embed_keeps_its_hard_delete_gate() ->
     test.put(&key, &child, &json!({"kind":"note","content":"keep the reply tombstone","parent":format!("pubky://{author}/pub/social/v1/posts/{id}")})).await?;
 
     test.del(&key, &path).await?;
-    assert!(PostDetails::get_by_id(&author, &id).await?.unwrap().deleted);
+    let post_store = PostStore::process_wide()?;
+    assert!(post_store.details(&author, &id).await?.unwrap().deleted);
     assert!(
-        PostRelationships::get_from_index(&author, &id)
+        post_store
+            .cached_relationships(&author, &id)
             .await?
             .is_some(),
         "the tombstone's cached relationships are its hard delete's gate"
@@ -1629,7 +1653,7 @@ async fn tombstoned_reply_with_an_external_embed_keeps_its_hard_delete_gate() ->
         test.event_processor_runner.event_handler.clone(),
     )
     .await?;
-    assert!(PostDetails::get_from_graph(&author, &id).await?.is_none());
+    assert!(post_store.stored_details(&author, &id).await?.is_none());
     assert_eq!(
         super::posts::utils::check_member_total_engagement_user_posts(&root_key).await?,
         Some(0),
@@ -1717,15 +1741,16 @@ async fn bookmarks_and_private_paths_never_become_resources() -> Result<()> {
         social_posts.push((id, path));
     }
 
+    let post_store = PostStore::process_wide()?;
     for (id, _) in &legacy_posts {
         assert!(
-            PostDetails::get_from_graph(&legacy_id, id).await?.is_some(),
+            post_store.stored_details(&legacy_id, id).await?.is_some(),
             "{id} must be indexed"
         );
     }
     for (id, _) in &social_posts {
         assert!(
-            PostDetails::get_from_graph(&social_id, id).await?.is_some(),
+            post_store.stored_details(&social_id, id).await?.is_some(),
             "{id} must be indexed"
         );
     }
@@ -1855,7 +1880,8 @@ async fn one_authors_delete_or_edit_leaves_another_authors_references() -> Resul
     );
     assert_eq!(reference_counts(&replied_id).await?, (1, 0, 0));
     assert_eq!(reference_counts(&embedded_id).await?, (0, 2, 0));
-    assert!(PostDetails::get_from_graph(&b, &id).await?.is_some());
+    let post_store = PostStore::process_wide()?;
+    assert!(post_store.stored_details(&b, &id).await?.is_some());
     assert_eq!(root_lists_and_replies(&b, &id).await?, REPLY);
     // A edits its embed away
     let edit: ResourcePath = format!(
@@ -1967,8 +1993,10 @@ async fn a_tombstone_is_off_every_count_and_a_put_brings_its_references_back() -
 
     // The PUT that brings the reply back
     test.put(&key, &path, &post("back again")).await?;
+    let post_store = PostStore::process_wide()?;
     assert!(
-        !PostDetails::get_from_graph(&author, &id)
+        !post_store
+            .stored_details(&author, &id)
             .await?
             .unwrap()
             .0
@@ -2037,7 +2065,8 @@ async fn a_put_after_a_delete_that_stopped_after_its_append_puts_the_references_
     let failed = test.del_and_handle(&key, &path).await?;
     fail_feed_dels_after_append(&author, false);
     assert!(failed.is_err(), "the injected failure after the append");
-    assert!(PostDetails::get_from_graph(&author, &id).await?.is_some());
+    let post_store = PostStore::process_wide()?;
+    assert!(post_store.stored_details(&author, &id).await?.is_some());
     // The author writes the post again
     test.put(&key, &path, &reply).await?;
     retrieve_and_handle_event_line(
@@ -2090,9 +2119,11 @@ async fn a_retried_edit_that_dropped_the_last_embed_reads_the_relationships_back
         handler.clone(),
     )
     .await?;
+    let post_store = PostStore::process_wide()?;
     let cached = || async {
         anyhow::Ok(
-            PostRelationships::get_from_index(&author, &id)
+            post_store
+                .cached_relationships(&author, &id)
                 .await?
                 .expect("cached relationships")
                 .embedded,
@@ -2189,7 +2220,8 @@ async fn a_put_that_stops_between_the_root_list_writes_is_finished_by_its_retry(
     fail_references(ReferenceFault::BeforeRepliesRemoval, &author, false);
     let err = failed.expect_err("the injected failure");
     assert!(err.to_string().contains("BeforeRepliesRemoval"), "{err}");
-    assert!(!PostDetails::is_reply_in_graph(&author, &id).await?);
+    let post_store = PostStore::process_wide()?;
+    assert!(!post_store.is_reply(&author, &id).await?);
     assert_eq!(
         root_lists_and_replies(&author, &id).await?,
         (true, true, true, true),
@@ -2415,7 +2447,9 @@ async fn a_deleted_posts_view_names_no_relationships() -> Result<()> {
             &post(&mention, Some(&reply_target), Some(&embed_target)),
         )
         .await?;
-    let view = PostView::get_by_id(&author, &live, None, None, None)
+    let post_store = PostStore::process_wide()?;
+    let view = post_store
+        .view(&author, &live, None, None, None)
         .await?
         .expect("the live post");
     assert_eq!(
@@ -2549,11 +2583,13 @@ async fn a_deleted_posts_view_names_no_relationships() -> Result<()> {
     }
 
     for (case, id, _, keeper, native_parent, native_repost, _) in &deleted {
-        let details = PostDetails::get_by_id(&author, id)
+        let details = post_store
+            .details(&author, id)
             .await?
             .unwrap_or_else(|| panic!("{case}: kept as a tombstone"));
         assert!(details.deleted, "{case}");
-        let cached = PostRelationships::get_from_index(&author, id)
+        let cached = post_store
+            .cached_relationships(&author, id)
             .await?
             .unwrap_or_else(|| panic!("{case}: the hard delete's gate stays"));
         assert!(
@@ -2591,18 +2627,20 @@ async fn a_deleted_posts_view_names_no_relationships() -> Result<()> {
             assert!(relationships.mentioned.is_empty(), "{case}");
         };
         none(
-            PostView::get_by_id(&author, id, None, None, None)
+            post_store
+                .view(&author, id, None, None, None)
                 .await?
                 .unwrap_or_else(|| panic!("{case}")),
         );
         // From the graph too, as after a cache loss; then the gate is put back
-        PostRelationships::delete(&author, id).await?;
+        post_store.del_cached_relationships(&author, id).await?;
         none(
-            PostView::get_by_id(&author, id, None, None, None)
+            post_store
+                .view(&author, id, None, None, None)
                 .await?
                 .unwrap_or_else(|| panic!("{case}")),
         );
-        PostRelationships::reindex(&author, id).await?;
+        post_store.reindex_relationships(&author, id).await?;
     }
 
     // Cleanup: the keepers go, then the tombstones' DELs hard-delete them: replayed for a post
@@ -2623,7 +2661,7 @@ async fn a_deleted_posts_view_names_no_relationships() -> Result<()> {
             .await?;
         }
         assert!(
-            PostDetails::get_from_graph(&author, id).await?.is_none(),
+            post_store.stored_details(&author, id).await?.is_none(),
             "{case}: hard-deleted"
         );
     }
@@ -2706,8 +2744,10 @@ async fn a_put_between_a_half_done_delete_and_its_retry_runs_no_step_twice() -> 
     .await;
     fail_references(ReferenceFault::BeforeDetailsDelete, &author, false);
     assert!(stopped.is_err(), "{stopped:?}");
-    assert!(PostDetails::get_from_graph(&author, &id).await?.is_some());
-    assert!(PostRelationships::get_from_index(&author, &id)
+    let post_store = PostStore::process_wide()?;
+    assert!(post_store.stored_details(&author, &id).await?.is_some());
+    assert!(post_store
+        .cached_relationships(&author, &id)
         .await?
         .is_none());
     assert_eq!(
@@ -2725,7 +2765,8 @@ async fn a_put_between_a_half_done_delete_and_its_retry_runs_no_step_twice() -> 
         handler.clone(),
     )
     .await?;
-    assert!(PostRelationships::get_from_index(&author, &id)
+    assert!(post_store
+        .cached_relationships(&author, &id)
         .await?
         .is_some());
 
@@ -2736,7 +2777,7 @@ async fn a_put_between_a_half_done_delete_and_its_retry_runs_no_step_twice() -> 
         handler.clone(),
     )
     .await?;
-    assert!(PostDetails::get_from_graph(&author, &id).await?.is_some());
+    assert!(post_store.stored_details(&author, &id).await?.is_some());
     assert_eq!(
         check_member_total_engagement_user_posts(&root_key).await?,
         Some(0),
@@ -2745,7 +2786,7 @@ async fn a_put_between_a_half_done_delete_and_its_retry_runs_no_step_twice() -> 
     assert_eq!(deleted_notices().await?, notices, "its author is told once");
 
     test.del_and_handle(&author_kp, &path).await??;
-    assert!(PostDetails::get_from_graph(&author, &id).await?.is_none());
+    assert!(post_store.stored_details(&author, &id).await?.is_none());
     test.del(&parent_kp, &root_path).await?;
     retrieve_and_handle_event_line(
         &format!("DEL pubky://{parent_author}{root_path}"),

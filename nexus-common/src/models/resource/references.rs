@@ -355,6 +355,7 @@ pub async fn posts(
 mod tests {
     use super::*;
     use crate::db::graph::Query;
+    use crate::models::post::PostStore;
     use crate::{StackConfig, StackManager};
 
     /// A user with one social Short post in the graph, as the post write leaves it.
@@ -378,7 +379,8 @@ mod tests {
             lock: None,
             deleted: false,
         };
-        post.put_to_graph(None, None).await?;
+        let post_store = PostStore::process_wide()?;
+        post_store.put_to_graph(&post, None, None).await?;
         Ok(post)
     }
 
@@ -464,7 +466,8 @@ mod tests {
             content: "a later version".into(),
             ..post.clone()
         };
-        later.put_to_graph(None, None).await?;
+        let post_store = PostStore::process_wide()?;
+        post_store.put_to_graph(&later, None, None).await?;
         let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
         sync(&later, vec![line()?]).await?;
         assert_eq!(
@@ -749,7 +752,8 @@ mod tests {
             lock: None,
             deleted: false,
         };
-        post.put_to_graph(None, None).await?;
+        let post_store = PostStore::process_wide()?;
+        post_store.put_to_graph(&post, None, None).await?;
         let source = post.uri.clone();
         let first = reference(
             &author,
@@ -799,10 +803,10 @@ mod tests {
         // A retry after the committed edit cannot resurrect the removed target.
         sync(&post, vec![second.clone()]).await?;
         assert!(!exists(&first.resource_id).await?);
-        assert!(PostDetails::is_reply_in_graph(&author, &id).await?);
+        assert!(post_store.is_reply(&author, &id).await?);
         sync(&post, vec![]).await?;
         assert!(!exists(&second.resource_id).await?);
-        assert!(!PostDetails::is_reply_in_graph(&author, &id).await?);
+        assert!(!post_store.is_reply(&author, &id).await?);
         delete_posts_and_author(&author, &[&id]).await
     }
 
@@ -830,7 +834,8 @@ mod tests {
             lock: None,
             deleted: false,
         };
-        post.put_to_graph(None, None).await?;
+        let post_store = PostStore::process_wide()?;
+        post_store.put_to_graph(&post, None, None).await?;
         let source = post.uri.clone();
         let lines = ["one", "two"]
             .iter()
@@ -896,6 +901,7 @@ mod tests {
             .await?;
         let stamp = chrono::Utc::now().timestamp_micros();
         let mut posts = Vec::new();
+        let post_store = PostStore::process_wide()?;
         for (n, kind) in [
             crate::models::post::PostKind::Short,
             crate::models::post::PostKind::Collection,
@@ -915,7 +921,7 @@ mod tests {
                 lock: None,
                 deleted: false,
             };
-            post.put_to_graph(None, None).await?;
+            post_store.put_to_graph(&post, None, None).await?;
             posts.push(post);
         }
         // A reply and an embed of one post

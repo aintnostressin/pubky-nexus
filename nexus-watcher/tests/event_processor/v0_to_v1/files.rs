@@ -12,7 +12,7 @@ use crate::event_processor::utils::watcher::{
 use anyhow::Result;
 use chrono::Utc;
 use nexus_common::media::file_folder;
-use nexus_common::models::post::PostView;
+use nexus_common::models::post::PostStore;
 use nexus_common::models::takedown::is_taken_down;
 use nexus_watcher::events::handlers::file::blob_takedown_key;
 use nexus_watcher::EventProcessorError;
@@ -228,7 +228,9 @@ async fn test_flip_copies_each_file_once_and_leaves_the_legacy_folders_in_place(
     }
     assert_eq!(fs::read(&text.main).await?, image.bytes);
     assert!(temp_files(files_path).await.is_empty());
-    let served = PostView::get_by_id(&author_id, &post_id, None, None, None)
+    let post_store = PostStore::process_wide()?;
+    let served = post_store
+        .view(&author_id, &post_id, None, None, None)
         .await?
         .expect("the post is served");
     let copied = v1_file_uri(&author_id, &image.hash, "png");

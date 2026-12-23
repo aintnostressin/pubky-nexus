@@ -7,7 +7,7 @@ use crate::event_processor::users::utils::find_user_counts;
 use crate::event_processor::utils::watcher::{retrieve_and_handle_event_line, WatcherTest};
 use anyhow::Result;
 use nexus_common::models::notification::{Notification, NotificationBody};
-use nexus_common::models::post::{PostParent, PostParents};
+use nexus_common::models::post::{PostParent, PostStore};
 use nexus_common::types::Pagination;
 use nexus_watcher::events::retry::RetryScheduler;
 use nexus_watcher::EventProcessorError;
@@ -39,7 +39,9 @@ async fn edge_keys(
     author_id: &str,
     post_id: &str,
 ) -> Result<(Option<(String, String)>, Option<(String, String)>)> {
-    let parents = PostParents::get_from_graph(author_id, post_id)
+    let post_store = PostStore::process_wide()?;
+    let parents = post_store
+        .parents(author_id, post_id)
         .await?
         .expect("the post is in the graph");
     let key = |parent: Option<PostParent>| {
@@ -143,8 +145,9 @@ async fn test_edit_that_changes_parent_or_embed_is_rejected_and_not_retried() ->
             short_post("Watcher:EditChangesParent:UrlReply:Edited"),
         ),
     ];
+    let post_store = PostStore::process_wide()?;
     for (case, post_id, path, original, edited) in cases {
-        let edges_before = PostParents::get_from_graph(&author_id, post_id).await?;
+        let edges_before = post_store.parents(&author_id, post_id).await?;
 
         test.put(&author_kp, path, &edited).await?;
         let err = handle(&test, "PUT", &author_id, post_id)
@@ -162,7 +165,7 @@ async fn test_edit_that_changes_parent_or_embed_is_rejected_and_not_retried() ->
 
         // GRAPH_OP: the edges and the content are the ones the post was created with
         assert_eq!(
-            PostParents::get_from_graph(&author_id, post_id).await?,
+            post_store.parents(&author_id, post_id).await?,
             edges_before,
             "{case}"
         );
@@ -358,7 +361,9 @@ async fn test_edit_that_keeps_the_parent_edges_is_accepted() -> Result<()> {
             &short_reply("Watcher:EditChangesParent:Keep:UrlReply", url.clone()),
         )
         .await?;
-    let url_parent = PostParents::get_from_graph(&author_id, &url_reply_id)
+    let post_store = PostStore::process_wide()?;
+    let url_parent = post_store
+        .parents(&author_id, &url_reply_id)
         .await?
         .expect("the URL reply is in the graph")
         .replied_resource;
@@ -403,7 +408,8 @@ async fn test_edit_that_keeps_the_parent_edges_is_accepted() -> Result<()> {
         assert_eq!(edge_keys(&author_id, post_id).await?, edges, "{case}");
     }
     assert_eq!(
-        PostParents::get_from_graph(&author_id, &url_reply_id)
+        post_store
+            .parents(&author_id, &url_reply_id)
             .await?
             .unwrap()
             .replied_resource,

@@ -1,5 +1,5 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
-use nexus_common::models::post::{Bookmark, PostCounts, PostDetails, PostRelationships, PostView};
+use nexus_common::models::post::PostStore;
 use setup::run_setup;
 use std::time::Duration;
 use tokio::runtime::Runtime;
@@ -18,12 +18,14 @@ fn bench_get_post_by_id(c: &mut Criterion) {
     let viewer_id = "y4euc58gnmxun9wo87gwmanu6kztt9pgw1zz1yp1azp7trrsjamy";
     let rt = Runtime::new().unwrap();
 
+    let posts = PostStore::process_wide().unwrap();
     c.bench_with_input(
         BenchmarkId::new("get_post_by_id", post_id),
         &post_id,
         |b, &id| {
             b.to_async(&rt).iter(|| async {
-                let post = PostView::get_by_id(author_id, id, Some(viewer_id), None, None)
+                let post = posts
+                    .view(author_id, id, Some(viewer_id), None, None)
                     .await
                     .unwrap();
                 std::hint::black_box(post);
@@ -45,12 +47,13 @@ fn bench_get_post_details_by_id(c: &mut Criterion) {
     let post_id = "2ZCW1TGR5BKG0";
     let rt = Runtime::new().unwrap();
 
+    let posts = PostStore::process_wide().unwrap();
     c.bench_with_input(
         BenchmarkId::new("get_post_details_by_id", post_id),
         &post_id,
         |b, &id| {
             b.to_async(&rt).iter(|| async {
-                let post = PostDetails::get_by_id(author_id, id).await.unwrap();
+                let post = posts.details(author_id, id).await.unwrap();
                 std::hint::black_box(post);
             });
         },
@@ -68,12 +71,13 @@ fn bench_get_post_details_from_graph(c: &mut Criterion) {
     let post_id = "2ZCW1TGR5BKG0";
     let rt = Runtime::new().unwrap();
 
+    let posts = PostStore::process_wide().unwrap();
     c.bench_with_input(
         BenchmarkId::new("get_post_details_from_graph", post_id),
         &post_id,
         |b, &id| {
             b.to_async(&rt).iter(|| async {
-                let post = PostDetails::get_from_graph(author_id, id).await.unwrap();
+                let post = posts.stored_details(author_id, id).await.unwrap();
                 std::hint::black_box(post);
             });
         },
@@ -93,12 +97,13 @@ fn bench_get_post_counts_by_id(c: &mut Criterion) {
     let post_id = "2ZCW1TGR5BKG0";
     let rt = Runtime::new().unwrap();
 
+    let posts = PostStore::process_wide().unwrap();
     c.bench_with_input(
         BenchmarkId::new("get_post_counts_by_id", post_id),
         &post_id,
         |b, &id| {
             b.to_async(&rt).iter(|| async {
-                let post = PostCounts::get_by_id(author_id, id).await.unwrap();
+                let post = posts.counts(author_id, id).await.unwrap();
                 std::hint::black_box(post);
             });
         },
@@ -116,12 +121,13 @@ fn bench_get_post_counts_from_graph(c: &mut Criterion) {
     let post_id = "2ZCW1TGR5BKG0";
     let rt = Runtime::new().unwrap();
 
+    let posts = PostStore::process_wide().unwrap();
     c.bench_with_input(
         BenchmarkId::new("get_post_counts_from_graph", post_id),
         &post_id,
         |b, &id| {
             b.to_async(&rt).iter(|| async {
-                let post = PostCounts::get_from_graph(author_id, id).await.unwrap();
+                let post = posts.stored_counts(author_id, id).await.unwrap();
                 std::hint::black_box(post);
             });
         },
@@ -142,12 +148,14 @@ fn bench_get_post_bookmark_by_id(c: &mut Criterion) {
     let rt = Runtime::new().unwrap();
     let viewer_id = "y4euc58gnmxun9wo87gwmanu6kztt9pgw1zz1yp1azp7trrsjamy";
 
+    let posts = PostStore::process_wide().unwrap();
     c.bench_with_input(
         BenchmarkId::new("get_post_bookmark_by_id", post_id),
         &post_id,
         |b, &id| {
             b.to_async(&rt).iter(|| async {
-                let post = Bookmark::get_by_id(author_id, id, Some(viewer_id))
+                let post = posts
+                    .bookmark(author_id, id, Some(viewer_id))
                     .await
                     .unwrap();
                 std::hint::black_box(post);
@@ -168,12 +176,14 @@ fn bench_get_post_bookmark_from_graph(c: &mut Criterion) {
     let viewer_id = "y4euc58gnmxun9wo87gwmanu6kztt9pgw1zz1yp1azp7trrsjamy";
     let rt = Runtime::new().unwrap();
 
+    let posts = PostStore::process_wide().unwrap();
     c.bench_with_input(
         BenchmarkId::new("get_post_bookmark_from_graph", post_id),
         &post_id,
         |b, &id| {
             b.to_async(&rt).iter(|| async {
-                let post = Bookmark::get_from_graph(author_id, id, viewer_id)
+                let post = posts
+                    .stored_bookmark(author_id, id, viewer_id)
                     .await
                     .unwrap();
                 std::hint::black_box(post);
@@ -195,12 +205,13 @@ fn bench_get_post_relationships_by_id(c: &mut Criterion) {
     let post_id = "2ZCW1TGR5BKG0";
     let rt = Runtime::new().unwrap();
 
+    let posts = PostStore::process_wide().unwrap();
     c.bench_with_input(
         BenchmarkId::new("get_post_relationships_by_id", post_id),
         &post_id,
         |b, &id| {
             b.to_async(&rt).iter(|| async {
-                let post = PostRelationships::get_by_id(author_id, id).await.unwrap();
+                let post = posts.relationships(author_id, id).await.unwrap();
                 std::hint::black_box(post);
             });
         },
@@ -218,14 +229,13 @@ fn bench_get_post_relationships_from_graph(c: &mut Criterion) {
     let post_id = "2ZCW1TGR5BKG0";
     let rt = Runtime::new().unwrap();
 
+    let posts = PostStore::process_wide().unwrap();
     c.bench_with_input(
         BenchmarkId::new("get_post_relationships_from_graph", post_id),
         &post_id,
         |b, &id| {
             b.to_async(&rt).iter(|| async {
-                let post = PostRelationships::get_from_graph(author_id, id)
-                    .await
-                    .unwrap();
+                let post = posts.stored_relationships(author_id, id).await.unwrap();
                 std::hint::black_box(post);
             });
         },

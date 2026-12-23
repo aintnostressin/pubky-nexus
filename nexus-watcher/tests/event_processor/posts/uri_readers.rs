@@ -5,7 +5,7 @@ use crate::event_processor::utils::watcher::{generate_post_id, HomeserverHashIdP
 use anyhow::Result;
 use chrono::Utc;
 use nexus_common::models::notification::{Notification, NotificationBody, PostChangedSource};
-use nexus_common::models::post::PostRelationships;
+use nexus_common::models::post::PostStore;
 use nexus_common::models::tag::TagStore;
 use nexus_common::types::Pagination;
 use pubky::Keypair;
@@ -106,13 +106,16 @@ async fn test_relationship_parents_return_parent_stored_uri() -> Result<()> {
     let stored = stored_uri(&author_id, &generate_post_id());
     set_post_uri(&author_id, &post_id, Some(&stored)).await?;
 
-    let replied = PostRelationships::get_from_graph(&author_id, &reply_id)
+    let posts = PostStore::process_wide()?;
+    let replied = posts
+        .stored_relationships(&author_id, &reply_id)
         .await?
         .and_then(|rel| rel.replied)
         .expect("reply parent");
     assert_eq!(replied, stored);
 
-    let reposted = PostRelationships::get_from_graph(&author_id, &repost_id)
+    let reposted = posts
+        .stored_relationships(&author_id, &repost_id)
         .await?
         .and_then(|rel| rel.reposted)
         .expect("repost parent");
@@ -163,11 +166,14 @@ async fn test_put_parents_written_non_canonically_store_parent_stored_uri() -> R
     });
     let (repost_id, repost_path) = test.create_post(&replier_kp, &repost).await?;
 
-    let replied = PostRelationships::get_from_index(&replier_id, &reply_id)
+    let posts = PostStore::process_wide()?;
+    let replied = posts
+        .cached_relationships(&replier_id, &reply_id)
         .await?
         .and_then(|rel| rel.replied);
     assert_eq!(replied.as_ref(), Some(&stored), "Redis reply parent");
-    let reposted = PostRelationships::get_from_index(&replier_id, &repost_id)
+    let reposted = posts
+        .cached_relationships(&replier_id, &repost_id)
         .await?
         .and_then(|rel| rel.reposted);
     assert_eq!(reposted.as_ref(), Some(&stored), "Redis repost parent");
@@ -439,8 +445,11 @@ async fn test_reply_delete_finds_parent_stored_under_another_address() -> Result
         Some(&stored_uri(&author_id, &post_id)),
     )
     .await?;
+    let posts = PostStore::process_wide()?;
     // As on a retry: a first attempt removed the gate, then failed
-    PostRelationships::delete(&replier_id, &reply_id).await?;
+    posts
+        .del_cached_relationships(&replier_id, &reply_id)
+        .await?;
 
     test.cleanup_post(&replier_kp, &reply_path).await?;
 

@@ -7,8 +7,8 @@
 use super::utils::{collection_post_with_items, resource_key, short_post, test_user};
 use crate::event_processor::utils::watcher::{generate_post_id, WatcherTest};
 use anyhow::Result;
-use nexus_common::db::{exec_single_row, queries, PubkyClientResult, RedisOps};
-use nexus_common::models::post::PostDetails;
+use nexus_common::db::{exec_single_row, queries, PubkyClientResult};
+use nexus_common::models::post::PostStore;
 use nexus_common::models::user::{PkdnsHomeserverResolver, PkdnsRecord, UserIngestor, UserStore};
 use nexus_common::utils::test_utils::{
     fail_references, random_pubky_id, signed_packet_naming, ReferenceFault,
@@ -290,12 +290,15 @@ async fn a_collection_put_looks_up_item_authors_when_a_later_step_fails_and_afte
         "the retry of the edit finds no change"
     );
 
+    let posts = PostStore::process_wide()?;
     // The post's details lost, as after an attempt that stopped before its index writes: the
     // PUT that writes them back looks each item author up again
-    PostDetails::remove_from_index_multiple_json(&[&[author.as_str(), id.as_str()]]).await?;
+    posts
+        .drop_cached_details_of_many(&[&[author.as_str(), id.as_str()]])
+        .await?;
     put(&id, &edited).await?;
     assert!(
-        PostDetails::get_from_index(&author, &id).await?.is_some(),
+        posts.cached_details(&author, &id).await?.is_some(),
         "the recovery wrote the details back"
     );
     assert_eq!(

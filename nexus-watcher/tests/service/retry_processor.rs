@@ -23,7 +23,7 @@ use nexus_common::db::{exec_single_row, queries};
 use nexus_common::models::event::EventLine;
 use nexus_common::models::file::FileStore;
 use nexus_common::models::homeserver::Homeserver;
-use nexus_common::models::post::{PostCounts, PostDetails};
+use nexus_common::models::post::PostStore;
 use nexus_common::models::user::{Epoch, UserDetails, UserIngestor, UserStore};
 use nexus_common::utils::test_utils::{default_ingestor_tests, random_pubky_id};
 use nexus_watcher::errors::EventProcessorError;
@@ -545,7 +545,9 @@ impl MappedUsersPost {
 
     /// Whether the post is indexed and whether its entry is still queued; removes the user.
     async fn outcome(self) -> Result<(bool, bool)> {
-        let indexed = PostDetails::get_from_graph(&self.user_id, &self.post_id)
+        let posts = PostStore::process_wide()?;
+        let indexed = posts
+            .stored_details(&self.user_id, &self.post_id)
             .await?
             .is_some();
         let queued = self
@@ -1853,10 +1855,9 @@ async fn test_gated_entry_is_removed_and_nothing_indexed() -> Result<()> {
         store.get(&IndexKey::for_uri(&event_uri)).await?.is_none(),
         "Ignored entry must be removed from the queue"
     );
+    let posts = PostStore::process_wide()?;
     assert!(
-        PostDetails::get_from_graph(&user_id, &post_id)
-            .await?
-            .is_none(),
+        posts.stored_details(&user_id, &post_id).await?.is_none(),
         "Ignored entry must index nothing"
     );
 
@@ -1934,10 +1935,9 @@ async fn test_social_v1_entry_of_a_v0_user_is_removed_and_nothing_indexed() -> R
         store.get(&IndexKey::for_uri(&event_uri)).await?.is_none(),
         "Ignored entry must be removed from the queue"
     );
+    let posts = PostStore::process_wide()?;
     assert!(
-        PostDetails::get_from_graph(&user_id, &post_id)
-            .await?
-            .is_none(),
+        posts.stored_details(&user_id, &post_id).await?.is_none(),
         "Ignored entry must index nothing"
     );
 
@@ -2389,6 +2389,7 @@ async fn test_a_profile_the_fetch_cannot_index_leaves_a_v1_user_with_the_previou
     setup().await?;
     let user_store = UserStore::process_wide()?;
 
+    let posts = PostStore::process_wide()?;
     for (case, body) in [
         ("a 404", None),
         ("an invalid profile", Some(b"not json".to_vec())),
@@ -2451,9 +2452,7 @@ async fn test_a_profile_the_fetch_cannot_index_leaves_a_v1_user_with_the_previou
             .await
             .unwrap_or_else(|e| panic!("{case}: an ignored post must not fail the batch: {e}"));
         assert!(
-            PostDetails::get_from_graph(&user_id, &post_id)
-                .await?
-                .is_none(),
+            posts.stored_details(&user_id, &post_id).await?.is_none(),
             "{case}: a v1 user's pubky.app post is ignored"
         );
         assert!(store.get(&IndexKey::for_uri(&post_uri)).await?.is_none());
@@ -2576,7 +2575,9 @@ async fn content_snapshot(
         .counts(user_id)
         .await?
         .expect("the user has counts");
-    let (post_counts, _) = PostCounts::get_from_graph(user_id, post_id)
+    let posts = PostStore::process_wide()?;
+    let (post_counts, _) = posts
+        .stored_counts(user_id, post_id)
         .await?
         .expect("the post has counts");
     let file = FileStore::new(get_neo4j_graph()?)
@@ -3234,8 +3235,10 @@ async fn test_a_social_v1_write_behind_a_failed_flip_is_held_and_indexed_once_th
         held.next_retry_at >= now + MISSING_DEP_MS,
         "the write is queued with the dependency class"
     );
+    let posts = PostStore::process_wide()?;
     assert!(
-        PostDetails::get_from_graph(&user_id, &new_post_id)
+        posts
+            .stored_details(&user_id, &new_post_id)
             .await?
             .is_none(),
         "the held write indexes nothing while the user is v0"
@@ -3355,10 +3358,9 @@ async fn test_deferred_dels_are_ignored_and_leave_the_queue_once_the_flip_lands(
         Some(v1_post_uri_builder(user_id.clone(), post_id.clone()).as_str()),
         "the internal migration moved the post to its v1 address"
     );
+    let posts = PostStore::process_wide()?;
     assert!(
-        PostDetails::get_from_graph(&user_id, &post_id)
-            .await?
-            .is_some(),
+        posts.stored_details(&user_id, &post_id).await?.is_some(),
         "the retried DELs must leave the post in place"
     );
     for uri in [&flip_uri, &post_uri, &profile_uri] {
@@ -3438,10 +3440,9 @@ async fn assert_held_del_left_the_post(
             .is_some(),
         "the flip stays queued"
     );
+    let posts = PostStore::process_wide()?;
     assert!(
-        PostDetails::get_from_graph(user_id, post_id)
-            .await?
-            .is_some(),
+        posts.stored_details(user_id, post_id).await?.is_some(),
         "the held DEL must leave the post readable"
     );
     assert_eq!(
@@ -3560,10 +3561,9 @@ async fn test_pubky_app_del_of_a_v0_user_without_a_queued_flip_is_handled() -> R
         holding_the_post,
     )
     .await?;
+    let posts = PostStore::process_wide()?;
     assert!(
-        PostDetails::get_from_graph(&user_id, &post_id)
-            .await?
-            .is_some(),
+        posts.stored_details(&user_id, &post_id).await?.is_some(),
         "the post must be indexed before its DEL"
     );
     // Its DEL, read from a homeserver that holds the post no more: one that still held it
@@ -3579,9 +3579,7 @@ async fn test_pubky_app_del_of_a_v0_user_without_a_queued_flip_is_handled() -> R
         .expect("a handled DEL must not fail the batch");
 
     assert!(
-        PostDetails::get_from_graph(&user_id, &post_id)
-            .await?
-            .is_none(),
+        posts.stored_details(&user_id, &post_id).await?.is_none(),
         "the DEL must delete the post"
     );
     assert!(
@@ -3629,6 +3627,7 @@ async fn test_del_is_applied_unless_a_put_indexes_what_its_path_holds() -> Resul
         ("nothing", None, handled, deleted),
     ];
 
+    let posts = PostStore::process_wide()?;
     for (held, answer, is_handled, is_kept) in cases {
         let user = random_pubky_id();
         let user_id = user.to_string();
@@ -3658,9 +3657,7 @@ async fn test_del_is_applied_unless_a_put_indexes_what_its_path_holds() -> Resul
         let result = retrieve_and_handle_event_line(&del, &hs_id, handler).await;
 
         assert_eq!(result.is_ok(), is_handled, "{held}: {result:?}");
-        let post_kept = PostDetails::get_from_graph(&user_id, &post_id)
-            .await?
-            .is_some();
+        let post_kept = posts.stored_details(&user_id, &post_id).await?.is_some();
         assert_eq!(post_kept, is_kept, "{held}");
         let fetches = client.fetched_from().await;
         let from_the_deliverer = (Some(hs_id.to_string()), post_uri.clone());
@@ -3785,6 +3782,7 @@ async fn test_del_whose_homeserver_cannot_say_is_applied_at_its_retry_limit() ->
         (MAX_RETRIES, deleted, None),
     ];
 
+    let posts = PostStore::process_wide()?;
     for (retry_count, is_kept, queued_at) in cases {
         let user = random_pubky_id();
         let user_id = user.to_string();
@@ -3822,9 +3820,7 @@ async fn test_del_whose_homeserver_cannot_say_is_applied_at_its_retry_limit() ->
         );
         processor.run_internal().await?;
 
-        let post_kept = PostDetails::get_from_graph(&user_id, &post_id)
-            .await?
-            .is_some();
+        let post_kept = posts.stored_details(&user_id, &post_id).await?.is_some();
         assert_eq!(post_kept, is_kept, "after {retry_count} attempts");
         let entry = store.get(&IndexKey::for_uri(&post_uri)).await?;
         assert_eq!(

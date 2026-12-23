@@ -5,11 +5,11 @@
 use crate::models::{PostId, PubkyId};
 use crate::routes::v0::endpoints::POST_BOOKMARK_ROUTE;
 use crate::routes::v0::post::view::PostPath;
-use crate::routes::Path;
-use crate::routes::Query;
+use crate::routes::{Path, Query};
 use crate::{Error, Result};
+use axum::extract::State;
 use axum::Json;
-use nexus_common::models::post::Bookmark;
+use nexus_common::models::post::{Bookmark, PostStore};
 use serde::Deserialize;
 use tracing::debug;
 
@@ -37,6 +37,7 @@ pub struct PostQuery {
     )
 )]
 pub async fn post_bookmark_handler(
+    State(post_store): State<PostStore>,
     Path(PostPath { author_id, post_id }): Path<PostPath>,
     Query(query): Query<PostQuery>,
 ) -> Result<Json<Bookmark>> {
@@ -45,7 +46,10 @@ pub async fn post_bookmark_handler(
         author_id, post_id, query.viewer_id,
     );
 
-    match Bookmark::get_by_id(&author_id, &post_id, query.viewer_id.as_deref()).await? {
+    match post_store
+        .bookmark(&author_id, &post_id, query.viewer_id.as_deref())
+        .await?
+    {
         Some(post) => Ok(Json(post)),
         None => Err(Error::post_not_found(author_id, post_id)),
     }

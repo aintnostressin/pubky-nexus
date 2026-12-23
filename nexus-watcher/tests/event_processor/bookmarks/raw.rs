@@ -5,7 +5,7 @@ use crate::event_processor::{
 };
 use anyhow::Result;
 use nexus_common::models::event::EventLine;
-use nexus_common::models::post::{Bookmark, PostStream};
+use nexus_common::models::post::{PostStore, PostStream};
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{
     post_uri_builder, traits::HashId, PubkyAppBookmark, PubkyAppPost, PubkyAppUser,
@@ -83,7 +83,9 @@ async fn test_homeserver_bookmark() -> Result<()> {
     );
     assert!(result_bookmarks.last_post_score.is_some());
 
-    let exist_bookmark = Bookmark::get_from_index(&user_id, &post_id, &user_id)
+    let post_store = PostStore::process_wide()?;
+    let exist_bookmark = post_store
+        .cached_bookmark(&user_id, &post_id, &user_id)
         .await
         .unwrap();
     assert!(exist_bookmark.is_some(), "The bookmark has to be indexed");
@@ -146,10 +148,13 @@ async fn test_bookmark_put_again_keeps_indexed_at_and_order() -> Result<()> {
         .await?
         .indexed_at;
 
+    let post_store = PostStore::process_wide()?;
     // The first bookmark's PUT again, through the homeserver. Its index entries are removed
     // first, as if the first attempt had failed before writing them: the repeat must write
     // them back.
-    Bookmark::del_from_index(&user_id, &first_post_id, &user_id).await?;
+    post_store
+        .del_bookmark_from_index(&user_id, &first_post_id, &user_id)
+        .await?;
     test.put(&user_kp, &first_bookmark_path, bookmark_of(&first_post_id))
         .await?;
 
@@ -162,7 +167,8 @@ async fn test_bookmark_put_again_keeps_indexed_at_and_order() -> Result<()> {
 
     // INDEX_OP: the index is written back with that time, so the user's bookmarks keep their
     // order
-    let bookmark_in_index = Bookmark::get_from_index(&user_id, &first_post_id, &user_id)
+    let bookmark_in_index = post_store
+        .cached_bookmark(&user_id, &first_post_id, &user_id)
         .await?
         .expect("The bookmark has to be indexed");
     assert_eq!(bookmark_in_index.indexed_at, first_indexed_at);

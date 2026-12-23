@@ -1,10 +1,10 @@
-use crate::db::kv::RedisResult;
-use crate::db::{fetch_row_from_graph, queries, GraphResult, RedisOps};
+use super::PostStore;
+use crate::db::{queries, RedisOps};
 use crate::models::error::ModelResult;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use super::PostStream;
+const POST_COUNTS_PREFIX: &str = "Post:Counts";
 
 /// Backstop TTL for the read-through cache, in case an invalidation is ever missed.
 const POST_COUNTS_TTL_SECS: i64 = 600;
@@ -23,18 +23,19 @@ pub struct PostCounts {
     pub collections: u32,
 }
 
+// A shipped migration writes the cached counts through this.
 impl RedisOps for PostCounts {}
 
-impl PostCounts {
-    /// Retrieves counts by user ID, first trying to get from Redis, then from Neo4j if not found.
-    pub async fn get_by_id(author_id: &str, post_id: &str) -> ModelResult<Option<PostCounts>> {
-        match Self::get_from_index(author_id, post_id).await? {
+impl PostStore {
+    /// The post's counts, from Redis or, on a miss, from Neo4j.
+    pub async fn counts(&self, author_id: &str, post_id: &str) -> ModelResult<Option<PostCounts>> {
+        match self.cached_counts(author_id, post_id).await? {
             Some(counts) => Ok(Some(counts)),
             None => {
-                let graph_response = Self::get_from_graph(author_id, post_id).await?;
+                let graph_response = self.stored_counts(author_id, post_id).await?;
                 if let Some((post_counts, _is_reply)) = graph_response {
-                    // Cache miss: populate from the graph via cache_json (JSON only).
-                    post_counts.cache_json(author_id, post_id).await?;
+                    // Cache miss: the JSON only, not the engagement set.
+                    self.cache_counts(&post_counts, author_id, post_id).await?;
                     return Ok(Some(post_counts));
                 }
                 Ok(None)
@@ -42,17 +43,22 @@ impl PostCounts {
         }
     }
 
-    pub async fn get_from_index(author_id: &str, post_id: &str) -> RedisResult<Option<PostCounts>> {
-        Self::try_from_index_json(&[author_id, post_id], None).await
+    pub async fn cached_counts(
+        &self,
+        author_id: &str,
+        post_id: &str,
+    ) -> ModelResult<Option<PostCounts>> {
+        self.cached(POST_COUNTS_PREFIX, &[author_id, post_id]).await
     }
 
     /// Retrieves the counts from Neo4j.
-    pub async fn get_from_graph(
+    pub async fn stored_counts(
+        &self,
         author_id: &str,
         post_id: &str,
-    ) -> GraphResult<Option<(PostCounts, bool)>> {
+    ) -> ModelResult<Option<(PostCounts, bool)>> {
         let query = queries::get::post_counts(author_id, post_id);
-        let maybe_row = fetch_row_from_graph(query).await?;
+        let maybe_row = self.graph.fetch_row(query).await?;
 
         if let Some(row) = maybe_row {
             let post_exists: bool = row.get("exists").unwrap_or(false);
@@ -66,47 +72,53 @@ impl PostCounts {
         Ok(None)
     }
 
-    pub async fn put_to_index(
+    pub async fn index_counts(
         &self,
+        counts: &PostCounts,
         author_id: &str,
         post_id: &str,
         is_reply: bool,
-    ) -> RedisResult<()> {
-        self.cache_json(author_id, post_id).await?;
+    ) -> ModelResult<()> {
+        self.cache_counts(counts, author_id, post_id).await?;
 
         // Skip the global engagement sorted set for replies. They're tracked
         // via POST_REPLIES sets instead.
         if !is_reply {
-            PostStream::add_to_engagement_sorted_set(self, author_id, post_id).await?;
+            self.add_to_engagement(counts, author_id, post_id).await?;
         }
         Ok(())
     }
 
-    /// JSON-only cache write (with TTL). Unlike `put_to_index` it never seeds the
+    /// JSON-only cache write (with TTL). Unlike [`Self::index_counts`] it never seeds the
     /// engagement sorted set, so it is safe to call on every cache-miss read.
-    pub async fn cache_json(&self, author_id: &str, post_id: &str) -> RedisResult<()> {
-        self.put_index_json(&[author_id, post_id], None, Some(POST_COUNTS_TTL_SECS))
+    async fn cache_counts(
+        &self,
+        counts: &PostCounts,
+        author_id: &str,
+        post_id: &str,
+    ) -> ModelResult<()> {
+        let ttl = Some(POST_COUNTS_TTL_SECS);
+        self.cache_json(POST_COUNTS_PREFIX, &[author_id, post_id], counts, ttl)
             .await
     }
 
     /// Invalidates the cached counts JSON so the next read recomputes from the
     /// graph (read-your-writes). Does NOT touch the engagement sorted set.
-    pub async fn invalidate(index_key: &[&str]) -> RedisResult<()> {
-        Self::remove_from_index_multiple_json(&[index_key]).await
+    pub async fn invalidate_counts(&self, index_key: &[&str]) -> ModelResult<()> {
+        self.drop_cached(POST_COUNTS_PREFIX, index_key).await
     }
 
-    /// Same as [`Self::invalidate`] for many posts in one round trip.
-    pub async fn invalidate_many(index_keys: &[&[&str]]) -> RedisResult<()> {
-        // Redis rejects DEL with no keys.
-        if index_keys.is_empty() {
-            return Ok(());
-        }
-        Self::remove_from_index_multiple_json(index_keys).await
+    /// Same as [`Self::invalidate_counts`] for many posts in one round trip.
+    pub async fn invalidate_counts_of_many(&self, index_keys: &[&[&str]]) -> ModelResult<()> {
+        self.drop_cached_many(POST_COUNTS_PREFIX, index_keys).await
     }
 
-    pub async fn reindex(author_id: &str, post_id: &str) -> ModelResult<()> {
-        match Self::get_from_graph(author_id, post_id).await? {
-            Some((counts, is_reply)) => counts.put_to_index(author_id, post_id, is_reply).await?,
+    pub async fn reindex_counts(&self, author_id: &str, post_id: &str) -> ModelResult<()> {
+        match self.stored_counts(author_id, post_id).await? {
+            Some((counts, is_reply)) => {
+                self.index_counts(&counts, author_id, post_id, is_reply)
+                    .await?
+            }
             None => tracing::error!(
                 "{}:{} Could not found post counts in the graph",
                 author_id,
@@ -116,16 +128,18 @@ impl PostCounts {
         Ok(())
     }
 
-    pub async fn delete(
+    pub async fn del_counts_from_index(
+        &self,
         author_id: &str,
         post_id: &str,
         remove_from_feeds: bool,
-    ) -> RedisResult<()> {
+    ) -> ModelResult<()> {
         // Delete user_details on Redis
-        Self::remove_from_index_multiple_json(&[&[author_id, post_id]]).await?;
+        self.drop_cached(POST_COUNTS_PREFIX, &[author_id, post_id])
+            .await?;
         // Delete the posts that does not have any relationship as might be replies and reposts. Just root posts
         if remove_from_feeds {
-            PostStream::delete_from_engagement_sorted_set(author_id, post_id).await?;
+            self.remove_from_engagement(author_id, post_id).await?;
         }
         Ok(())
     }

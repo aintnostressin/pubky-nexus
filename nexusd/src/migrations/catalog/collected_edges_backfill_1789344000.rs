@@ -3,10 +3,10 @@ use std::time::Instant;
 use tracing::{info, warn};
 
 use crate::migrations::manager::Migration;
-use nexus_common::models::post::PostKind;
+use nexus_common::models::post::{PostKind, PostStore};
 use nexus_common::{
     db::{fetch_all_rows_from_graph, queries},
-    models::post::{collection_item_keys, sync_collected_edges, PostDetails},
+    models::post::collection_item_keys,
     types::DynError,
 };
 
@@ -39,11 +39,13 @@ impl Migration for CollectedEdgesBackfill1789344000 {
 
         let started = Instant::now();
         let mut processed: u64 = 0;
+        let posts = PostStore::process_wide()?;
         for row in rows {
             let author_id: String = row.get("author_id")?;
             let post_id: String = row.get("post_id")?;
             // Skip what stopped being a collection since the key snapshot.
-            let fresh = PostDetails::get_from_graph(&author_id, &post_id)
+            let fresh = posts
+                .stored_details(&author_id, &post_id)
                 .await?
                 .filter(|(details, _)| details.kind == PostKind::Collection);
             let Some((details, _)) = fresh else {
@@ -56,7 +58,9 @@ impl Migration for CollectedEdgesBackfill1789344000 {
                     continue;
                 }
             };
-            sync_collected_edges(&author_id, &post_id, &items, Some(&details)).await?;
+            posts
+                .sync_collected_edges(&author_id, &post_id, &items, Some(&details))
+                .await?;
 
             processed += 1;
             if processed.is_multiple_of(PROGRESS_LOG_EVERY) {

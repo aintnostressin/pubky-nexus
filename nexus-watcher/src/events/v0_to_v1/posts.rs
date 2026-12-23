@@ -19,7 +19,7 @@ use super::files::FileMap;
 use crate::events::EventProcessorError;
 use nexus_common::db::graph::keyset_scan;
 use nexus_common::db::{exec_single_row, fetch_all_rows_from_graph, queries, GraphError};
-use nexus_common::models::post::{PostDetails, PostRelationships};
+use nexus_common::models::post::PostStore;
 use pubky_social_specs::{post_uri_builder, PubkyId};
 use tracing::debug;
 
@@ -90,8 +90,11 @@ async fn migrate_batch(
     .await?;
 
     let post_ids: Vec<String> = posts.iter().map(|(post_id, _)| post_id.clone()).collect();
-    let details = PostDetails::get_many_from_graph(author_id, &post_ids).await?;
-    PostDetails::put_many_to_index(author_id, details).await?;
+    let post_store = PostStore::process_wide()?;
+    let details = post_store
+        .stored_details_by_ids(author_id, &post_ids)
+        .await?;
+    post_store.cache_details_of_many(author_id, details).await?;
 
     reindex_children_relationships(author_id, &post_ids, batch_size).await
 }
@@ -103,6 +106,7 @@ async fn reindex_children_relationships(
     post_ids: &[String],
     batch_size: usize,
 ) -> Result<(), EventProcessorError> {
+    let post_store = &PostStore::process_wide()?;
     keyset_scan(
         batch_size,
         "migration.posts.children",
@@ -115,7 +119,9 @@ async fn reindex_children_relationships(
             for row in &rows {
                 let child_author_id: String = row.get("author_id").map_err(GraphError::from)?;
                 let child_post_id: String = row.get("post_id").map_err(GraphError::from)?;
-                PostRelationships::reindex(&child_author_id, &child_post_id).await?;
+                post_store
+                    .reindex_relationships(&child_author_id, &child_post_id)
+                    .await?;
                 last_id = Some(child_post_id);
             }
             Ok((rows.len(), last_id))

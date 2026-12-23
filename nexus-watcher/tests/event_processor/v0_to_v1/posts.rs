@@ -18,7 +18,7 @@ use nexus_common::db::{exec_single_row, fetch_key_from_graph};
 use nexus_common::models::event::EventLine;
 use nexus_common::models::notification::{Notification, NotificationBody, PostChangedSource};
 use nexus_common::models::post::search::PostsByTagSearch;
-use nexus_common::models::post::{PostDetails, PostRelationships, PostView, PostsByContentSearch};
+use nexus_common::models::post::{PostStore, PostsByContentSearch};
 use nexus_common::models::user::{Epoch, UserStore};
 use nexus_common::types::Pagination;
 use nexus_watcher::events::retry::{IndexKey, RetryEvent};
@@ -75,8 +75,10 @@ async fn snapshot(
     children: &[(String, String)],
 ) -> Result<serde_json::Value> {
     let mut posts = Vec::new();
+    let post_store = PostStore::process_wide()?;
     for post_id in post_ids {
-        let served = PostView::get_by_id(author_id, post_id, None, None, None)
+        let served = post_store
+            .view(author_id, post_id, None, None, None)
             .await?
             .expect("the post is served");
         posts.push(serde_json::json!({
@@ -89,7 +91,8 @@ async fn snapshot(
     }
     let mut relationships = Vec::new();
     for (child_author_id, child_post_id) in children {
-        let served = PostRelationships::get_by_id(child_author_id, child_post_id)
+        let served = post_store
+            .relationships(child_author_id, child_post_id)
             .await?
             .expect("the child's relationships are served");
         relationships.push(serde_json::json!({
@@ -153,8 +156,10 @@ async fn test_flip_rewrites_the_users_post_addresses() -> Result<()> {
         .await?;
     test.cleanup_post(&author_kp, &deleted_path).await?;
     assert!(find_post_details(&author_id, &deleted_id).await?.deleted);
+    let post_store = PostStore::process_wide()?;
     // Served once before the flip, so the caches hold the old address
-    let before = PostView::get_by_id(&author_id, &post_id, None, None, None)
+    let before = post_store
+        .view(&author_id, &post_id, None, None, None)
         .await?
         .expect("the post is served");
     assert_eq!(before.details.uri, v0_uri);
@@ -176,7 +181,8 @@ async fn test_flip_rewrites_the_users_post_addresses() -> Result<()> {
         find_post_uri(&author_id, &post_id).await,
         Some(v1_uri.clone())
     );
-    let served = PostView::get_by_id(&author_id, &post_id, None, None, None)
+    let served = post_store
+        .view(&author_id, &post_id, None, None, None)
         .await?
         .expect("the post is served");
     assert_eq!(served.details.uri, v1_uri);
@@ -188,21 +194,25 @@ async fn test_flip_rewrites_the_users_post_addresses() -> Result<()> {
         find_post_uri(&author_id, &deleted_id).await,
         Some(deleted_v1_uri.clone())
     );
-    let tombstone = PostDetails::get_by_id(&author_id, &deleted_id)
+    let tombstone = post_store
+        .details(&author_id, &deleted_id)
         .await?
         .expect("the tombstone is served");
     assert!(tombstone.deleted);
     assert_eq!(tombstone.uri, deleted_v1_uri);
 
-    let reply = PostRelationships::get_by_id(&other_id, &reply_id)
+    let reply = post_store
+        .relationships(&other_id, &reply_id)
         .await?
         .expect("the reply's relationships are served");
     assert_eq!(reply.replied.as_deref(), Some(v1_uri.as_str()));
-    let repost = PostRelationships::get_by_id(&other_id, &repost_id)
+    let repost = post_store
+        .relationships(&other_id, &repost_id)
         .await?
         .expect("the repost's relationships are served");
     assert_eq!(repost.reposted.as_deref(), Some(v1_uri.as_str()));
-    let deleted_reply = PostRelationships::get_by_id(&other_id, &deleted_reply_id)
+    let deleted_reply = post_store
+        .relationships(&other_id, &deleted_reply_id)
         .await?
         .expect("the reply's relationships are served");
     assert_eq!(
@@ -465,13 +475,15 @@ async fn test_failed_migration_leaves_v0_and_the_retry_finishes_it() -> Result<(
 
     assert_flipped(&author_id).await;
     assert!(event_line_stored(&line, &test.homeserver_id).await?);
+    let post_store = PostStore::process_wide()?;
     for post_id in [&first_id, &second_id] {
         let expected = v1_post_uri_builder(author_id.clone(), post_id.clone());
         assert_eq!(
             find_post_uri(&author_id, post_id).await,
             Some(expected.clone())
         );
-        let served = PostView::get_by_id(&author_id, post_id, None, None, None)
+        let served = post_store
+            .view(&author_id, post_id, None, None, None)
             .await?
             .expect("the post is served");
         assert_eq!(served.details.uri, expected);
@@ -559,13 +571,16 @@ async fn test_migration_rerun_gives_the_same_result() -> Result<()> {
         .await?
         .attachments
         .is_empty());
-    let served = PostView::get_by_id(&author_id, bare_id, None, None, None)
+    let post_store = PostStore::process_wide()?;
+    let served = post_store
+        .view(&author_id, bare_id, None, None, None)
         .await?
         .expect("the post is served");
     assert!(served.details.attachments.is_empty());
     assert!(has_attachments_property(&author_id, &post_ids[0]).await?);
     for (child_author_id, child_id) in &children {
-        let served = PostRelationships::get_by_id(child_author_id, child_id)
+        let served = post_store
+            .relationships(child_author_id, child_id)
             .await?
             .expect("the child's relationships are served");
         let parent = served.replied.or(served.reposted).expect("a parent");

@@ -1,7 +1,7 @@
 use crate::db::get_redis_conn;
 use crate::db::kv::index::search::ft_create_post_content_index;
-use crate::db::kv::{RedisOps, RedisResult};
-use crate::models::post::PostDetails;
+use crate::db::kv::RedisResult;
+use crate::models::post::POST_DETAILS_PREFIX;
 use deadpool_redis::Connection;
 use tracing::info;
 
@@ -37,7 +37,7 @@ pub async fn setup_cache() -> RedisResult<()> {
 /// Applies the search schema over `conn`. The key prefix is derived from the
 /// type name, so this needs no live connection beyond the one issuing `FT.CREATE`.
 pub(crate) async fn setup_cache_on(conn: &mut Connection) -> RedisResult<()> {
-    let prefix = format!("{}:", PostDetails::prefix().await);
+    let prefix = format!("{}:", POST_DETAILS_PREFIX);
     ft_create_post_content_index(conn, &prefix).await?;
 
     info!("Redis search indexes have been applied successfully");

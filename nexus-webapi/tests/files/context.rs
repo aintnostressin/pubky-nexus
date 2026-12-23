@@ -8,6 +8,7 @@ use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use nexus_common::models::file::FileStore;
 use nexus_common::models::follow::FollowStore;
+use nexus_common::models::post::PostStore;
 use nexus_common::models::tag::TagStore;
 use nexus_common::models::user::{UserIngestor, UserStore, UserStreamStore};
 use nexus_common::services::BootstrapService;
@@ -32,6 +33,9 @@ impl WebApiContext for OnlyFiles {
         &self.0
     }
     fn follow_store(&self) -> &FollowStore {
+        unimplemented!()
+    }
+    fn post_store(&self) -> &PostStore {
         unimplemented!()
     }
     fn tag_store(&self) -> &TagStore {

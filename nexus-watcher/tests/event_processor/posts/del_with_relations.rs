@@ -6,7 +6,7 @@ use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
 use chrono::Utc;
 use nexus_common::models::notification::{Notification, NotificationBody, PostChangedSource};
-use nexus_common::models::post::{PostCounts, PostDetails, PostView};
+use nexus_common::models::post::PostStore;
 use nexus_common::types::Pagination;
 use nexus_common::utils::test_utils::default_ingestor_tests;
 use nexus_watcher::events::handlers;
@@ -56,8 +56,10 @@ async fn test_delete_post_with_relationships() -> Result<()> {
     // Delete the post using the event handler
     test.cleanup_post(&user_kp, &post_path).await?;
 
+    let posts = PostStore::process_wide()?;
     // Post details should still exist, cleared and flagged as deleted
-    let post_details_result = PostDetails::get_by_id(&user_id, &post_id)
+    let post_details_result = posts
+        .details(&user_id, &post_id)
         .await
         .unwrap()
         .expect("Post details still be found after deletion");
@@ -79,14 +81,15 @@ async fn test_delete_post_with_relationships() -> Result<()> {
     assert_eq!(graph_details.content, "", "Graph content should be cleared");
 
     // Attempt to find post counts; should not exist
-    let post_counts_result = PostCounts::get_by_id(&user_id, &post_id).await.unwrap();
+    let post_counts_result = posts.counts(&user_id, &post_id).await.unwrap();
     assert!(
         post_counts_result.is_some(),
         "Post counts should exist after deletion"
     );
 
     // Attempt to get post view; should not exist
-    let post_view = PostView::get_by_id(&user_id, &post_id, None, None, None)
+    let post_view = posts
+        .view(&user_id, &post_id, None, None, None)
         .await
         .unwrap();
     assert!(post_view.is_some(), "Post view should exist after deletion");
@@ -142,7 +145,9 @@ async fn test_delete_empty_repost_with_relationships() -> Result<()> {
 
     test.cleanup_post(&reposter_kp, &repost_path).await?;
 
-    let details = PostDetails::get_by_id(&reposter_id, &repost_id)
+    let posts = PostStore::process_wide()?;
+    let details = posts
+        .details(&reposter_id, &repost_id)
         .await?
         .expect("the bookmarked repost should survive as a tombstone");
     assert!(details.deleted, "Cached repost should be flagged deleted");
@@ -304,8 +309,10 @@ async fn test_post_resurrection() -> Result<()> {
     let revived = short_post("Watcher:PostResurrection:Revived");
     test.put(&author_kp, &post_path, &revived).await?;
 
+    let posts = PostStore::process_wide()?;
     // create_post always writes the flag, so a re-PUT clears it
-    let details = PostDetails::get_by_id(&author_id, &post_id)
+    let details = posts
+        .details(&author_id, &post_id)
         .await?
         .expect("the resurrected post should be indexed");
     assert!(
@@ -371,7 +378,9 @@ async fn test_live_post_with_sentinel_content_is_not_tombstoned() -> Result<()> 
     )
     .await?;
 
-    let details = PostDetails::get_by_id(&author_id, &post_id)
+    let posts = PostStore::process_wide()?;
+    let details = posts
+        .details(&author_id, &post_id)
         .await?
         .expect("the edited post should be indexed");
     assert_eq!(details.content, "[DELETED]");

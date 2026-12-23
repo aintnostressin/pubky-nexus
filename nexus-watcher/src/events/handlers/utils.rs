@@ -1,7 +1,8 @@
 use crate::errors::EventProcessorError;
+use nexus_common::models::post::PostStore;
 use nexus_common::models::{
     error::{ModelError, ModelResult},
-    post::{PostDetails, PostKind, PostRelationships},
+    post::PostKind,
 };
 use std::hash::{BuildHasher, Hash, RandomState};
 use std::sync::LazyLock;
@@ -70,7 +71,8 @@ pub(super) async fn post_relationships_is_reply(
     author_id: &str,
     post_id: &str,
 ) -> Result<bool, EventProcessorError> {
-    match PostRelationships::get_by_id(author_id, post_id).await? {
+    let posts = PostStore::process_wide()?;
+    match posts.relationships(author_id, post_id).await? {
         Some(relationship) => Ok(relationship.replied.is_some()),
         // If the post does not exist, it is treated as a reply to avoid incorrect assumptions
         None => Ok(true),
@@ -79,7 +81,9 @@ pub(super) async fn post_relationships_is_reply(
 
 /// The post's kind; a missing target reads back as `Unknown`.
 pub async fn post_kind(author_id: &str, post_id: &str) -> Result<PostKind, EventProcessorError> {
-    Ok(PostDetails::get_by_id(author_id, post_id)
+    let posts = PostStore::process_wide()?;
+    Ok(posts
+        .details(author_id, post_id)
         .await?
         .map(|details| details.kind)
         .unwrap_or(PostKind::Unknown))

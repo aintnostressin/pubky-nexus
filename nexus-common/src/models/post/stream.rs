@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
 use super::trust_filter::{self, AuthorPost};
-use super::{collection_item_keys, Bookmark, PostCounts, PostDetails, PostKind, PostView};
+use super::{
+    collection_item_keys, Bookmark, PostCounts, PostDetails, PostKind, PostStore, PostView,
+};
 use crate::db::kv::{RedisResult, ScoreAction, SortOrder};
 use crate::db::queries::get::TrustRule;
 use crate::db::{get_neo4j_graph, queries, GraphError, GraphResult, RedisOps};
-use crate::models::error::ModelError;
-use crate::models::error::ModelResult;
+use crate::models::error::{ModelError, ModelResult};
 use crate::models::{follow::FollowStore, post::search::PostsByTagSearch};
 use crate::types::{DomainTrust, Pagination, StreamReach, StreamSorting, WotDepth};
 use futures::stream::{self, StreamExt};
@@ -511,7 +512,10 @@ impl PostStream {
         skip: Option<usize>,
         limit: Option<usize>,
     ) -> ModelResult<PostKeyStream> {
-        let Some(details) = PostDetails::get_by_id(author_id, post_id).await? else {
+        let Some(details) = PostStore::process_wide()?
+            .details(author_id, post_id)
+            .await?
+        else {
             return Ok(PostKeyStream::default());
         };
         if !matches!(details.kind, PostKind::Collection) {
@@ -866,6 +870,7 @@ impl PostStream {
         viewer_id: Option<&str>,
         post_keys: &[String],
     ) -> ModelResult<Option<Self>> {
+        let posts = PostStore::process_wide()?;
         let viewer_id = viewer_id.map(Arc::from);
         let mut handles = Vec::with_capacity(post_keys.len());
 
@@ -877,8 +882,11 @@ impl PostStream {
             let author_id = author_id.to_string();
             let viewer_id = viewer_id.clone();
             let post_id = post_id.to_string();
+            let posts = posts.clone();
             let handle = spawn(async move {
-                PostView::get_by_id(&author_id, &post_id, viewer_id.as_deref(), None, None).await
+                posts
+                    .view(&author_id, &post_id, viewer_id.as_deref(), None, None)
+                    .await
             });
             handles.push(handle);
         }
@@ -892,143 +900,6 @@ impl PostStream {
         }
 
         Ok(Some(Self(post_views)))
-    }
-
-    /// Adds the post to a Redis sorted set using the `indexed_at` timestamp as the score.
-    pub async fn add_to_timeline_sorted_set(details: &PostDetails) -> RedisResult<()> {
-        let element = format!("{}:{}", details.author, details.id);
-        let score = details.indexed_at as f64;
-        trust_filter::add(&POST_TIMELINE_KEY_PARTS, &[(score, element.as_str())]).await
-    }
-
-    /// Adds the post to a Redis sorted set using the `indexed_at` timestamp as the score.
-    pub async fn remove_from_timeline_sorted_set(
-        author_id: &str,
-        post_id: &str,
-    ) -> RedisResult<()> {
-        let element = format!("{author_id}:{post_id}");
-        Self::remove_from_index_sorted_set(None, &POST_TIMELINE_KEY_PARTS, &[element.as_str()])
-            .await
-    }
-
-    /// Adds the post to a Redis sorted set using the `indexed_at` timestamp as the score.
-    pub async fn add_to_per_user_sorted_set(details: &PostDetails) -> RedisResult<()> {
-        let key_parts = [&POST_PER_USER_KEY_PARTS[..], &[details.author.as_str()]].concat();
-        let score = details.indexed_at as f64;
-        Self::put_index_sorted_set(&key_parts, &[(score, details.id.as_str())], None, None).await
-    }
-
-    /// Adds the post to a Redis sorted set using the `indexed_at` timestamp as the score.
-    pub async fn remove_from_per_user_sorted_set(
-        author_id: &str,
-        post_id: &str,
-    ) -> RedisResult<()> {
-        let key_parts = [&POST_PER_USER_KEY_PARTS[..], &[author_id]].concat();
-        Self::remove_from_index_sorted_set(None, &key_parts, &[post_id]).await
-    }
-
-    /// Adds the post response to a Redis sorted set using the `indexed_at` timestamp as the score.
-    pub async fn add_to_post_reply_sorted_set(
-        // parent_user_id: &str,
-        // parent_post_id: &str,
-        parent_post_key_parts: &[&str; 2],
-        author_id: &str,
-        reply_id: &str,
-        indexed_at: i64,
-    ) -> RedisResult<()> {
-        let key_parts = [&POST_REPLIES_PER_POST_KEY_PARTS[..], parent_post_key_parts].concat();
-        let score = indexed_at as f64;
-        let element = format!("{author_id}:{reply_id}");
-        Self::put_index_sorted_set(&key_parts, &[(score, element.as_str())], None, None).await
-    }
-
-    /// Adds the post response to a Redis sorted set using the `indexed_at` timestamp as the score.
-    pub async fn remove_from_post_reply_sorted_set(
-        parent_post_key_parts: &[&str; 2],
-        author_id: &str,
-        reply_id: &str,
-    ) -> RedisResult<()> {
-        let key_parts = [&POST_REPLIES_PER_POST_KEY_PARTS[..], parent_post_key_parts].concat();
-        let element = format!("{author_id}:{reply_id}");
-        Self::remove_from_index_sorted_set(None, &key_parts, &[element.as_str()]).await
-    }
-
-    /// Adds the post to a Redis sorted set of replies per author using the `indexed_at` timestamp as the score.
-    pub async fn add_to_replies_per_user_sorted_set(details: &PostDetails) -> RedisResult<()> {
-        let key_parts = [
-            &POST_REPLIES_PER_USER_KEY_PARTS[..],
-            &[details.author.as_str()],
-        ]
-        .concat();
-        let score = details.indexed_at as f64;
-        Self::put_index_sorted_set(&key_parts, &[(score, details.id.as_str())], None, None).await
-    }
-
-    /// Adds the post to a Redis sorted set using the `indexed_at` timestamp as the score.
-    pub async fn remove_from_replies_per_user_sorted_set(
-        author_id: &str,
-        post_id: &str,
-    ) -> RedisResult<()> {
-        let key_parts = [&POST_REPLIES_PER_USER_KEY_PARTS[..], &[author_id]].concat();
-        Self::remove_from_index_sorted_set(None, &key_parts, &[post_id]).await
-    }
-
-    /// Adds a bookmark to Redis sorted set using the `indexed_at` timestamp as the score.
-    pub async fn add_to_bookmarks_sorted_set(
-        bookmark: &Bookmark,
-        bookmarker_id: &str,
-        post_id: &str,
-        author_id: &str,
-    ) -> RedisResult<()> {
-        let key_parts = [&BOOKMARKS_USER_KEY_PARTS[..], &[bookmarker_id]].concat();
-        let post_key = format!("{author_id}:{post_id}");
-        let score = bookmark.indexed_at as f64;
-        Self::put_index_sorted_set(&key_parts, &[(score, post_key.as_str())], None, None).await
-    }
-
-    /// Remove a bookmark from Redis sorted
-    pub async fn remove_from_bookmarks_sorted_set(
-        bookmarker_id: &str,
-        post_id: &str,
-        author_id: &str,
-    ) -> RedisResult<()> {
-        let key_parts = [&BOOKMARKS_USER_KEY_PARTS[..], &[bookmarker_id]].concat();
-        let post_key = format!("{author_id}:{post_id}");
-        Self::remove_from_index_sorted_set(None, &key_parts, &[&post_key]).await
-    }
-
-    /// Adds the post to a Redis sorted set using the total engagement as the score.
-    pub async fn add_to_engagement_sorted_set(
-        counts: &PostCounts,
-        author_id: &str,
-        post_id: &str,
-    ) -> RedisResult<()> {
-        let element = format!("{author_id}:{post_id}");
-        let score = counts.tags + counts.replies + counts.reposts;
-        let score = score as f64;
-
-        trust_filter::add(
-            &POST_TOTAL_ENGAGEMENT_KEY_PARTS,
-            &[(score, element.as_str())],
-        )
-        .await
-    }
-
-    /// Whether the post is in its author's replies, which holds every reply.
-    pub async fn is_in_author_replies(author_id: &str, post_id: &str) -> RedisResult<bool> {
-        let key_parts = [&POST_REPLIES_PER_USER_KEY_PARTS[..], &[author_id]].concat();
-        Ok(Self::check_sorted_set_member(None, &key_parts, &[post_id])
-            .await?
-            .is_some())
-    }
-
-    pub async fn delete_from_engagement_sorted_set(
-        author_id: &str,
-        post_id: &str,
-    ) -> RedisResult<()> {
-        let post_key = format!("{author_id}:{post_id}");
-        Self::remove_from_index_sorted_set(None, &POST_TOTAL_ENGAGEMENT_KEY_PARTS, &[&post_key])
-            .await
     }
 
     /// The shared sets `post` belongs in, as joined key parts and score, as a full
@@ -1045,19 +916,166 @@ impl PostStream {
             ),
         ]
     }
+}
 
-    pub async fn update_index_score(
+/// The lists a post is in, each a Redis sorted set.
+impl PostStore {
+    /// Adds the post to a Redis sorted set using the `indexed_at` timestamp as the score.
+    pub async fn add_to_timeline(&self, details: &PostDetails) -> ModelResult<()> {
+        let element = format!("{}:{}", details.author, details.id);
+        let score = details.indexed_at as f64;
+        Ok(trust_filter::add(
+            &*self.cache,
+            &POST_TIMELINE_KEY_PARTS,
+            &[(score, element.as_str())],
+        )
+        .await?)
+    }
+
+    /// Adds the post to a Redis sorted set using the `indexed_at` timestamp as the score.
+    pub async fn remove_from_timeline(&self, author_id: &str, post_id: &str) -> ModelResult<()> {
+        let element = format!("{author_id}:{post_id}");
+        self.remove_from_list(&POST_TIMELINE_KEY_PARTS, element.as_str())
+            .await
+    }
+
+    /// Adds the post to a Redis sorted set using the `indexed_at` timestamp as the score.
+    pub async fn add_to_author_posts(&self, details: &PostDetails) -> ModelResult<()> {
+        let key_parts = [&POST_PER_USER_KEY_PARTS[..], &[details.author.as_str()]].concat();
+        let score = details.indexed_at as f64;
+        self.add_to_list(&key_parts, score, details.id.as_str())
+            .await
+    }
+
+    /// Adds the post to a Redis sorted set using the `indexed_at` timestamp as the score.
+    pub async fn remove_from_author_posts(
+        &self,
+        author_id: &str,
+        post_id: &str,
+    ) -> ModelResult<()> {
+        let key_parts = [&POST_PER_USER_KEY_PARTS[..], &[author_id]].concat();
+        self.remove_from_list(&key_parts, post_id).await
+    }
+
+    /// Adds the post response to a Redis sorted set using the `indexed_at` timestamp as the score.
+    pub async fn add_to_post_replies(
+        &self,
+        parent_post_key_parts: &[&str; 2],
+        author_id: &str,
+        reply_id: &str,
+        indexed_at: i64,
+    ) -> ModelResult<()> {
+        let key_parts = [&POST_REPLIES_PER_POST_KEY_PARTS[..], parent_post_key_parts].concat();
+        let score = indexed_at as f64;
+        let element = format!("{author_id}:{reply_id}");
+        self.add_to_list(&key_parts, score, element.as_str()).await
+    }
+
+    /// Adds the post response to a Redis sorted set using the `indexed_at` timestamp as the score.
+    pub async fn remove_from_post_replies(
+        &self,
+        parent_post_key_parts: &[&str; 2],
+        author_id: &str,
+        reply_id: &str,
+    ) -> ModelResult<()> {
+        let key_parts = [&POST_REPLIES_PER_POST_KEY_PARTS[..], parent_post_key_parts].concat();
+        let element = format!("{author_id}:{reply_id}");
+        self.remove_from_list(&key_parts, element.as_str()).await
+    }
+
+    /// Adds the post to a Redis sorted set of replies per author using the `indexed_at` timestamp as the score.
+    pub async fn add_to_author_replies(&self, details: &PostDetails) -> ModelResult<()> {
+        let key_parts = [
+            &POST_REPLIES_PER_USER_KEY_PARTS[..],
+            &[details.author.as_str()],
+        ]
+        .concat();
+        let score = details.indexed_at as f64;
+        self.add_to_list(&key_parts, score, details.id.as_str())
+            .await
+    }
+
+    /// Adds the post to a Redis sorted set using the `indexed_at` timestamp as the score.
+    pub async fn remove_from_author_replies(
+        &self,
+        author_id: &str,
+        post_id: &str,
+    ) -> ModelResult<()> {
+        let key_parts = [&POST_REPLIES_PER_USER_KEY_PARTS[..], &[author_id]].concat();
+        self.remove_from_list(&key_parts, post_id).await
+    }
+
+    /// Adds a bookmark to Redis sorted set using the `indexed_at` timestamp as the score.
+    pub async fn add_to_bookmarks(
+        &self,
+        bookmark: &Bookmark,
+        bookmarker_id: &str,
+        post_id: &str,
+        author_id: &str,
+    ) -> ModelResult<()> {
+        let key_parts = [&BOOKMARKS_USER_KEY_PARTS[..], &[bookmarker_id]].concat();
+        let post_key = format!("{author_id}:{post_id}");
+        let score = bookmark.indexed_at as f64;
+        self.add_to_list(&key_parts, score, post_key.as_str()).await
+    }
+
+    /// Remove a bookmark from Redis sorted
+    pub async fn remove_from_bookmarks(
+        &self,
+        bookmarker_id: &str,
+        post_id: &str,
+        author_id: &str,
+    ) -> ModelResult<()> {
+        let key_parts = [&BOOKMARKS_USER_KEY_PARTS[..], &[bookmarker_id]].concat();
+        let post_key = format!("{author_id}:{post_id}");
+        self.remove_from_list(&key_parts, &post_key).await
+    }
+
+    /// Adds the post to a Redis sorted set using the total engagement as the score.
+    pub async fn add_to_engagement(
+        &self,
+        counts: &PostCounts,
+        author_id: &str,
+        post_id: &str,
+    ) -> ModelResult<()> {
+        let element = format!("{author_id}:{post_id}");
+        let score = counts.tags + counts.replies + counts.reposts;
+        let score = score as f64;
+
+        Ok(trust_filter::add(
+            &*self.cache,
+            &POST_TOTAL_ENGAGEMENT_KEY_PARTS,
+            &[(score, element.as_str())],
+        )
+        .await?)
+    }
+
+    /// Whether the post is in its author's replies, which holds every reply.
+    pub async fn is_in_author_replies(&self, author_id: &str, post_id: &str) -> ModelResult<bool> {
+        let key_parts = [&POST_REPLIES_PER_USER_KEY_PARTS[..], &[author_id]].concat();
+        self.is_in_list(&key_parts, post_id).await
+    }
+
+    pub async fn remove_from_engagement(&self, author_id: &str, post_id: &str) -> ModelResult<()> {
+        let post_key = format!("{author_id}:{post_id}");
+        self.remove_from_list(&POST_TOTAL_ENGAGEMENT_KEY_PARTS, &post_key)
+            .await
+    }
+
+    pub async fn update_engagement_score(
+        &self,
         author_id: &str,
         post_id: &str,
         score_action: ScoreAction,
-    ) -> RedisResult<()> {
+    ) -> ModelResult<()> {
         let post_key_slice = &[author_id, post_id];
-        trust_filter::incr(
+        Ok(trust_filter::incr(
+            &*self.cache,
             &POST_TOTAL_ENGAGEMENT_KEY_PARTS,
             post_key_slice,
             score_action,
         )
-        .await
+        .await?)
     }
 }
 

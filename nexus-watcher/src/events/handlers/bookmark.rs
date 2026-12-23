@@ -1,5 +1,5 @@
 use chrono::Utc;
-use nexus_common::models::post::Bookmark;
+use nexus_common::models::post::PostStore;
 use pubky_social_specs::PubkyId;
 use tracing::debug;
 
@@ -33,8 +33,10 @@ pub async fn sync_put(
     // graph answers with the bookmark it holds: a PUT applied again (a retry, a re-index) keeps
     // the time of the first one.
     let indexed_at = Utc::now().timestamp_millis();
-    let Some(bookmark_details) =
-        Bookmark::put_to_graph(&author_id, &post_id, &user_id, &bookmark_id, indexed_at).await?
+    let post_store = PostStore::process_wide()?;
+    let Some(bookmark_details) = post_store
+        .put_bookmark_to_graph(&author_id, &post_id, &user_id, &bookmark_id, indexed_at)
+        .await?
     else {
         let dependency = vec![format!("{author_id}:posts:{post_id}")];
         return Err(EventProcessorError::MissingDependency { dependency });
@@ -43,8 +45,8 @@ pub async fn sync_put(
     // SAVE TO INDEX
     // Rewritten on a PUT applied again too, to recover an index a failed attempt left
     // unwritten: with the time the graph holds, so the user's bookmarks keep their order.
-    bookmark_details
-        .put_to_index(&author_id, &post_id, &user_id)
+    post_store
+        .index_bookmark(&bookmark_details, &author_id, &post_id, &user_id)
         .await?;
     Ok(())
 }
@@ -56,18 +58,22 @@ pub async fn del(key: ResourceKey) -> Result<(), EventProcessorError> {
 }
 
 pub async fn sync_del(user_id: PubkyId, bookmark_id: String) -> Result<(), EventProcessorError> {
+    let post_store = PostStore::process_wide()?;
     // 1. Read target from graph WITHOUT deleting the edge
-    let Some((post_id, author_id)) =
-        Bookmark::get_target_from_graph(&user_id, &bookmark_id).await?
+    let Some((post_id, author_id)) = post_store.bookmark_target(&user_id, &bookmark_id).await?
     else {
         return Ok(());
     };
 
     // 2. Redis cleanup (idempotent)
-    Bookmark::del_from_index(&user_id, &post_id, &author_id).await?;
+    post_store
+        .del_bookmark_from_index(&user_id, &post_id, &author_id)
+        .await?;
 
     // 3. Graph deletion LAST — ensures data survives for retry if Redis ops fail
-    Bookmark::del_from_graph(&user_id, &bookmark_id).await?;
+    post_store
+        .del_bookmark_from_graph(&user_id, &bookmark_id)
+        .await?;
 
     Ok(())
 }

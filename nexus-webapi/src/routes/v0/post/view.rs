@@ -1,12 +1,12 @@
 use crate::models::{BoundedLimit, PostId, PostViewDetailed, PubkyId};
 use crate::routes::v0::endpoints::POST_ROUTE;
 use crate::routes::v0::version::{versioned_handlers, ApiVersion};
-use crate::routes::Path;
-use crate::routes::Query;
+use crate::routes::{Path, Query};
 use crate::{Error, Result};
 use axum::extract::State;
 use axum::Json;
 use nexus_common::models::file::FileStore;
+use nexus_common::models::post::PostStore;
 use nexus_common::models::tag::TagDetails;
 use serde::Deserialize;
 use tracing::debug;
@@ -34,6 +34,7 @@ pub struct PostViewQuery<V: ApiVersion> {
 /// The one body behind `post_view_handler_v0` and `post_view_handler_v1`: the view in the
 /// version's shape.
 pub async fn post_view<V: ApiVersion>(
+    State(post_store): State<PostStore>,
     State(file_store): State<FileStore>,
     Path(PostPath { author_id, post_id }): Path<PostPath>,
     Query(query): Query<PostViewQuery<V>>,
@@ -47,24 +48,24 @@ pub async fn post_view<V: ApiVersion>(
         query.limit_taggers
     );
     // Avoid by default WoT tags in a Post. We could add as `depth` argument for that specific use case
-    match PostViewDetailed::get_by_id(
-        &author_id,
-        &post_id,
-        query.viewer_id.as_deref(),
-        query.limit_tags.map(|l| l.value()),
-        query.limit_taggers.map(|l| l.value()),
-        query.include_attachment_metadata.into(),
-        &file_store,
-    )
-    .await?
-    {
-        Some(post) => Ok(Json(V::PostView::from(post))),
-        None => Err(Error::post_not_found(author_id, post_id)),
-    }
+    let view = post_store
+        .view(
+            &author_id,
+            &post_id,
+            query.viewer_id.as_deref(),
+            query.limit_tags.map(|l| l.value()),
+            query.limit_taggers.map(|l| l.value()),
+        )
+        .await?
+        .ok_or_else(|| Error::post_not_found(author_id, post_id))?;
+    let include_attachment_metadata = query.include_attachment_metadata.into();
+    let post =
+        PostViewDetailed::from_post_view(view, include_attachment_metadata, &file_store).await?;
+    Ok(Json(V::PostView::from(post)))
 }
 
 versioned_handlers! {
-    post_view_handler_v0 / post_view_handler_v1 => post_view(file_store: State<FileStore>, path: Path<PostPath>, query: Query<shapes::PostViewQuery>) -> shapes::PostView;
+    post_view_handler_v0 / post_view_handler_v1 => post_view(post_store: State<PostStore>, file_store: State<FileStore>, path: Path<PostPath>, query: Query<shapes::PostViewQuery>) -> shapes::PostView;
     #[utoipa::path(
         get,
         path = POST_ROUTE,

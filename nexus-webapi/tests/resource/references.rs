@@ -3,7 +3,7 @@ use anyhow::Result;
 use axum::http::StatusCode;
 use nexus_common::db::{get_neo4j_graph, graph::Query};
 use nexus_common::models::event::resource_changes::ResourceChangeKind;
-use nexus_common::models::post::{PostDetails, PostStream};
+use nexus_common::models::post::{PostDetails, PostStore};
 use nexus_common::models::resource::references;
 use nexus_common::universal_tag::normalize::resource_id;
 use serde_json::{json, Value};
@@ -36,6 +36,7 @@ async fn resource_reference_routes_order_ties_by_author_then_post() -> Result<()
         (first, post_id(1), 2000),
         (second, post_id(3), 3000),
     ];
+    let post_store = PostStore::process_wide()?;
     for (author, id, indexed_at) in &written {
         let uri = format!("pubky://{author}/pub/social/v1/posts/{id}");
         let post = PostDetails {
@@ -49,7 +50,7 @@ async fn resource_reference_routes_order_ties_by_author_then_post() -> Result<()
             lock: None,
             deleted: false,
         };
-        post.put_to_graph(None, None).await?;
+        post_store.put_to_graph(&post, None, None).await?;
         references::sync(
             &post,
             vec![references::reference(
@@ -124,6 +125,7 @@ async fn resource_reference_routes_counts_pagination_and_validation() -> Result<
         )
         .await?;
     let mut ids = vec![];
+    let post_store = PostStore::process_wide()?;
     for (offset, kind) in [
         ResourceChangeKind::Reply,
         ResourceChangeKind::Reply,
@@ -148,7 +150,7 @@ async fn resource_reference_routes_counts_pagination_and_validation() -> Result<
             lock: None,
             deleted: false,
         };
-        post.put_to_graph(None, None).await?;
+        post_store.put_to_graph(&post, None, None).await?;
         references::sync(
             &post,
             vec![references::reference(&author, &uri, &target, kind)?],
@@ -358,8 +360,9 @@ async fn v0_serves_an_untagged_referenced_resource_and_a_url_reply_as_a_reply() 
         })
         .collect();
     let [root, reply] = [&posts[0], &posts[1]];
+    let post_store = PostStore::process_wide()?;
     for post in &posts {
-        post.put_to_graph(None, None).await?;
+        post_store.put_to_graph(post, None, None).await?;
     }
     references::sync(
         reply,
@@ -373,7 +376,9 @@ async fn v0_serves_an_untagged_referenced_resource_and_a_url_reply_as_a_reply() 
     .await?;
     // As the watcher indexes a new post: the graph says which one is a reply.
     for post in &posts {
-        post.put_to_index(&author, None, false, None).await?;
+        post_store
+            .index_details(post, &author, None, false, None)
+            .await?;
     }
 
     let view = get_request(&format!("/v0/resource/{rid}/tags")).await?;
@@ -412,8 +417,12 @@ async fn v0_serves_an_untagged_referenced_resource_and_a_url_reply_as_a_reply() 
 
     references::retract(&author, &reply.id).await?;
     for post in &posts {
-        PostDetails::delete_from_index(&author, &post.id, None).await?;
-        PostStream::remove_from_replies_per_user_sorted_set(&author, &post.id).await?;
+        post_store
+            .del_details_from_index(&author, &post.id, None)
+            .await?;
+        post_store
+            .remove_from_author_replies(&author, &post.id)
+            .await?;
     }
     graph.run(Query::new("v0_untagged_cleanup", "MATCH (u:User {id:$author}) OPTIONAL MATCH (u)-[:AUTHORED]->(p:Post) DETACH DELETE p, u").param("author", author)).await?;
     graph

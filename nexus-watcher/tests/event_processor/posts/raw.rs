@@ -6,7 +6,7 @@ use crate::event_processor::users::utils::find_user_counts;
 use crate::event_processor::utils::watcher::{generate_post_id, WatcherTest};
 use anyhow::Result;
 use nexus_common::models::event::EventLine;
-use nexus_common::models::post::{PostCounts, PostDetails};
+use nexus_common::models::post::{PostCounts, PostDetails, PostStore};
 use pubky::{Keypair, ResourcePath};
 use pubky_social_specs::legacy_v0::{
     traits::HasIdPath, PubkyAppPost, PubkyAppPostKind, PubkyAppUser,
@@ -57,8 +57,10 @@ async fn test_homeserver_put_post_event() -> Result<()> {
     let (_, events_in_redis_after) = EventLine::get_from_index(None, usize::MAX).await.unwrap();
     assert!(events_in_redis_after > events_in_redis_before);
 
+    let post_store = PostStore::process_wide()?;
     //User:Details:user_id:post_id
-    let post_detail_cache: PostDetails = PostDetails::get_from_index(&user_id, &post_id)
+    let post_detail_cache: PostDetails = post_store
+        .cached_details(&user_id, &post_id)
         .await
         .unwrap()
         .expect("The new post detail was not served from Nexus cache");
@@ -96,7 +98,7 @@ async fn test_homeserver_put_post_event() -> Result<()> {
     test.cleanup_post(&user_kp, &post_path).await?;
 
     // // TODO: Impl DEL post. Assert the new post does not exist in Nexus
-    // let result_post = PostView::get_by_id(&user_id, &post_id, None, None, None)
+    // let result_post = post_store.view(&user_id, &post_id, None, None, None)
     //     .await
     //     .unwrap();
 

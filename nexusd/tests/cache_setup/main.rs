@@ -21,9 +21,9 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result};
-use nexus_common::db::{get_redis_conn, kv::clear_redis, reindex, RedisOps};
+use nexus_common::db::{get_redis_conn, kv::clear_redis, reindex};
 use nexus_common::models::post::trust_filter::APPLIED_KEY_PARTS;
-use nexus_common::models::post::PostDetails;
+use nexus_common::models::post::POST_DETAILS_PREFIX;
 use nexus_common::models::user::{
     GLOBAL_INFLUENCERS_CACHE_SIZE, USER_INFLUENCERS_KEY_PARTS, USER_MOSTFOLLOWED_KEY_PARTS,
     USER_SOCIAL_GRAPH_KEY_PARTS,
@@ -89,8 +89,8 @@ async fn clear_redis_recreates_post_content_index() -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("could not initialise the stack: {e:?}"))?;
 
-    // Same derivation as setup_cache, so a rename of PostDetails moves both sides.
-    let prefix = format!("{}:", PostDetails::prefix().await);
+    // Same derivation as setup_cache, so a change of the prefix moves both sides.
+    let prefix = format!("{POST_DETAILS_PREFIX}:");
 
     // Connector init already applied the schema before registering the pool.
     let before = post_content_index_info().await?;

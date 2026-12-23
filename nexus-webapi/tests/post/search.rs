@@ -1,7 +1,7 @@
 use anyhow::Result;
 use axum::http::StatusCode;
 use const_format::concatcp;
-use nexus_common::models::post::PostDetails;
+use nexus_common::models::post::PostStore;
 use nexus_webapi::models::ErrorResponsePayload;
 use nexus_webapi::routes::v0::endpoints::{self, V0_PREFIX};
 use serde_json::Value;
@@ -334,10 +334,12 @@ async fn test_content_search_with_author_is_newest_first() -> Result<()> {
     let results = body.as_array().expect("should be array");
 
     let mut posts = Vec::new();
+    let post_store = PostStore::process_wide()?;
     for r in results {
         let post_key = r["post_key"].as_str().expect("post_key must be a string");
         let (author, post_id) = post_key.split_once(':').expect("author:post_id");
-        let details = PostDetails::get_by_id(author, post_id)
+        let details = post_store
+            .details(author, post_id)
             .await?
             .unwrap_or_else(|| panic!("post '{post_key}' not found"));
         posts.push((details.indexed_at, details.kind.to_string()));
@@ -375,13 +377,15 @@ async fn test_content_search_with_kind_scopes_to_that_kind() -> Result<()> {
         "kind-scoped search for 'post' with kind=video should return at least one result"
     );
 
+    let post_store = PostStore::process_wide()?;
     // Verify every returned post actually has kind=video by looking up its details.
     for r in results.iter() {
         let post_key = r["post_key"].as_str().expect("post_key must be a string");
         let (author, post_id) = post_key
             .split_once(':')
             .expect("post_key must be author:post_id");
-        let details = PostDetails::get_by_id(author, post_id)
+        let details = post_store
+            .details(author, post_id)
             .await?
             .unwrap_or_else(|| panic!("post '{post_key}' not found in index"));
         assert_eq!(
@@ -408,6 +412,7 @@ async fn test_content_search_without_kind_returns_multiple_kinds() -> Result<()>
     );
 
     let mut kinds: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let post_store = PostStore::process_wide()?;
     for r in results.iter() {
         let post_key = match r["post_key"].as_str() {
             Some(pk) => pk,
@@ -417,7 +422,7 @@ async fn test_content_search_without_kind_returns_multiple_kinds() -> Result<()>
             Some(parts) => parts,
             None => continue,
         };
-        if let Some(details) = PostDetails::get_by_id(author, post_id).await? {
+        if let Some(details) = post_store.details(author, post_id).await? {
             kinds.insert(details.kind.to_string());
         }
     }

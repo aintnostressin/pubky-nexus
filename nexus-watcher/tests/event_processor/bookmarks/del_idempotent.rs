@@ -1,8 +1,7 @@
 use super::utils::find_post_bookmark;
-use crate::event_processor::utils::watcher::HomeserverHashIdPath;
-use crate::event_processor::utils::watcher::WatcherTest;
+use crate::event_processor::utils::watcher::{HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
-use nexus_common::models::post::Bookmark;
+use nexus_common::models::post::PostStore;
 use nexus_watcher::events::handlers;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{
@@ -61,25 +60,26 @@ async fn test_bookmark_del_retry_completes_graph_delete() -> Result<()> {
     assert!(find_post_bookmark(&author_id, &post_id, &bookmarker_id)
         .await
         .is_ok());
-    assert!(
-        Bookmark::get_from_index(&author_id, &post_id, &bookmarker_id)
-            .await?
-            .is_some()
-    );
+    let posts = PostStore::process_wide()?;
+    assert!(posts
+        .cached_bookmark(&author_id, &post_id, &bookmarker_id)
+        .await?
+        .is_some());
 
     // Simulate partial completion of a previous sync_del attempt:
     // Redis cleanup succeeded (index removed) but graph delete failed.
-    Bookmark::del_from_index(&bookmarker_id, &post_id, &author_id).await?;
+    posts
+        .del_bookmark_from_index(&bookmarker_id, &post_id, &author_id)
+        .await?;
 
     // Verify simulated state: graph still has edge, Redis is clean
     assert!(find_post_bookmark(&author_id, &post_id, &bookmarker_id)
         .await
         .is_ok());
-    assert!(
-        Bookmark::get_from_index(&author_id, &post_id, &bookmarker_id)
-            .await?
-            .is_none()
-    );
+    assert!(posts
+        .cached_bookmark(&author_id, &post_id, &bookmarker_id)
+        .await?
+        .is_none());
 
     // Retry: call sync_del directly — should complete graph cleanup
     let bookmarker_pubky_id =

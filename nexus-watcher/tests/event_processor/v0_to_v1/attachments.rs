@@ -9,7 +9,7 @@ use crate::event_processor::utils::watcher::{retrieve_and_handle_event_line, Wat
 use anyhow::Result;
 use chrono::Utc;
 use nexus_common::models::notification::Notification;
-use nexus_common::models::post::PostView;
+use nexus_common::models::post::PostStore;
 use nexus_common::types::Pagination;
 use nexus_watcher::events::v0_to_v1;
 use pubky::{Keypair, ResourcePath};
@@ -82,7 +82,9 @@ async fn served_and_stored_attachments(
     author_id: &str,
     post_id: &str,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    let served = PostView::get_by_id(author_id, post_id, None, None, None)
+    let post_store = PostStore::process_wide()?;
+    let served = post_store
+        .view(author_id, post_id, None, None, None)
         .await?
         .expect("the post is served");
     let stored = find_post_details(author_id, post_id).await?;
@@ -239,7 +241,9 @@ async fn test_flip_rewrites_attachments_to_the_migrated_file_addresses() -> Resu
     assert_eq!(served, expected);
     assert_eq!(stored, expected);
 
-    let article = PostView::get_by_id(&author_id, &article_id, None, None, None)
+    let post_store = PostStore::process_wide()?;
+    let article = post_store
+        .view(&author_id, &article_id, None, None, None)
         .await?
         .expect("the article is served");
     assert_eq!(article.details.attachments, vec![shared_v1.clone()]);

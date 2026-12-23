@@ -8,8 +8,7 @@ use super::utils::{
 };
 use crate::event_processor::utils::watcher::{generate_post_id, HomeserverHashIdPath, WatcherTest};
 use anyhow::Result;
-use nexus_common::models::post::PostDetails;
-use nexus_common::models::post::PostKind;
+use nexus_common::models::post::{PostKind, PostStore};
 use pubky::{Keypair, ResourcePath};
 use pubky_social_specs::legacy_v0::{
     post_uri_builder, traits::HasIdPath, PubkyAppBookmark, PubkyAppPost,
@@ -183,7 +182,9 @@ async fn test_collection_soft_delete_uncounts_items() -> Result<()> {
 
     f.test.cleanup_post(&f.kp, &col_path).await?;
 
-    let placeholder = PostDetails::get_by_id(&f.user_id, &col_id)
+    let posts = PostStore::process_wide()?;
+    let placeholder = posts
+        .details(&f.user_id, &col_id)
         .await?
         .expect("soft-deleted placeholder still present");
     assert_eq!(placeholder.kind, PostKind::Short);
@@ -212,10 +213,9 @@ async fn test_curated_item_still_hard_deletes() -> Result<()> {
     let item_a_path: ResourcePath = PubkyAppPost::create_path(&f.item_a).parse()?;
     f.test.cleanup_post(&f.kp, &item_a_path).await?;
 
+    let posts = PostStore::process_wide()?;
     assert!(
-        PostDetails::get_by_id(&f.user_id, &f.item_a)
-            .await?
-            .is_none(),
+        posts.details(&f.user_id, &f.item_a).await?.is_none(),
         "a curated item hard-deletes instead of leaving a placeholder"
     );
     assert_eq!(collections_count(&f, &f.item_b).await, 1);

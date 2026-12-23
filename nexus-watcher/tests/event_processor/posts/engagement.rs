@@ -1,7 +1,7 @@
 use super::utils::{check_member_total_engagement_user_posts, find_post_counts};
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
-use nexus_common::models::post::{PostCounts, PostStream};
+use nexus_common::models::post::PostStore;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{
     post_uri_builder, PubkyAppPost, PubkyAppPostEmbed, PubkyAppPostKind, PubkyAppUser,
@@ -137,9 +137,10 @@ async fn test_post_counts_read_does_not_seed_engagement() -> Result<()> {
         "root post is seeded into the engagement feed at creation"
     );
 
+    let posts = PostStore::process_wide()?;
     // Remove it from the feed, then force a read-through cache miss.
-    PostStream::delete_from_engagement_sorted_set(&user_id, &post_id).await?;
-    PostCounts::invalidate(&[&user_id, &post_id]).await?;
+    posts.remove_from_engagement(&user_id, &post_id).await?;
+    posts.invalidate_counts(&[&user_id, &post_id]).await?;
     let _ = find_post_counts(&user_id, &post_id).await;
 
     assert!(

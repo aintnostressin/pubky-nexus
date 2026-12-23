@@ -57,21 +57,12 @@ impl PostViewDetailed {
         }
     }
 
-    pub async fn get_by_id(
-        author_id: &str,
-        post_id: &str,
-        viewer_id: Option<&str>,
-        limit_tags: Option<usize>,
-        limit_taggers: Option<usize>,
+    /// `view` with its attachments' metadata, or with none when it isn't asked for.
+    pub async fn from_post_view(
+        view: PostView,
         include_attachment_metadata: bool,
         file_store: &FileStore,
-    ) -> Result<Option<Self>> {
-        let Some(view) =
-            PostView::get_by_id(author_id, post_id, viewer_id, limit_tags, limit_taggers).await?
-        else {
-            return Ok(None);
-        };
-
+    ) -> Result<Self> {
         let attachments_metadata = if include_attachment_metadata {
             let attachment_uris = &view.details.attachments;
             fetch_attachment_metadata(attachment_uris, file_store).await?
@@ -79,10 +70,10 @@ impl PostViewDetailed {
             vec![]
         };
 
-        Ok(Some(Self {
+        Ok(Self {
             view,
             attachments_metadata,
-        }))
+        })
     }
 }
 

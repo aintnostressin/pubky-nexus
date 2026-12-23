@@ -8,10 +8,11 @@ use crate::models::{v1, BoundedLimit, BoundedPagination, BoundedSkip, PubkyId, R
 use crate::routes::v0::endpoints::{RESOURCE_EMBEDS_ROUTE, RESOURCE_REPLIES_ROUTE};
 use crate::routes::{Path, Query};
 use crate::{Error, Result};
+use axum::extract::State;
 use axum::Json;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use nexus_common::models::event::resource_changes::ResourceChangeKind;
-use nexus_common::models::post::PostView;
+use nexus_common::models::post::{PostStore, PostView};
 use nexus_common::models::resource::references;
 use serde::Deserialize;
 
@@ -27,6 +28,7 @@ pub struct ReferencesQuery {
 }
 
 async fn read(
+    post_store: &PostStore,
     id: ResourceId,
     query: ReferencesQuery,
     kind: ResourceChangeKind,
@@ -42,6 +44,7 @@ async fn read(
     )
     .await?;
     let posts = post_views(
+        post_store,
         keys,
         query.viewer_id.as_deref(),
         query.limit_tags.as_ref().map(|n| n.value()),
@@ -58,6 +61,7 @@ const PAGE_CONCURRENCY: usize = 8;
 /// page loads [`PAGE_CONCURRENCY`] views at a time, bounded to protect the pool as the post
 /// streams are; a post with no view is left out.
 pub async fn post_views(
+    post_store: &PostStore,
     keys: Vec<(String, String)>,
     viewer_id: Option<&str>,
     limit_tags: Option<usize>,
@@ -65,7 +69,9 @@ pub async fn post_views(
 ) -> Result<Vec<v1::PostView>> {
     let views: Vec<Option<PostView>> = stream::iter(keys)
         .map(|(author, id)| async move {
-            PostView::get_by_id(&author, &id, viewer_id, limit_tags, limit_taggers).await
+            post_store
+                .view(&author, &id, viewer_id, limit_tags, limit_taggers)
+                .await
         })
         .buffered(PAGE_CONCURRENCY)
         .try_collect()
@@ -87,10 +93,11 @@ pub async fn post_views(
         (status=429, description="Rate limit exceeded", headers(("Retry-After" = u64, description = "Seconds until retry"))),
         (status=500, description="Internal server error")))]
 pub async fn replies(
+    State(post_store): State<PostStore>,
     Path(id): Path<ResourceId>,
     Query(query): Query<ReferencesQuery>,
 ) -> Result<Json<Vec<v1::PostView>>> {
-    read(id, query, ResourceChangeKind::Reply).await
+    read(&post_store, id, query, ResourceChangeKind::Reply).await
 }
 
 #[utoipa::path(get, path = RESOURCE_EMBEDS_ROUTE, tag = "Resource",
@@ -103,8 +110,9 @@ pub async fn replies(
         (status=429, description="Rate limit exceeded", headers(("Retry-After" = u64, description = "Seconds until retry"))),
         (status=500, description="Internal server error")))]
 pub async fn embeds(
+    State(post_store): State<PostStore>,
     Path(id): Path<ResourceId>,
     Query(query): Query<ReferencesQuery>,
 ) -> Result<Json<Vec<v1::PostView>>> {
-    read(id, query, ResourceChangeKind::Embed).await
+    read(&post_store, id, query, ResourceChangeKind::Embed).await
 }

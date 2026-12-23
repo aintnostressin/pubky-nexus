@@ -12,7 +12,7 @@ use anyhow::Result;
 use nexus_common::db::graph::Query;
 use nexus_common::db::{exec_single_row, RedisOps};
 use nexus_common::models::notification::Notification;
-use nexus_common::models::post::{PostCounts, PostDetails, PostRelationships, PostStream};
+use nexus_common::models::post::{PostStore, PostStream};
 
 mod del;
 mod put;
@@ -34,12 +34,15 @@ pub(super) async fn clear_notifications(user_id: &str) -> Result<()> {
 /// has been wiped.
 pub(super) async fn simulate_partial_put_failure_root(user_id: &str, post_id: &str) -> Result<()> {
     let post_key: &[&str] = &[user_id, post_id];
-    PostDetails::remove_from_index_multiple_json(&[post_key]).await?;
-    PostRelationships::remove_from_index_multiple_json(&[post_key]).await?;
-    PostCounts::remove_from_index_multiple_json(&[post_key]).await?;
-    PostStream::remove_from_timeline_sorted_set(user_id, post_id).await?;
-    PostStream::remove_from_per_user_sorted_set(user_id, post_id).await?;
-    PostStream::delete_from_engagement_sorted_set(user_id, post_id).await?;
+    let posts = PostStore::process_wide()?;
+    posts.drop_cached_details_of_many(&[post_key]).await?;
+    posts
+        .del_cached_relationships(post_key[0], post_key[1])
+        .await?;
+    posts.invalidate_counts(post_key).await?;
+    posts.remove_from_timeline(user_id, post_id).await?;
+    posts.remove_from_author_posts(user_id, post_id).await?;
+    posts.remove_from_engagement(user_id, post_id).await?;
     Ok(())
 }
 
@@ -55,11 +58,16 @@ pub(super) async fn simulate_partial_put_failure_reply(
     parent_post_key: &[&str; 2],
 ) -> Result<()> {
     let post_key: &[&str] = &[author_id, post_id];
-    PostDetails::remove_from_index_multiple_json(&[post_key]).await?;
-    PostRelationships::remove_from_index_multiple_json(&[post_key]).await?;
-    PostCounts::remove_from_index_multiple_json(&[post_key]).await?;
-    PostStream::remove_from_post_reply_sorted_set(parent_post_key, author_id, post_id).await?;
-    PostStream::remove_from_replies_per_user_sorted_set(author_id, post_id).await?;
+    let posts = PostStore::process_wide()?;
+    posts.drop_cached_details_of_many(&[post_key]).await?;
+    posts
+        .del_cached_relationships(post_key[0], post_key[1])
+        .await?;
+    posts.invalidate_counts(post_key).await?;
+    posts
+        .remove_from_post_replies(parent_post_key, author_id, post_id)
+        .await?;
+    posts.remove_from_author_replies(author_id, post_id).await?;
     Ok(())
 }
 
@@ -69,9 +77,12 @@ pub(super) async fn simulate_partial_put_failure_reply(
 /// JSON indexes are gone — only the graph node remains.
 pub(super) async fn simulate_partial_del_cleanup_root(user_id: &str, post_id: &str) -> Result<()> {
     let post_key: &[&str] = &[user_id, post_id];
-    PostRelationships::remove_from_index_multiple_json(&[post_key]).await?;
-    PostDetails::delete_from_index(user_id, post_id, None).await?;
-    PostCounts::delete(user_id, post_id, true).await?;
+    let posts = PostStore::process_wide()?;
+    posts
+        .del_cached_relationships(post_key[0], post_key[1])
+        .await?;
+    posts.del_details_from_index(user_id, post_id, None).await?;
+    posts.del_counts_from_index(user_id, post_id, true).await?;
     Ok(())
 }
 
@@ -98,8 +109,11 @@ pub(super) async fn simulate_partial_del_cleanup_child(
     let child_key: &[&str] = &[author_id, post_id];
     let parent_key: &[&str] = &[parent_author_id, parent_post_id];
 
+    let posts = PostStore::process_wide()?;
     // Gate removed atomically.
-    PostRelationships::remove_from_index_multiple_json(&[child_key]).await?;
+    posts
+        .del_cached_relationships(child_key[0], child_key[1])
+        .await?;
 
     let (remove_from_feeds, delete_parent_tuple) = match kind {
         ChildKind::Reply => (
@@ -116,8 +130,12 @@ pub(super) async fn simulate_partial_del_cleanup_child(
     )
     .await?;
     // PostCounts / PostDetails removed for the child.
-    PostCounts::delete(author_id, post_id, remove_from_feeds).await?;
-    PostDetails::delete_from_index(author_id, post_id, delete_parent_tuple).await?;
+    posts
+        .del_counts_from_index(author_id, post_id, remove_from_feeds)
+        .await?;
+    posts
+        .del_details_from_index(author_id, post_id, delete_parent_tuple)
+        .await?;
     Ok(())
 }
 
@@ -152,22 +170,20 @@ pub(super) async fn delete_mention_edge(
 /// full root-post indexed state has been rebuilt.
 pub(super) async fn assert_root_post_fully_indexed(user_id: &str, post_id: &str) -> Result<()> {
     let post_key: &[&str] = &[user_id, post_id];
+    let posts = PostStore::process_wide()?;
     assert!(
-        PostDetails::get_from_index(user_id, post_id)
-            .await?
-            .is_some(),
+        posts.cached_details(user_id, post_id).await?.is_some(),
         "PostDetails missing for {user_id}:{post_id}"
     );
     assert!(
-        PostRelationships::get_from_index(user_id, post_id)
+        posts
+            .cached_relationships(user_id, post_id)
             .await?
             .is_some(),
         "PostRelationships missing for {user_id}:{post_id}"
     );
     assert!(
-        PostCounts::get_from_index(user_id, post_id)
-            .await?
-            .is_some(),
+        posts.cached_counts(user_id, post_id).await?.is_some(),
         "PostCounts missing for {user_id}:{post_id}"
     );
     assert!(

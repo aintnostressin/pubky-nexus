@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use super::{Bookmark, PostCounts, PostDetails, PostRelationships};
+use super::{Bookmark, PostCounts, PostDetails, PostRelationships, PostStore};
 use crate::models::error::ModelResult;
-use crate::models::tag::{TagDetails, TagPage, TagStore, Tagged};
+use crate::models::tag::{TagDetails, TagPage, Tagged};
 
 /// Represents a Pubky user with relational data including tags, counts, and relationship with a viewer.
 #[derive(Serialize, Deserialize, ToSchema, Default, Debug)]
@@ -15,21 +15,23 @@ pub struct PostView {
     pub bookmark: Option<Bookmark>,
 }
 
-impl PostView {
-    /// Retrieves a user ID, checking the cache first and then the graph database.
-    pub async fn get_by_id(
+impl PostStore {
+    /// The post with its tags, its counts and what `viewer_id` did with it; `None` when there is
+    /// no such post.
+    pub async fn view(
+        &self,
         author_id: &str,
         post_id: &str,
         viewer_id: Option<&str>,
         limit_tags: Option<usize>,
         limit_taggers: Option<usize>,
-    ) -> ModelResult<Option<Self>> {
+    ) -> ModelResult<Option<PostView>> {
         // Perform all operations concurrently
         let (details, counts, bookmark, relationships) = tokio::try_join!(
-            PostDetails::get_by_id(author_id, post_id),
-            PostCounts::get_by_id(author_id, post_id),
-            Bookmark::get_by_id(author_id, post_id, viewer_id),
-            PostRelationships::get_by_id(author_id, post_id),
+            self.details(author_id, post_id),
+            self.counts(author_id, post_id),
+            self.bookmark(author_id, post_id, viewer_id),
+            self.relationships(author_id, post_id),
         )?;
 
         let details = match details {
@@ -58,14 +60,14 @@ impl PostView {
                     limit_taggers,
                 };
                 // Everyone's tags: avoid by default WoT tags in a Post
-                TagStore::process_wide()?
+                self.tag_store
                     .tags(Tagged::post(author_id, post_id), viewer_id, page)
                     .await?
                     .unwrap_or_default()
             }
         };
 
-        Ok(Some(Self {
+        Ok(Some(PostView {
             details,
             counts,
             bookmark,

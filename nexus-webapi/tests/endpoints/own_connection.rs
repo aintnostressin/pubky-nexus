@@ -220,3 +220,27 @@ async fn user_streams_by_ids_need_no_process_wide_connection() -> Result<()> {
     assert_eq!(body[0]["details"]["id"], TAGGED_USER);
     Ok(())
 }
+
+// From docker/test-graph/mocks/posts.cypher
+const BOOKMARKER: &str = "8attbeo9ftu5nztqkcfw3gydksehr7jbspgfi64u4h8eo5e7dbiy";
+const BOOKMARKED_POST: &str = "ep441mndnsjeesenwz78r9paepm6e4kqm4ggiyy9uzpoe43eu9ny/0000003A0BJWT";
+
+#[tokio::test]
+async fn posts_need_no_process_wide_connection() -> Result<()> {
+    let files_dir = TempDir::new()?;
+    let app = app(&files_dir).await?;
+    for path in [
+        format!("/post/{TAGGED_POST}"),
+        format!("/post/{TAGGED_POST}?viewer_id={TRUSTING_VIEWER}"),
+        format!("/post/{TAGGED_POST}/details"),
+        format!("/post/{TAGGED_POST}/counts"),
+        format!("/post/{BOOKMARKED_POST}/bookmark?viewer_id={BOOKMARKER}"),
+    ] {
+        let request = Request::get(format!("/v0{path}")).body(Body::empty())?;
+
+        let (status, body) = json_response(app.clone(), request).await?;
+
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    }
+    Ok(())
+}

@@ -1,9 +1,9 @@
 use crate::migrations::manager::Migration;
 use async_trait::async_trait;
 use futures::StreamExt;
+use nexus_common::db::get_neo4j_graph;
 use nexus_common::db::graph::Query;
-use nexus_common::db::{get_neo4j_graph, RedisOps};
-use nexus_common::models::post::PostDetails;
+use nexus_common::models::post::PostStore;
 use nexus_common::types::DynError;
 use tracing::info;
 
@@ -134,6 +134,7 @@ impl Migration for PostDeletedFlag1790899200 {
         let mut cursor = String::new();
         let mut total_tombstoned: usize = 0;
 
+        let post_store = PostStore::process_wide()?;
         loop {
             // The page is cut on the indexed post id before the author join, so a post
             // without an author still advances the cursor.
@@ -174,7 +175,9 @@ impl Migration for PostDeletedFlag1790899200 {
                 .collect();
             let key_parts_list: Vec<&[&str]> =
                 key_parts_list.iter().map(|k| k.as_slice()).collect();
-            PostDetails::remove_from_index_multiple_json(&key_parts_list).await?;
+            post_store
+                .drop_cached_details_of_many(&key_parts_list)
+                .await?;
 
             total_tombstoned += keys.len();
             info!(
@@ -209,7 +212,7 @@ impl Migration for PostDeletedFlag1790899200 {
 mod tests {
     use super::*;
     use nexus_common::db::exec_single_row;
-    use nexus_common::models::post::PostKind;
+    use nexus_common::models::post::{PostDetails, PostKind};
     use nexus_common::{StackConfig, StackManager};
 
     const AUTHOR_ID: &str = "MigrationTest:PostDeletedFlag:Author";
@@ -227,11 +230,10 @@ mod tests {
             .param("posts", vec![TOMBSTONE_ID, LIVE_ID]),
         )
         .await?;
-        PostDetails::remove_from_index_multiple_json(&[
-            &[AUTHOR_ID, TOMBSTONE_ID],
-            &[AUTHOR_ID, LIVE_ID],
-        ])
-        .await?;
+        let post_store = PostStore::process_wide()?;
+        post_store
+            .drop_cached_details_of_many(&[&[AUTHOR_ID, TOMBSTONE_ID], &[AUTHOR_ID, LIVE_ID]])
+            .await?;
         Ok(())
     }
 
@@ -264,6 +266,7 @@ mod tests {
             ),
         )
         .await?;
+        let post_store = PostStore::process_wide()?;
         let cached = PostDetails {
             content: "[DELETED]".to_string(),
             id: TOMBSTONE_ID.to_string(),
@@ -271,27 +274,30 @@ mod tests {
             kind: PostKind::Short,
             ..Default::default()
         };
-        cached
-            .put_index_json(&[AUTHOR_ID, TOMBSTONE_ID], None, None)
+        post_store
+            .cache_details_of_many(AUTHOR_ID, vec![cached])
             .await?;
 
         for run in 1..=2 {
             PostDeletedFlag1790899200.backfill().await?;
 
-            let (tombstone, _) = PostDetails::get_from_graph(AUTHOR_ID, TOMBSTONE_ID)
+            let (tombstone, _) = post_store
+                .stored_details(AUTHOR_ID, TOMBSTONE_ID)
                 .await?
                 .expect("the tombstone node is kept");
             assert!(tombstone.deleted, "run {run}: tombstone must be flagged");
             assert_eq!(tombstone.content, "", "run {run}: content must be cleared");
 
-            let (live, _) = PostDetails::get_from_graph(AUTHOR_ID, LIVE_ID)
+            let (live, _) = post_store
+                .stored_details(AUTHOR_ID, LIVE_ID)
                 .await?
                 .expect("the live post is kept");
             assert!(!live.deleted, "run {run}: live post must stay live");
             assert_eq!(live.content, "still here");
 
             assert!(
-                PostDetails::get_from_index(AUTHOR_ID, TOMBSTONE_ID)
+                post_store
+                    .cached_details(AUTHOR_ID, TOMBSTONE_ID)
                     .await?
                     .is_none(),
                 "run {run}: the cached '[DELETED]' JSON must be invalidated"

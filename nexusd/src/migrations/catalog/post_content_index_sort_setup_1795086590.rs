@@ -12,7 +12,7 @@
 use async_trait::async_trait;
 
 use crate::migrations::manager::Migration;
-use nexus_common::{db::get_redis_conn, db::RedisOps, models::post::PostDetails, types::DynError};
+use nexus_common::{db::get_redis_conn, models::post::POST_DETAILS_PREFIX, types::DynError};
 use tracing::info;
 
 pub struct PostContentIndexSortSetup1795086590;
@@ -22,7 +22,7 @@ const POST_CONTENT_INDEX: &str = "postContentIdx";
 /// Creates the v3 post content index: the v2 fields plus $.indexed_at NUMERIC SORTABLE.
 /// Idempotent: no-ops if the index already exists.
 async fn create_post_content_index_v3() -> Result<(), DynError> {
-    let prefix = format!("{}:", PostDetails::prefix().await);
+    let prefix = format!("{POST_DETAILS_PREFIX}:");
     let mut conn = get_redis_conn().await?;
 
     let result = redis::cmd("FT.CREATE")

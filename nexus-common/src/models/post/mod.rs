@@ -6,17 +6,19 @@ mod kind;
 mod metrics;
 mod relationships;
 pub mod search;
+mod store;
 mod stream;
 pub mod trust_filter;
 mod view;
 
 pub use bookmark::Bookmark;
-pub use collection::{collection_item_keys, sync_collected_edges};
+pub use collection::collection_item_keys;
 pub use counts::PostCounts;
 pub use details::PostDetails;
 pub use kind::PostKind;
 pub use relationships::{PostParent, PostParents, PostRelationships};
 pub use search::PostsByContentSearch;
+pub use store::{PostStore, POST_DETAILS_PREFIX};
 pub use stream::{
     KindFilter, PostKeyStream, PostStream, StreamSource, POST_PER_USER_KEY_PARTS,
     POST_REPLIES_PER_POST_KEY_PARTS, POST_REPLIES_PER_USER_KEY_PARTS, POST_TIMELINE_KEY_PARTS,

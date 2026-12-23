@@ -5,7 +5,7 @@ use nexus_common::db::OperationOutcome;
 use nexus_common::models::event::resource_changes::{ResourceChange, ResourceChangeOp};
 use nexus_common::models::notification::Notification;
 use nexus_common::models::post::search::PostsByTagSearch;
-use nexus_common::models::post::{PostCounts, PostStream};
+use nexus_common::models::post::PostStore;
 use nexus_common::models::resource::tag::{TagResource, RESOURCE_TAG_TARGET_MAX_LENGTH};
 use nexus_common::models::tag::{TagStore, Tagged};
 use nexus_common::models::user::{UserIngestor, UserStore};
@@ -205,6 +205,7 @@ async fn put_sync_post(
 ) -> Result<(), EventProcessorError> {
     let tags = TagStore::process_wide()?;
     let tagged = Tagged::post(&author_id, post_id);
+    let posts = PostStore::process_wide()?;
     match tags
         .put_to_graph(
             &tagger_user_id,
@@ -223,11 +224,11 @@ async fn put_sync_post(
             let idempotent_results = nexus_common::traced_join!(
                 tracing::info_span!("index.write", phase = "tag_post_retry");
                 tags.add_tagger(tagged, tag_label, &tagger_user_id),
-                PostsByTagSearch::put_to_index(&author_id, post_id, tag_label),
+                posts.add_to_label(&author_id, post_id, tag_label),
                 tags.add_labels(tag_label_slice),
                 // TAGGED edge already durable; invalidate-only so the next read
                 // recomputes tags/unique_tags from graph. Safe on missing key.
-                PostCounts::invalidate(post_key_slice)
+                posts.invalidate_counts(post_key_slice)
             );
             idempotent_results.0?;
             idempotent_results.1?;
@@ -250,11 +251,11 @@ async fn put_sync_post(
             let indexing_results = nexus_common::traced_join!(
                 tracing::info_span!("index.write", phase = "tag_post");
                 // Invalidate the cached post counts.
-                PostCounts::invalidate(post_key_slice),
+                posts.invalidate_counts(post_key_slice),
                 // Increment the label count to post
                 tags.update_label_score(tagged, tag_label, ScoreAction::Increment(1.0)),
                 tags.add_tagger(tagged, tag_label, &tagger_user_id),
-                PostsByTagSearch::update_index_score(
+                posts.update_label_engagement_score(
                     &author_id,
                     post_id,
                     tag_label,
@@ -262,7 +263,7 @@ async fn put_sync_post(
                 ),
                 async {
                     if !post_relationships_is_reply(&author_id, post_id).await? {
-                        PostStream::update_index_score(
+                        posts.update_engagement_score(
                             &author_id,
                             post_id,
                             ScoreAction::Increment(1.0),
@@ -271,7 +272,7 @@ async fn put_sync_post(
                     }
                     Ok::<(), EventProcessorError>(())
                 },
-                PostsByTagSearch::put_to_index(&author_id, post_id, tag_label),
+                posts.add_to_label(&author_id, post_id, tag_label),
                 // Kind lookup rides the join, not the critical path before it.
                 async {
                     let tagged_post_kind = post_kind(&author_id, post_id).await?;
@@ -502,10 +503,11 @@ pub async fn del_at(key: ResourceKey, tag_uri: &str) -> Result<(), EventProcesso
     // 3. Graph deletion LAST — ensures data survives for retry if Redis ops fail
     tags.del_from_graph(tagger_id, &arg_tag_id).await?;
 
+    let posts = PostStore::process_wide()?;
     // Now that the TAGGED edge is gone, invalidate the cached post counts so the
     // next read recomputes the lower count instead of recaching the pre-delete one.
     if let Some([author_id, post_id]) = post_counts_to_invalidate {
-        PostCounts::invalidate(&[&author_id, &post_id]).await?;
+        posts.invalidate_counts(&[&author_id, &post_id]).await?;
     }
 
     Ok(())
@@ -565,6 +567,7 @@ async fn del_sync_post(
 ) -> Result<(), EventProcessorError> {
     let tagged = Tagged::post(author_id, post_id);
 
+    let posts = PostStore::process_wide()?;
     let indexing_results = nexus_common::traced_join!(
         tracing::info_span!("index.delete", phase = "tag_post");
         async {
@@ -578,7 +581,7 @@ async fn del_sync_post(
         // Guarded: Decrease post from label total engagement
         async {
             if tagger_in_index {
-                PostsByTagSearch::update_index_score(
+                posts.update_label_engagement_score(
                     author_id,
                     post_id,
                     tag_label,
@@ -590,7 +593,7 @@ async fn del_sync_post(
         },
         async {
             if tagger_in_index && !post_relationships_is_reply(author_id, post_id).await? {
-                PostStream::update_index_score(author_id, post_id, ScoreAction::Decrement(1.0))
+                posts.update_engagement_score(author_id, post_id, ScoreAction::Decrement(1.0))
                     .await?;
             }
             Ok::<(), EventProcessorError>(())
@@ -629,7 +632,9 @@ async fn del_sync_post(
     // label-set ZINCRs have settled; otherwise `get_by_label` can see a phantom
     // member and skip the TagSearch removal (flaky under load). The post-count
     // cache is invalidated by the caller after the graph edge is deleted.
-    PostsByTagSearch::del_from_index(author_id, post_id, tag_label).await?;
+    posts
+        .remove_from_label(author_id, post_id, tag_label)
+        .await?;
     let posts_by_tag =
         PostsByTagSearch::get_by_label(tag_label, None, Pagination::default()).await?;
     let posts_by_tag_found = posts_by_tag.is_some_and(|x| !x.is_empty());

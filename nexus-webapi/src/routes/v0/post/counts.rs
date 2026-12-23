@@ -3,8 +3,9 @@ use crate::routes::v0::endpoints::POST_COUNTS_ROUTE;
 use crate::routes::v0::post::view::PostPath;
 use crate::routes::Path;
 use crate::{Error, Result};
+use axum::extract::State;
 use axum::Json;
-use nexus_common::models::post::PostCounts;
+use nexus_common::models::post::{PostCounts, PostStore};
 use tracing::debug;
 use utoipa::OpenApi;
 
@@ -26,6 +27,7 @@ use utoipa::OpenApi;
     )
 )]
 pub async fn post_counts_handler(
+    State(post_store): State<PostStore>,
     Path(PostPath { author_id, post_id }): Path<PostPath>,
 ) -> Result<Json<PostCounts>> {
     debug!(
@@ -33,7 +35,7 @@ pub async fn post_counts_handler(
         author_id, post_id
     );
 
-    match PostCounts::get_by_id(&author_id, &post_id).await? {
+    match post_store.counts(&author_id, &post_id).await? {
         Some(post) => Ok(Json(post)),
         None => Err(Error::post_not_found(author_id, post_id)),
     }

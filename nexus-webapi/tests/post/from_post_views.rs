@@ -1,7 +1,7 @@
 use crate::utils::server::TestServiceServer;
 use anyhow::Result;
 use nexus_common::models::file::FileStore;
-use nexus_common::models::post::PostView;
+use nexus_common::models::post::PostStore;
 use nexus_common::utils::test_utils::default_graph_tests;
 use nexus_webapi::models::PostStreamDetailed;
 
@@ -18,7 +18,9 @@ async fn test_from_post_views_with_attachment_metadata() -> Result<()> {
     TestServiceServer::get_test_server().await;
 
     let files = FileStore::new(default_graph_tests().await);
-    let post_view = PostView::get_by_id(CAIRO_USER, POST_ID, None, None, None)
+    let post_store = PostStore::process_wide()?;
+    let post_view = post_store
+        .view(CAIRO_USER, POST_ID, None, None, None)
         .await
         .unwrap()
         .expect("Post 00000039YD9DP should exist in the test database");

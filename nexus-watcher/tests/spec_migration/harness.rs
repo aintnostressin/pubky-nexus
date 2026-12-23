@@ -14,7 +14,7 @@ use nexus_common::media::file_folder;
 use nexus_common::models::follow::FollowStore;
 use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
 use nexus_common::models::notification::Notification;
-use nexus_common::models::post::{PostStream, PostView};
+use nexus_common::models::post::{PostStore, PostStream, PostView};
 use nexus_common::models::tag::TagDetails;
 use nexus_common::models::user::{Epoch, UserIngestor, UserStore, UserView};
 use nexus_common::types::Pagination;
@@ -484,7 +484,9 @@ pub async fn epoch(user: &User) -> Result<Epoch> {
 /// The post as served, with `viewer`'s bookmark and tag relationship.
 pub async fn post(author: &User, post_id: &str, viewer: Option<&User>) -> Result<Option<PostView>> {
     let viewer = viewer.map(User::id);
-    PostView::get_by_id(&author.id(), post_id, viewer.as_deref(), None, None)
+    let post_store = PostStore::process_wide()?;
+    post_store
+        .view(&author.id(), post_id, viewer.as_deref(), None, None)
         .await
         .map_err(|e| anyhow!("{e}"))
 }

@@ -9,7 +9,7 @@ use anyhow::Result;
 use chrono::Utc;
 use nexus_common::models::event::EventLine;
 use nexus_common::models::notification::Notification;
-use nexus_common::models::post::PostDetails;
+use nexus_common::models::post::PostStore;
 use nexus_common::models::tag::search::PrefixFold;
 use nexus_common::models::tag::{TagPage, TagStore, Tagged};
 use nexus_common::types::Pagination;
@@ -108,8 +108,10 @@ async fn test_homeserver_put_tag_post() -> Result<()> {
         .unwrap();
     assert!(timeline.is_some());
 
+    let posts = PostStore::process_wide()?;
     // Assert if the post cached time and the timeline time are the same
-    let post_details = PostDetails::get_from_index(&tagger_user_id, &post_id)
+    let post_details = posts
+        .cached_details(&tagger_user_id, &post_id)
         .await
         .unwrap();
     assert!(post_details.is_some());

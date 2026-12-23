@@ -11,7 +11,7 @@ use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
 use deadpool_redis::redis::AsyncCommands;
 use nexus_common::db::get_redis_conn;
-use nexus_common::models::post::{PostCounts, PostDetails, PostRelationships};
+use nexus_common::models::post::PostStore;
 use nexus_common::utils::test_utils::default_ingestor_tests;
 use nexus_watcher::events::handlers;
 use pubky::Keypair;
@@ -29,14 +29,14 @@ async fn assert_post_not_cached(
 ) -> Result<()> {
     let post_key: &[&str] = &[author_id, post_id];
     let ctx = format!("{author_id}:{post_id}");
+    let posts = PostStore::process_wide()?;
     assert!(
-        PostDetails::get_from_index(author_id, post_id)
-            .await?
-            .is_none(),
+        posts.cached_details(author_id, post_id).await?.is_none(),
         "PostDetails cached for {ctx}"
     );
     assert!(
-        PostRelationships::get_from_index(author_id, post_id)
+        posts
+            .cached_relationships(author_id, post_id)
             .await?
             .is_none(),
         "PostRelationships cached for {ctx}"
@@ -93,11 +93,10 @@ async fn assert_counts_expire(author_id: &str, post_id: &str) -> Result<()> {
 /// Reads all three post models the way `PostView` does, and asserts each one
 /// still answers from the graph.
 async fn read_post(author_id: &str, post_id: &str) -> Result<()> {
-    assert!(PostDetails::get_by_id(author_id, post_id).await?.is_some());
-    assert!(PostCounts::get_by_id(author_id, post_id).await?.is_some());
-    assert!(PostRelationships::get_by_id(author_id, post_id)
-        .await?
-        .is_some());
+    let posts = PostStore::process_wide()?;
+    assert!(posts.details(author_id, post_id).await?.is_some());
+    assert!(posts.counts(author_id, post_id).await?.is_some());
+    assert!(posts.relationships(author_id, post_id).await?.is_some());
     Ok(())
 }
 
@@ -132,7 +131,8 @@ async fn test_post_read_during_delete_does_not_recache() -> Result<()> {
     // The delete finishes: the graph node goes, and the index stays empty.
     handlers::post::del(resource_key(&user_id, &post_id)?, &default_ingestor_tests()).await?;
     assert!(find_post_details(&user_id, &post_id).await.is_err());
-    assert!(PostDetails::get_by_id(&user_id, &post_id).await?.is_none());
+    let posts = PostStore::process_wide()?;
+    assert!(posts.details(&user_id, &post_id).await?.is_none());
     assert_post_not_cached(&user_id, &post_id, None).await?;
 
     test.cleanup_user(&user_kp).await?;

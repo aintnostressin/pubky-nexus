@@ -6,9 +6,10 @@ use super::utils::{
 use crate::event_processor::users::utils::find_user_counts;
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
+use nexus_common::models::post::PostStore;
 use nexus_common::{
-    db::{kv::SortOrder, RedisOps},
-    models::post::{PostCounts, PostDetails, PostRelationships, PostStream},
+    db::kv::SortOrder,
+    models::post::{PostDetails, PostStream},
 };
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{
@@ -108,9 +109,11 @@ async fn test_homeserver_post_reply() -> Result<()> {
     assert_eq!(user_count.posts, 2);
     assert_eq!(user_count.replies, 1);
 
+    let post_store = PostStore::process_wide()?;
     // ########### REPLY RELATED INDEXES ################
     //User:Details:user_id:post_id
-    let post_detail_cache: PostDetails = PostDetails::get_from_index(&user_id, &reply_id)
+    let post_detail_cache: PostDetails = post_store
+        .cached_details(&user_id, &reply_id)
         .await
         .unwrap()
         .expect("The new post detail was not served from Nexus cache");
@@ -128,7 +131,8 @@ async fn test_homeserver_post_reply() -> Result<()> {
     assert_eq!(reply_post_counts.replies, 0);
 
     // Post:Relationships:user_id:post_id
-    let post_relationships = PostRelationships::try_from_index_json(&[&user_id, &reply_id], None)
+    let post_relationships = post_store
+        .cached_relationships(&user_id, &reply_id)
         .await
         .unwrap();
     assert!(
@@ -252,18 +256,20 @@ async fn test_postcounts_get_by_id_does_not_leak_reply_into_engagement_on_cache_
         "pre-condition: reply must not be in POST_TOTAL_ENGAGEMENT after normal indexing"
     );
 
+    let post_store = PostStore::process_wide()?;
     // Evict the PostCounts JSON from Redis, forcing `get_by_id` to fall through
     // to the graph and re-populate the cache via `put_to_index`.
-    PostCounts::remove_from_index_multiple_json(&[reply_key]).await?;
+    post_store.invalidate_counts(reply_key).await?;
     assert!(
-        PostCounts::get_from_index(&user_id, &reply_id)
+        post_store
+            .cached_counts(&user_id, &reply_id)
             .await?
             .is_none(),
         "eviction precondition: PostCounts JSON should be gone"
     );
 
     // Trigger the cache-miss rebuild path that the bug lives on.
-    let rebuilt = PostCounts::get_by_id(&user_id, &reply_id).await?;
+    let rebuilt = post_store.counts(&user_id, &reply_id).await?;
     assert!(
         rebuilt.is_some(),
         "get_by_id must rebuild PostCounts from the graph after eviction"

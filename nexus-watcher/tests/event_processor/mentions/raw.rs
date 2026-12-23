@@ -1,7 +1,7 @@
 use super::utils::find_post_mentions;
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
-use nexus_common::{db::RedisOps, models::post::PostRelationships};
+use nexus_common::models::post::PostStore;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{PubkyAppPost, PubkyAppPostKind, PubkyAppUser};
 
@@ -76,10 +76,11 @@ async fn test_homeserver_mentions() -> Result<()> {
     assert!(post_mention_users.contains(&mentioned_user_1_id));
     assert!(post_mention_users.contains(&mentioned_user_2_id));
 
-    let post_relationships =
-        PostRelationships::try_from_index_json(&[&author_user_id, &post_id], None)
-            .await
-            .unwrap();
+    let post_relationships = PostStore::process_wide()
+        .unwrap()
+        .cached_relationships(&author_user_id, &post_id)
+        .await
+        .unwrap();
 
     assert!(
         post_relationships.is_some(),

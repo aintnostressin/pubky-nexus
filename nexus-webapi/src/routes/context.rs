@@ -6,6 +6,7 @@ use axum::extract::FromRef;
 use nexus_common::db::{Cache, Graph};
 use nexus_common::models::file::FileStore;
 use nexus_common::models::follow::FollowStore;
+use nexus_common::models::post::PostStore;
 use nexus_common::models::tag::TagStore;
 use nexus_common::models::user::{UserIngestor, UserStore, UserStreamStore};
 use nexus_common::services::BootstrapService;
@@ -21,6 +22,8 @@ pub trait WebApiContext: Send + Sync {
     fn file_store(&self) -> &FileStore;
 
     fn follow_store(&self) -> &FollowStore;
+
+    fn post_store(&self) -> &PostStore;
 
     fn tag_store(&self) -> &TagStore;
 
@@ -50,6 +53,7 @@ struct ApiDependencies {
     // The stores are over the API's own connections, not the process-wide ones the watcher uses.
     file_store: FileStore,
     follow_store: FollowStore,
+    post_store: PostStore,
     tag_store: TagStore,
     user_store: UserStore,
     user_stream_store: UserStreamStore,
@@ -67,6 +71,10 @@ impl WebApiContext for ApiDependencies {
 
     fn follow_store(&self) -> &FollowStore {
         &self.follow_store
+    }
+
+    fn post_store(&self) -> &PostStore {
+        &self.post_store
     }
 
     fn tag_store(&self) -> &TagStore {
@@ -130,7 +138,8 @@ impl AppState {
                 user_stream_store.clone(),
             ),
             file_store,
-            follow_store: FollowStore::new(graph, cache),
+            follow_store: FollowStore::new(graph.clone(), cache.clone()),
+            post_store: PostStore::new(graph, cache),
             tag_store,
             user_store,
             user_stream_store,
@@ -171,6 +180,12 @@ impl FromRef<AppState> for FileStore {
 impl FromRef<AppState> for FollowStore {
     fn from_ref(state: &AppState) -> Self {
         state.follow_store().clone()
+    }
+}
+
+impl FromRef<AppState> for PostStore {
+    fn from_ref(state: &AppState) -> Self {
+        state.post_store().clone()
     }
 }
 

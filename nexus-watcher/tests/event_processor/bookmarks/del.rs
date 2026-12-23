@@ -4,7 +4,7 @@ use crate::event_processor::{
     users::utils::find_user_counts, utils::watcher::HomeserverHashIdPath,
 };
 use anyhow::Result;
-use nexus_common::models::post::{Bookmark, PostStream};
+use nexus_common::models::post::{PostStore, PostStream};
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{
     post_uri_builder, PubkyAppBookmark, PubkyAppPost, PubkyAppUser,
@@ -83,7 +83,9 @@ async fn test_homeserver_unbookmark() -> Result<()> {
     );
     assert!(bookmarks.last_post_score.is_none());
 
-    let exist_bookmark = Bookmark::get_from_index(&author_id, &post_id, &bookmarker_id)
+    let posts = PostStore::process_wide()?;
+    let exist_bookmark = posts
+        .cached_bookmark(&author_id, &post_id, &bookmarker_id)
         .await
         .unwrap();
     assert!(

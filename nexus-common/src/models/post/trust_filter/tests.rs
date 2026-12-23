@@ -77,6 +77,7 @@ mod live {
         engagement_key, ranking_key, tag_engagement_key, tag_timeline_key, timeline_key,
         TAG_GLOBAL_POST_ENGAGEMENT, TAG_GLOBAL_POST_TIMELINE,
     };
+    use crate::db::get_redis_cache;
     use crate::db::kv::SortOrder;
     use crate::db::{fetch_all_rows_from_graph, get_neo4j_graph, queries};
     use crate::models::bootstrap::{AttachmentFiles, ViewType};
@@ -248,6 +249,7 @@ mod live {
     async fn add_keeps_ranked_authors_only() -> TestResult {
         let (parts, key) = tag_set(TAG_GLOBAL_POST_TIMELINE, "test-filter-add");
         setup(&[&key]).await?;
+        let cache = get_redis_cache()?;
         rank(ALICE).await?;
         let posts: Vec<String> = (0..1_200)
             .map(|i| match i % 2 {
@@ -257,7 +259,7 @@ mod live {
             .collect();
         let entries: Vec<(f64, &str)> = posts.iter().map(|m| (1.0, m.as_str())).collect();
 
-        add(&parts, &entries).await?;
+        add(&*cache, &parts, &entries).await?;
         let gated = members(&key).await?;
 
         cleanup(&[&key]).await?;
@@ -271,9 +273,10 @@ mod live {
     async fn add_takes_everyone_without_a_ranking() -> TestResult {
         let (parts, key) = tag_set(TAG_GLOBAL_POST_TIMELINE, "test-filter-open");
         setup(&[&key]).await?;
+        let cache = get_redis_cache()?;
 
         park_ranking().await?;
-        let added = add(&parts, &[(1.0, "test-filter-bob:p1")]).await;
+        let added = add(&*cache, &parts, &[(1.0, "test-filter-bob:p1")]).await;
         // Cypher-served streams follow the applied copy, not the live ranking.
         let still_applied = is_ranking_applied().await;
         restore_ranking().await?;
@@ -292,14 +295,33 @@ mod live {
     async fn incr_never_creates_a_hidden_or_negative_entry() -> TestResult {
         let (parts, key) = tag_set(TAG_GLOBAL_POST_ENGAGEMENT, "test-filter-incr");
         setup(&[&key]).await?;
+        let cache = get_redis_cache()?;
         rank(ALICE).await?;
         let mut conn = get_redis_conn().await?;
         let _: () = conn.zadd(&key, "test-filter-bob:there", 5.0).await?;
 
-        incr(&parts, &[BOB, "new"], ScoreAction::Increment(1.0)).await?;
-        incr(&parts, &[ALICE, "new"], ScoreAction::Increment(1.0)).await?;
-        incr(&parts, &[ALICE, "gone"], ScoreAction::Decrement(1.0)).await?;
-        incr(&parts, &[BOB, "there"], ScoreAction::Decrement(1.0)).await?;
+        incr(&*cache, &parts, &[BOB, "new"], ScoreAction::Increment(1.0)).await?;
+        incr(
+            &*cache,
+            &parts,
+            &[ALICE, "new"],
+            ScoreAction::Increment(1.0),
+        )
+        .await?;
+        incr(
+            &*cache,
+            &parts,
+            &[ALICE, "gone"],
+            ScoreAction::Decrement(1.0),
+        )
+        .await?;
+        incr(
+            &*cache,
+            &parts,
+            &[BOB, "there"],
+            ScoreAction::Decrement(1.0),
+        )
+        .await?;
         let scores = members(&key).await?;
 
         cleanup(&[&key]).await?;
@@ -320,10 +342,11 @@ mod live {
     async fn the_switch_turns_the_filter_off_and_back_on() -> TestResult {
         let (parts, key) = tag_set(TAG_GLOBAL_POST_TIMELINE, "test-filter-switch");
         setup(&[&key]).await?;
+        let cache = get_redis_cache()?;
 
         switch(false).await?;
-        let added = add(&parts, &[(1.0, "test-filter-bob:p1")]).await;
-        let counted = incr(&parts, &[BOB, "p2"], ScoreAction::Increment(1.0)).await;
+        let added = add(&*cache, &parts, &[(1.0, "test-filter-bob:p1")]).await;
+        let counted = incr(&*cache, &parts, &[BOB, "p2"], ScoreAction::Increment(1.0)).await;
         let opened = reconcile().await;
         let open_scores = spammer_scores().await;
         let open_applied = is_ranking_applied().await;

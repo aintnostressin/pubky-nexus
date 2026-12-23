@@ -1,13 +1,14 @@
 use anyhow::Result;
 use nexus_common::db::graph::Query;
 use nexus_common::models::notification::Notification;
+use nexus_common::models::post::PostStore;
 use nexus_common::types::Pagination;
+use nexus_common::utils::test_utils::sorted_set_score;
 use nexus_common::{
-    db::{exec_single_row, fetch_key_from_graph, RedisOps},
+    db::{exec_single_row, fetch_key_from_graph},
     models::post::{
-        PostCounts, PostDetails, PostStream, POST_PER_USER_KEY_PARTS,
-        POST_REPLIES_PER_POST_KEY_PARTS, POST_REPLIES_PER_USER_KEY_PARTS, POST_TIMELINE_KEY_PARTS,
-        POST_TOTAL_ENGAGEMENT_KEY_PARTS,
+        PostCounts, PostDetails, POST_PER_USER_KEY_PARTS, POST_REPLIES_PER_POST_KEY_PARTS,
+        POST_REPLIES_PER_USER_KEY_PARTS, POST_TIMELINE_KEY_PARTS, POST_TOTAL_ENGAGEMENT_KEY_PARTS,
     },
 };
 use nexus_watcher::events::inputs::ResourceKey;
@@ -17,9 +18,11 @@ use pubky_social_specs::legacy_v0::{
 use pubky_social_specs::{PubkyId, PubkySocialPost, PubkySocialPostKind, PubkySocialUser};
 
 pub async fn find_post_counts(user_id: &str, post_id: &str) -> PostCounts {
+    let posts = PostStore::process_wide().unwrap();
     // Read-through: counts are invalidated on write and recomputed from the
     // graph on read, so go through get_by_id, not the index directly.
-    PostCounts::get_by_id(user_id, post_id)
+    posts
+        .counts(user_id, post_id)
         .await
         .unwrap()
         .expect("The post count was not found")
@@ -40,10 +43,9 @@ pub async fn check_member_global_timeline_user_post(
     post_id: &str,
 ) -> Result<Option<isize>> {
     let post_key: &[&str] = &[user_id, post_id];
-    let global_timeline_timestamp =
-        PostStream::check_sorted_set_member(None, &POST_TIMELINE_KEY_PARTS, post_key)
-            .await
-            .unwrap();
+    let global_timeline_timestamp = sorted_set_score(&POST_TIMELINE_KEY_PARTS, &post_key.join(":"))
+        .await
+        .unwrap();
     Ok(global_timeline_timestamp)
 }
 
@@ -52,10 +54,9 @@ pub async fn check_member_user_post_timeline(
     post_id: &str,
 ) -> Result<Option<isize>> {
     let post_stream_key_parts = [&POST_PER_USER_KEY_PARTS[..], &[user_id]].concat();
-    let post_timeline_timestamp =
-        PostStream::check_sorted_set_member(None, &post_stream_key_parts, &[post_id])
-            .await
-            .unwrap();
+    let post_timeline_timestamp = sorted_set_score(&post_stream_key_parts, post_id)
+        .await
+        .unwrap();
     Ok(post_timeline_timestamp)
 }
 
@@ -64,18 +65,16 @@ pub async fn check_member_user_replies_timeline(
     post_id: &str,
 ) -> Result<Option<isize>> {
     let post_stream_key_parts = [&POST_REPLIES_PER_USER_KEY_PARTS[..], &[user_id]].concat();
-    let post_timeline_timestamp =
-        PostStream::check_sorted_set_member(None, &post_stream_key_parts, &[post_id])
-            .await
-            .unwrap();
+    let post_timeline_timestamp = sorted_set_score(&post_stream_key_parts, post_id)
+        .await
+        .unwrap();
     Ok(post_timeline_timestamp)
 }
 
 pub async fn check_member_total_engagement_user_posts(post_key: &[&str]) -> Result<Option<isize>> {
-    let total_engagement =
-        PostStream::check_sorted_set_member(None, &POST_TOTAL_ENGAGEMENT_KEY_PARTS, post_key)
-            .await
-            .unwrap();
+    let total_engagement = sorted_set_score(&POST_TOTAL_ENGAGEMENT_KEY_PARTS, &post_key.join(":"))
+        .await
+        .unwrap();
     Ok(total_engagement)
 }
 
@@ -86,7 +85,7 @@ pub async fn check_member_post_replies(
 ) -> Result<Option<isize>> {
     let key_parts = [&POST_REPLIES_PER_POST_KEY_PARTS[..], &[author_id, post_id]].concat();
 
-    let post_replies = PostStream::check_sorted_set_member(None, &key_parts, post_key)
+    let post_replies = sorted_set_score(&key_parts, &post_key.join(":"))
         .await
         .unwrap();
     Ok(post_replies)
